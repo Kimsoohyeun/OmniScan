@@ -14,6 +14,8 @@
            Arm 2가 박스를 뒤집기 받침(벨트 앞쪽 가장자리의 고정 판)에 올려 쥐고 자기 쪽으로 굴리면, 먼 쪽 긴 옆면이 위로 온다.
            먼 쪽 면에서 못 읽었어도 굴리면 바닥면이 먼 쪽으로 오므로, 되풀이하면 세 번 안에 긴 면 넷을 다 본다.
            Arm 2 쪽 면은 카메라가 자기 어깨에 걸려 바로 볼 수 없고, 정면에서는 손목이 한 방향으로만 놓을 수 있어 180도 돌려 놓지도 못한다.
+           속 물건이 쏠려 받침에서 기울일 수 있는 각(64도) 안에 넘어가지 않으면, 스캔 지점에서 90도씩 두 번 놓아 180도 돌린 뒤
+           반대쪽 면부터 굴린다 (쏠린 쪽이 바뀌어 넘어가는 각이 작아진다).
            굴린 박스는 다시 집어 스캔 지점 가운데에 놓고 윗면을 읽는다. 끝면(박스의 짧은 두 면)은 굴려 올릴 수 없다
   판정     정상이면 다음 박스를 옮길 때 벨트 끝으로 나간다 (바코드 면이 위)
   Stage 3  예외면 Arm 2가 턴테이블로 옮겨 손목 카메라로 12방향을 찍고 자동 라벨을 만든다. 신상품은 등록한 뒤 Arm 1이 신상품 트레이로,
@@ -69,7 +71,8 @@ ROLL_DEPTH = 18.0  # 굴릴 때 잡는 깊이 (윗면에서 손끝까지). 얕�
 ROLL_SPEED = 60.0  # 굴리는 각속도 (도/초)
 ROLL_RETRACT = 25.0  # 놓은 뒤 그리퍼 축을 따라 뒤로 빼는 거리. 가까운 면에 붙은 고정 손가락이 면을 따라 빠져나온다
 PLATE_GAP = 35.0  # 받침에 놓은 박스의 가까운 면과 벨트 가장자리 사이. 팔에서 멀수록 더 기울일 수 있지만(20이면 61도, 35면 64도),
-# 더 멀면 선 50mm 박스를 놓을 때 위로 들 여유가 40mm 아래로 준다. 속 물건을 무작위로 3000번 뽑으면 넘어가는 각은 중앙값 45도, 99%가 63.5도 이하다
+# 더 멀면 선 50mm 박스를 놓을 때 위로 들 여유가 40mm 아래로 준다. 속 물건을 무작위로 3000번 뽑으면 바닥에 깔린 속 물건 때문에 첫 굴리기의
+# 넘어가는 각은 중앙값 51도이고 1.6%가 64도를 넘는다. 그런 박스도 180도 돌려 반대로 굴리면 모두 64도 안에서 넘어간다 (turn_around)
 VIEW_CLEAR = 8.0  # 손목 카메라로 볼 때 그리퍼와 카메라가 박스에서 떨어져 있어야 하는 거리
 VIEW_DISTS = (140.0, 160.0, 180.0, 200.0, 220.0)  # 손목 카메라와 보는 면 사이 거리 후보
 VIEW_AIMS = ((0.5, 0.5), (0.5, 0.62), (0.5, 0.72), (0.5, 0.8), (0.35, 0.7), (0.65, 0.7))  # 보는 점을 둘 화면 자리 (손가락이 위쪽에 있어 아래로)
@@ -371,9 +374,19 @@ class LineFlow(flow.Flow):
         if abs(w[2]) > 0.5:
             raise RuntimeError(f"{name}의 {target}면이 위나 아래를 보고 있어 한 번에 굴려 올릴 수 없다")
         yaw = b.yaw + math.atan2(-1.0, 0.0) - math.atan2(w[1], w[0])  # target이 먼 쪽(-y)을 보게 돌린 길이 방향
-        box_in_grip = self.grasp_box(arm, name, grasps(b, self.cell.pile(), self.tray, self.depth, self.grip_h), record=False)
+        # 받침에서는 손가락 방향이 -90도 근처여야 놓고 손을 뺄 수 있다. 끝면으로 선 박스는 어느 두 면으로도 집을 수 있어,
+        # 다른 두 면을 집으면 받침에서 손가락이 0도나 180도가 된다. 0도는 쥔 채로는 닿지만 손을 벌려 빼는 자세와 그 위 운반 높이에
+        # 닿지 않아 놓지 못했다 (pile4, 받침 y -130). 놓고 손을 빼는 데까지 풀리는 집기만 쓴다
+        tcp = grip_offset(b.dims[1])
+        point = np.array([self.scan_xy[0], self.plate_y, self.z0 + b.dims[2] + 1 - self.depth + GRIP_DEPTH])
+        options = []
+        for g in self.reachable("arm2", b, self.cell.pile()):
+            fy = g.finger_yaw + yaw - b.yaw
+            if all(arm.kin.solve_down(point + [0, 0, up], fy, tcp) is not None for up in (0, 40)) and self.release_tcp(arm, point, fy) is not None:
+                options.append(g)
+        box_in_grip = self.grasp_box(arm, name, options, record=False)
         if box_in_grip is None:
-            raise RuntimeError(f"Arm 2가 {name}을 집지 못했다 (뒤집기 받침으로 옮기기)")
+            raise RuntimeError(f"Arm 2가 {name}을 받침에 놓을 수 있게 집지 못했다 (뒤집기 받침으로 옮기기)")
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
         self.place(arm, name, box_in_grip, (self.scan_xy[0], self.plate_y), yaw, self.z0, turns=(0.0,))
         b = self.cell.box(name)
@@ -443,21 +456,43 @@ class LineFlow(flow.Flow):
         arm.wait(1.0)
         arm.park()
 
-    def recenter(self, name: str, phase: str = "굴린 뒤") -> None:
-        """박스를 다시 집어 스캔 지점 가운데에 길이 방향을 벨트에 맞춰 놓는다. 놓을 자세까지 풀리는 집기만 쓴다."""
+    def turn_around(self, name: str) -> None:
+        """스캔 지점의 박스를 제자리에서 180도 돌린다. 스캔 지점에서는 손가락 방향이 Arm 2 쪽(75~105도)인 자세에 닿지 않아,
+        벨트를 따라 누운 박스(손가락 -90도로 집음)를 한 번에 180도 돌리지 못한다. 90도씩 두 번 놓는다."""
+        arm = self.cell.arms["arm2"]
+        yaw0 = self.cell.box(name).yaw
+        for sign in (1, -1):
+            try:
+                for step in (1, 2):
+                    self.recenter(name, "180도 돌려", yaw=yaw0 + sign * step * math.pi / 2)
+                break
+            except (Unreachable, RuntimeError) as error:
+                if sign == -1 or abs(math.remainder(self.cell.box(name).yaw - yaw0, math.pi)) > 0.3:
+                    raise  # 반대 방향은 아직 박스를 움직이지 않았을 때만 시도한다
+                log("경로", f"{name}을 +90도로 돌리지 못함 ({error}). 반대 방향으로", box=name)
+                arm.park()
+        b = self.cell.box(name)
+        log("Stage 2", f"{name}을 제자리에서 돌림: 길이 방향 {math.degrees(math.remainder(b.yaw - yaw0, 2 * math.pi)):.0f}도", box=name)
+
+    def recenter(self, name: str, phase: str = "굴린 뒤", yaw: float | None = None) -> None:
+        """박스를 다시 집어 스캔 지점 가운데에 놓는다. yaw가 없으면 길이 방향을 벨트에 맞추고, 있으면 그 방향으로 놓는다.
+        놓을 자세까지 풀리는 집기만 쓴다."""
         arm = self.cell.arms["arm2"]
         b = self.cell.box(name)
-        square = b.dims[0] - b.dims[1] < 1
-        turns = [k * math.pi / 2 for k in range(4)] if square else [0.0, math.pi]
+        if yaw is None:
+            yaw = self.scan_yaw
+            turns = [k * math.pi / 2 for k in range(4)] if b.dims[0] - b.dims[1] < 1 else [0.0, math.pi]
+        else:
+            turns = [0.0]
         tcp = grip_offset(b.dims[1])
         options = [g for g in self.reachable("arm2", b, self.cell.pile())
-                   if any(arm.kin.solve_down([*self.scan_xy, self.z0 + self.grip_h + 1], g.finger_yaw + self.scan_yaw - b.yaw + t, tcp) is not None
+                   if any(arm.kin.solve_down([*self.scan_xy, self.z0 + self.grip_h + 1], g.finger_yaw + yaw - b.yaw + t, tcp) is not None
                           for t in turns)]
         box_in_grip = self.grasp_box(arm, name, options, record=False)
         if box_in_grip is None:
             raise RuntimeError(f"Arm 2가 {name}을 스캔 지점에 맞춰 놓으려고 집지 못했다 ({phase})")
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
-        self.place(arm, name, box_in_grip, tuple(self.scan_xy), self.scan_yaw, self.z0, turns=tuple(turns))
+        self.place(arm, name, box_in_grip, tuple(self.scan_xy), yaw, self.z0, turns=tuple(turns))
         self.check_placed(name, f"{phase} 스캔 지점에 놓기")
 
     # -- 배치에 따라 바뀌는 것 --
@@ -862,8 +897,8 @@ class LineFlow(flow.Flow):
         바코드가 먼 쪽이면 1번, 바닥면이면 2번, Arm 2 쪽이면 3번 굴린다. 끝면으로 선 박스는 한 번 굴리면 눕고, 같은 방법으로 이어진다.
         """
         seen: dict[str, str | None] = {}
-        shown, known, feature = [], None, None
-        for turn in range(5):
+        shown, known, feature, turned = [], None, None, False
+        for turn in range(6):
             b = self.cell.box(name)
             up = face_toward(b, (0, 0, 1))
             code, feature = self.scan(name)
@@ -885,8 +920,13 @@ class LineFlow(flow.Flow):
                 box=name, target=far)
             if not self.roll_up(name, far):
                 if face_toward(self.cell.box(name), (0, 0, 1)) == up:
-                    log("Stage 2", f"{name}: 굴렸지만 넘어가지 않았다. 못 본 긴 면 {left}을 남기고 판정한다", box=name, unseen=left)
-                    break  # 넘어가지 않고 제자리로 돌아왔다
+                    if turned:
+                        log("Stage 2", f"{name}: 반대로도 넘어가지 않았다. 못 본 긴 면 {left}을 남기고 판정한다", box=name, unseen=left)
+                        break
+                    # 속 물건이 Arm 2 쪽 반대편으로 쏠리면 넘어가는 각이 커진다. 180도 돌려 놓으면 쏠림이 Arm 2 쪽으로 와서 작아진다
+                    log("Stage 2", f"{name}: 굴렸지만 넘어가지 않았다. 스캔 지점에서 180도 돌려 반대쪽 면부터 굴린다", box=name)
+                    self.turn_around(name)
+                    turned = True
         return known, feature, shown
 
     def judge_at_scan(self, name: str) -> None:

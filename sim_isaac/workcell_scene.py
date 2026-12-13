@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import argparse
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -204,7 +205,10 @@ class Scene:
         atlas, uv = make_atlas(product, size, barcode)
         tex = OUT / "textures" / f"product{product}_{barcode}_{size[0]:.0f}x{size[1]:.0f}x{size[2]:.0f}.png"
         tex.parent.mkdir(parents=True, exist_ok=True)
-        atlas.save(tex)
+        # 다른 실행이 같은 파일을 읽는 중일 수 있어, 임시 파일에 쓴 뒤 한 번에 바꾼다 (두 흐름을 동시에 돌릴 때 반쯤 쓴 텍스처를 읽었다)
+        tmp = tex.with_name(f"{tex.stem}.{os.getpid()}.tmp.png")
+        atlas.save(tmp)
+        os.replace(tmp, tex)
         pts, sts = box_mesh(size, uv)
         mesh = UsdGeom.Mesh.Define(self.stage, f"{path}/visual")
         mesh.CreatePointsAttr([Gf.Vec3f(*p) for p in pts])

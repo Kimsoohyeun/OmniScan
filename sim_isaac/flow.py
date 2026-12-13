@@ -527,6 +527,15 @@ class Flow:
         pile = [b.top for b in self.cell.pile() if b.id != exclude]
         return max([keep_above, self.tray.wall_top, *pile]) + CLEAR_ABOVE + self.grip_h
 
+    def release_tcp(self, arm: ArmDriver, point, finger_yaw: float) -> np.ndarray | None:
+        """놓은 뒤 손을 뺄 때의 잡는 점. 고정 손가락을 박스 면에서 FIXED_GAP만큼 떼고 위로 25mm 뺀다.
+        쥔 채로는 닿아도 그만큼 떼면 닿지 않는 자리가 있어 (일렬 배치의 바코드 훼손 트레이, 손가락 -90도) 닿을 때까지 덜 뗀다. 끝내 안 되면 None."""
+        for gap in (FIXED_GAP, FIXED_GAP * 2 / 3, FIXED_GAP / 3):
+            candidate = grip_offset(self.size[1] + 2 * gap)
+            if all(arm.kin.solve_down(np.asarray(point, float) + [0, 0, up], finger_yaw, candidate) is not None for up in range(0, 30, 5)):
+                return candidate
+        return None
+
     def place(self, arm: ArmDriver, name: str, box_in_grip: np.ndarray, center_xy, yaw: float, surface: float,
               turns=None) -> None:
         """든 박스를 center_xy에 길이 방향 yaw로 내려놓고 팔을 뺀다. turns: 받아들이는 추가 회전 (기본은 180도, 끝면으로 선 박스는 90도마다)."""
@@ -545,6 +554,9 @@ class Flow:
             options.append((finger_yaw, goal - rot_z(finger_yaw) @ box_in_grip[:3, 3]))
         for finger_yaw, point in sorted(options, key=lambda o: abs(math.remainder(o[0] - cur_yaw, 2 * math.pi))):
             solve = lambda p, fy=finger_yaw: arm.kin.solve_down(p, fy, tcp)  # noqa: E731
+            release_tcp = self.release_tcp(arm, point, finger_yaw)
+            if release_tcp is None:
+                continue
             carry = self.carry_height(surface, exclude=name)
             while carry > point[2] + 10 and (solve([*point[:2], carry]) is None or solve([*start[:2], carry]) is None):
                 carry -= 5
@@ -571,7 +583,7 @@ class Flow:
                 continue
             self.release_attach(name)
             arm.gripper(jaw_angle(OPEN_GAP), 0.4)
-            release = lambda p: arm.kin.solve_down(p, finger_yaw, grip_offset(self.size[1] + 2 * FIXED_GAP))  # noqa: E731
+            release = lambda p, tcp_r=release_tcp: arm.kin.solve_down(p, finger_yaw, tcp_r)  # noqa: E731
             # 손가락이 박스 윗면 위로 빠져나오면 된다. 먼 자리에 키 큰 박스를 놓으면 50mm가 닿지 않아 닿는 만큼만 뺀다
             rise = next((up for up in range(50, 24, -5) if release(point + [0, 0, up]) is not None), 25)
             arm.line(release, point, point + [0, 0, rise], 60)
