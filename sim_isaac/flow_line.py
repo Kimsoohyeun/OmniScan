@@ -1,6 +1,6 @@
 """일렬 배치(workcell_line.yaml)에서 Stage 1~3을 이어 보는 흐름 (창 없이 실행). flow.py의 부품을 그대로 쓰고 배치에 따라 바뀌는 동작만 다시 쓴다.
 
-실행: python sim_isaac/flow_line.py              (약 20~30분)
+실행: python sim_isaac/flow_line.py              (영상을 찍으면 약 30분, --no-movie면 약 20분)
       python sim_isaac/flow_line.py --boxes 1    (스캔 지점에서 하나만 판정하고 끝내기)
       python sim_isaac/flow_line.py --only pile2 (Stage 1 없이 그 박스를 스캔 지점에 놓고 Arm 2 동작만 보기)
 결과: sim_isaac/out/flow_line/ 에 사건 기록(log.jsonl), 카메라 영상, 자동 라벨, 학습 데이터(dataset/), 영상(gif/)
