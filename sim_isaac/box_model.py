@@ -213,8 +213,8 @@ def _draw_face(product: int, w_mm: float, h_mm: float, with_barcode: bool) -> Im
 
 def make_atlas(product: int, size_mm: list[float], barcode_face: str) -> tuple[Image.Image, dict[str, tuple]]:
     """여섯 면을 세로로 쌓은 텍스처와 면별 UV 범위 (u0, v0, u1, v1). v는 아래가 0."""
-    if barcode_face not in FACES:
-        raise ValueError(f"barcode는 {list(FACES)} 중 하나여야 한다: {barcode_face}")
+    if barcode_face not in FACES and barcode_face != "none":
+        raise ValueError(f"barcode는 {list(FACES)} 중 하나이거나 none(바코드를 가림)이어야 한다: {barcode_face}")
     tiles = {f: _draw_face(product, *face_size_mm(f, size_mm), f == barcode_face) for f in FACES}
     width, height = max(t.width for t in tiles.values()), sum(t.height for t in tiles.values())
     atlas = Image.new("RGB", (width, height))
