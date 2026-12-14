@@ -94,9 +94,9 @@ ROLL_SPEED = 60.0  # 굴리는 각속도 (도/초)
 ROLL_OPEN_WAIT = 0.2  # 굴린 끝에서 손을 연 뒤 다 열릴 때까지 기다리는 시간 (초)
 ROLL_RETRACT_AWAY = 15.0  # 놓은 뒤 손을 뺄 방향: 그리퍼 축(박스 위쪽 축)에서 가까운 면 바깥으로 기울인 각 (도).
 # 축을 따라만 빼면 면에 붙은 고정 손가락이 박스를 67도에서 60도로 끌어 되돌렸다 (seed 2 납작 박스)
-ROLL_RETRACT_MARGIN = 5.0  # 잡은 깊이보다 이만큼은 꼭 뺀다. 굴릴 수 있는 각은 이 자세에 팔이 닿는지로 정해진다
-ROLL_RETRACT_MORE = 12.0  # 팔이 닿으면 잡은 깊이보다 이만큼까지 뺀다. 깊이+5mm에서 멈추면 손가락 끝이 윗모서리 옆에 남아
-# 72도로 기댄 박스를 받쳤고, 팔이 대기 자세로 돌아가며 박스를 되돌렸다
+ROLL_RETRACT_MORE = 12.0  # 잡은 깊이보다 이만큼 뺀다. 굴릴 수 있는 각은 이 자세에 팔이 닿는지로 정해진다. 깊이+5mm에서 멈추면
+# 손가락 끝이 박스가 넘어가는 길에 남아 72도(높이 25)와 69도(높이 40, seed 1 정육면체)로 기댄 박스를 받쳤고, 팔이 대기 자세로
+# 돌아가며 박스를 되돌렸다. 박스를 1도 덜 기울이더라도 끝까지 빼는 편이 낫다
 PLATE_GAP = 35.0  # 받침에 놓은 박스의 가까운 아래 모서리와 벨트 가장자리 사이. 팔에서 멀수록 더 기울일 수 있지만(경사 12도에서
 # 30이면 높이 40 박스 64도, 35면 65도, 40이면 66도) 경사판은 멀수록 높아져 박스를 든 채 위에서 내려올 여유가 준다 (40이면 35mm)
 PLATE_GAP_TALL = 30.0  # 높이가 40mm를 넘는 박스(끝면으로 선 50mm 박스). 35면 놓을 때 위로 들 여유가 35mm로 준다
@@ -313,7 +313,7 @@ class LineFlow(flow.Flow):
         self.pick_fails: dict[str, tuple[int, np.ndarray]] = {}  # 박스 -> (이 자리에서 집기 실패한 횟수, 그때 위치)
         self.step = 0
         self.stats |= {"line_picks": 0, "belt_moves": 0, "scanned": 0, "rolls": 0, "roll_fails": 0, "wrist_shots": 0, "misplaced": 0, "straightened": 0,
-                       "end_reads": 0, "unrollable": 0, "replaced": 0}
+                       "end_reads": 0, "unrollable": 0, "replaced": 0, "handed_off": 0}
         self.belt_start = cfg["belt"]["center_x"] - cfg["belt"]["length"] / 2
         self.slot_xs = self.slot_band()
         self.table_cam = "table"
@@ -498,8 +498,8 @@ class LineFlow(flow.Flow):
         return min(ROLL_DEPTH, max(MIN_ROLL_DEPTH, height - ROLL_TIP))
 
     def roll_retract(self, height: float) -> float:
-        """굴린 뒤 꼭 빼야 하는 거리: 잡은 깊이 + ROLL_RETRACT_MARGIN."""
-        return self.roll_depth(height) + ROLL_RETRACT_MARGIN
+        """굴린 뒤 빼는 거리: 잡은 깊이 + ROLL_RETRACT_MORE."""
+        return self.roll_depth(height) + ROLL_RETRACT_MORE
 
     @staticmethod
     def roll_back(a: float) -> np.ndarray:
@@ -582,7 +582,9 @@ class LineFlow(flow.Flow):
         with self.film(f"flip_{self.stats['rolls']:02d}_{name}", "movie_flip", 4):
             self.roll(name, limit)
         b = self.cell.box(name)
-        ok = face_toward(b, (0, 0, 1)) == target and b.tilt < MAX_TILT
+        # 넘어간 박스는 받침 경사에 걸쳐 기울곤 한다 (seed 1: 목표 면이 위인데 18도 기울어 실패로 셌다). 반듯이 눕히는 것은
+        # 아래 recenter가 하고, 눕히지 못하면 예외가 난다. 그래서 성공은 위를 보는 면으로만 가린다
+        ok = face_toward(b, (0, 0, 1)) == target
         if not ok:
             self.stats["roll_fails"] += 1
         log("뒤집기", f"{name}을 받침에서 {limit:.0f}도까지 굴리고 놓음: 위를 보는 면 {face_toward(b, (0, 0, 1))}"
@@ -729,6 +731,18 @@ class LineFlow(flow.Flow):
         log("Stage 2", f"{name}을 제자리에서 돌림: 길이 방향 {math.degrees(math.remainder(b.yaw - yaw0, 2 * math.pi)):.0f}도", box=name)
         return True
 
+    def inspect_far(self, name: str, code: str) -> None:
+        """윗면에서 바코드를 읽었을 때, 아직 보지 않은 먼 쪽 면을 한 장 더 찍어 파손 검사에 넣는다. 윗면만 보면 다른 면의 파손을
+        놓친다 (이전 20배치에서 바코드가 아닌 면의 파손은 1/12). 굴린 뒤라면 먼 쪽 면은 처음의 바닥면이다. 옆에서 찍은 등록 사진이
+        없는 상품(DB에 없거나 턴테이블에서 새로 등록한 상품)은 비교할 수 없으므로 찍지 않는다."""
+        if code not in self.db or self.seen_flats is None or self.seen_flats[0] != name \
+                or not any(k[0] == self.db[code] and k[1] == "side" for k in self.ref_flats):
+            return
+        face = face_toward(self.cell.box(name), LOOK["far"])
+        if any(f == face for f, _, _ in self.seen_flats[1]):
+            return
+        self.wrist_read(name, "far")
+
     def turn_quarter(self, name: str) -> bool:
         """스캔 지점의 정육면체에 가까운 박스를 제자리에서 90도 돌린다. 어느 쪽으로도 집어 놓지 못하면 (박스를 건드리지 않았을 때) False."""
         yaw0 = self.cell.box(name).yaw
@@ -747,9 +761,10 @@ class LineFlow(flow.Flow):
             return True
         return False
 
-    def recenter(self, name: str, phase: str = "굴린 뒤", yaw: float | None = None, retry: bool = True) -> None:
+    def recenter(self, name: str, phase: str = "굴린 뒤", yaw: float | None = None, retry: bool = True, to=None) -> None:
         """박스를 다시 집어 스캔 지점 가운데에 놓는다. yaw가 없으면 길이 방향을 벨트에 맞추고, 있으면 그 방향으로 놓는다.
-        놓을 자세까지 풀리는 집기만 쓴다."""
+        놓을 자세까지 풀리는 집기만 쓴다. to: 스캔 지점 대신 놓을 벨트 위 xy (놓은 자리는 확인하지 않는다)."""
+        xy = self.scan_xy if to is None else np.asarray(to, float)
         arm = self.cell.arms["arm2"]
         b = self.cell.box(name)
         if yaw is None:
@@ -761,7 +776,7 @@ class LineFlow(flow.Flow):
         # 뒤집기 받침(12도 경사)에서 넘어가지 못하고 돌아온 박스와 경사에 걸쳐 넘어간 박스는 12~14도 기운다. 받침 근처에서는 20도까지 집는다
         tilt_ok = PLATE_MAX_TILT if b.center[1] < -self.cfg["belt"]["width"] / 2 + 20 else MAX_TILT
         options = [g for g in self.reachable("arm2", b, self.cell.pile(), tilt_ok)
-                   if any(arm.kin.solve_down([*self.scan_xy, self.z0 + self.held_dims(name)[1] + 1], g.finger_yaw + yaw - b.yaw + t, tcp) is not None
+                   if any(arm.kin.solve_down([*xy, self.z0 + self.held_dims(name)[1] + 1], g.finger_yaw + yaw - b.yaw + t, tcp) is not None
                           for t in turns)]
         box_in_grip = self.grasp_box(arm, name, options, record=False)
         if box_in_grip is None:
@@ -772,7 +787,9 @@ class LineFlow(flow.Flow):
                        f"놓을 방향 {math.degrees(yaw):.0f}도, 가운데 {np.round(b.center, 1).tolist()}, 기운 각 {math.degrees(b.tilt):.1f}도", box=name)
             raise RuntimeError(f"Arm 2가 {name}을 스캔 지점에 맞춰 놓으려고 집지 못했다 ({phase})")
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
-        self.place(arm, name, box_in_grip, tuple(self.scan_xy), yaw, self.z0, turns=tuple(turns))
+        self.place(arm, name, box_in_grip, tuple(xy), yaw, self.z0, turns=tuple(turns))
+        if to is not None:
+            return
         try:
             self.check_placed(name, f"{phase} 스캔 지점에 놓기")
         except RuntimeError as error:
@@ -1232,6 +1249,24 @@ class LineFlow(flow.Flow):
                 return b
         return None
 
+    def hand_off(self, boxes: list[Box]) -> bool:
+        """판정이 끝나 벨트에 남은 박스를 Arm 2가 집어 벨트로 내보냈을 때의 자리(EXIT_X 너머)로 옮긴다. 더미가 스캔 지점 가까이 있어
+        벨트를 돌려 내보낼 수 없고(clear_scan), 그 박스 때문에 Arm 2가 더미에서 바로 집어 올 박스도 없을 때만 쓴다.
+        seed 1에서 정상 판정한 정육면체가 스캔 지점에 남아 나머지 5개를 사람에게 넘겼다."""
+        done = sorted((b for b in boxes if b.id in self.done), key=lambda b: -b.center[0])
+        if not done or self.arm2_direct([b for b in boxes if b.id not in self.done]) is None:
+            return False
+        for b in done:
+            try:
+                self.recenter(b.id, "판정이 끝나 벨트 끝으로 옮기려고", to=(EXIT_X + 10.0, self.scan_xy[1]))
+            except (Unreachable, RuntimeError) as error:
+                log("벨트", f"{b.id}을 Arm 2가 벨트 끝으로 옮기지 못했다: {error}", box=b.id)
+                return False
+            self.stats["handed_off"] += 1
+            self.finish(b.id)
+            log("벨트", f"더미가 스캔 지점 가까이 있어 벨트를 돌리지 않고 Arm 2가 {b.id}을 벨트 끝으로 옮김 (다음 공정으로 넘어간 것으로 처리)", box=b.id)
+        return True
+
     def clear_scan(self, boxes: list[Box]) -> bool:
         """판정이 끝나 스캔 지점에 남은 박스를 벨트 끝으로 내보낸다. 줄 서지 않은 박스가 스캔 지점까지 밀려오지 않을 때만."""
         done = [b for b in boxes if b.id in self.done]
@@ -1450,6 +1485,7 @@ class LineFlow(flow.Flow):
             rescan = True
             if code:
                 self.code_on_top = True
+                self.inspect_far(name, code)
                 return code, feature, shown
             if name in self.tracked and not known:
                 # 턴테이블에서 읽어 붙여 둔 바코드가 있다 (끝면 바코드처럼 굴려도 올라오지 않는 박스가 많다). 다시 찾으며 굴리지 않는다
@@ -1517,9 +1553,28 @@ class LineFlow(flow.Flow):
             rolled += 1
             if not self.roll_up(name, far):
                 if known:
-                    return known, feature, shown  # 바코드는 읽어 두었다. 올리지 못했어도 그 값으로 판정한다
+                    # 바코드는 읽어 두었다. 올리지 못했어도 그 값으로 판정한다. 윗면이 바뀌었으면 외관은 새 윗면으로 비교한다
+                    # (seed 1: 굴리기 전에 찍은 옆면 사진으로 외관을 비교하고 신상품 등록 사진으로도 남겼다)
+                    now_up = face_toward(self.cell.box(name), (0, 0, 1))
+                    if now_up != up:
+                        code, feature = self.scan(name)
+                        shown.append({"face": now_up, "rolls": rolled, "result": code or "못 읽음"})
+                        if code:
+                            self.code_on_top = True
+                            return code, feature, shown
+                    return known, feature, shown
                 if face_toward(self.cell.box(name), (0, 0, 1)) == up:
                     if turned:
+                        now = self.cell.box(name)
+                        ends = [face for face in FACES if face not in seen and face not in rollable_faces(now)]
+                        if ends and abs(float(now.dims[0] - now.dims[1])) < 3 and not quartered:
+                            # 정육면체는 90도 돌리면 벨트 방향 끝의 면을 먼 쪽에서 보고 읽을 수 있다 (seed 1: 옆면 바코드를 못 보고 판정)
+                            log("Stage 2", f"{name}: 반대로도 넘어가지 않았다. 길이와 폭이 같은 박스라 제자리에서 90도 돌려 벨트 방향 끝의 면 "
+                                           f"{ends}을 먼 쪽과 Arm 2 쪽으로 보낸다", box=name, unseen=ends)
+                            quartered = True
+                            if self.turn_quarter(name):
+                                rescan, faced, turned = False, False, False
+                                continue
                         log("Stage 2", f"{name}: 반대로도 넘어가지 않았다. 못 본 긴 면 {left}을 남기고 판정한다", box=name, unseen=left)
                         break
                     # 속 물건이 Arm 2 쪽 반대편으로 쏠리면 넘어가는 각이 커진다. 180도 돌려 놓으면 쏠림이 Arm 2 쪽으로 와서 작아진다
@@ -1660,6 +1715,9 @@ class LineFlow(flow.Flow):
                     continue
                 direct = front is None
                 front = front or self.arm2_direct(boxes)
+                if front is None and self.hand_off(boxes):
+                    gave_up = False
+                    continue
                 if front is None:
                     if todo:
                         log("Stage 1", "놓을 자리도, 스캔 지점으로 보낼 박스도 없다. 사람 호출", todo=[b.id for b in todo])
@@ -1746,7 +1804,7 @@ class LineFlow(flow.Flow):
         log("끝", f"판정 {self.stats['scanned']}개, 집기 {self.stats['picks']}번 (Arm 1 줄 세우기 {self.stats['line_picks']}번, "
                  f"재시도 {self.stats['pick_retries']}번, 임시 고정 {self.stats['attached']}번), 밀기 {self.stats['pushes']}번, "
                  f"벨트 이동 {self.stats['belt_moves']}번, 굴리기 {self.stats['rolls']}번 (실패 {self.stats['roll_fails']}번), "
-                 f"Arm 2가 줄 맞춤 {self.stats['straightened']}번, 잘못 놓음 {self.stats['misplaced']}번, 스캔 지점에 다시 놓음 {self.stats['replaced']}번, 떨어뜨림 {self.stats['dropped']}번, 처리 실패 {self.stats['failed']}번, 벨트에 남은 박스 {left}", **self.stats)
+                 f"Arm 2가 줄 맞춤 {self.stats['straightened']}번, 잘못 놓음 {self.stats['misplaced']}번, 스캔 지점에 다시 놓음 {self.stats['replaced']}번, 벨트 끝으로 옮김 {self.stats['handed_off']}번, 떨어뜨림 {self.stats['dropped']}번, 처리 실패 {self.stats['failed']}번, 벨트에 남은 박스 {left}", **self.stats)
         import json
 
         summary = {"stats": self.stats, "outcomes": self.outcomes, "holds": self.holds}
