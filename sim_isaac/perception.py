@@ -1,0 +1,245 @@
+"""상부 RGB-D 카메라로 박스를 찾는다: 분할 마스크(seg_train.py의 모델 또는 정답) + 깊이 → 박스마다 위치, 방향, 크기, 층, 종류.
+Isaac Sim 없이 numpy와 OpenCV만 쓴다. 지금 흐름(flow_line.py)이 쓰는 정답 박스 자세를 대신할 인지 단계다.
+
+실행: python sim_isaac/perception.py                 (정답 마스크로 깊이 계산만 시험)
+      python sim_isaac/perception.py --model         (학습한 분할 모델로 끝까지 시험)
+결과: 검증 장면에서 정답 자세와의 차이 (위치, 방향, 층, 종류 맞춤)
+
+계산
+  1. 마스크 안의 깊이 픽셀을 3차원 점으로 바꾼다 (카메라 위치와 화각은 설정값).
+  2. 가장 높은 면(윗면 높이에서 4mm 안의 점)을 윗면으로 보고, 그 점들의 최소 넓이 사각형으로 윗면 가운데, 방향, 가로세로를 잰다.
+  3. 종류: 박스 종류 표(box_types)의 모든 종류와 눕는 방향 중 윗면 가로세로와 높이가 가장 잘 맞는 것.
+     높이는 윗면 높이 그대로(1층)이거나, 아래에 다른 박스가 있으면 그 박스의 윗면 높이를 뺀 것(2층)으로 본다.
+  4. 깊이에는 Astra S를 흉내 낸 잡음(거리 제곱에 비례하는 표준편차, 모서리 근처 빈 픽셀)을 얹어 시험한다.
+
+가정
+  - 카메라 위치와 방향은 설정값 그대로다. 실물에서는 벨트 위 표식으로 보정해야 한다
+  - 박스 종류 표 안의 크기만 알아본다. 표에 없는 크기는 가장 가까운 것으로 잘못 붙는다 (신상품의 크기는 등록 때 잰다)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+from pathlib import Path
+
+import cv2
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+TOP_BAND = 4.0  # 윗면으로 볼 높이 폭 (mm)
+
+
+def camera(cfg: dict, name: str = "top") -> dict:
+    """설정의 고정 카메라 (workcell_scene.line_cameras와 같은 식). 화면 가로가 hfov."""
+    c = cfg["cameras"][name]
+    z0 = cfg["plane_height"]
+    eye = np.array(c["eye"], float) + [0, 0, z0]
+    target = np.array(c["target"], float) + [0, 0, z0]
+    fwd = (target - eye) / np.linalg.norm(target - eye)
+    right = np.cross(fwd, np.asarray(c.get("up", (0, 0, 1)), float))
+    right /= np.linalg.norm(right)
+    down = np.cross(fwd, right)
+    w, h = c["resolution"]
+    f = (w / 2) / math.tan(math.radians(c["hfov"] / 2))
+    return {"eye": eye, "R": np.stack([right, down, fwd]), "f": f, "cx": w / 2, "cy": h / 2, "res": (w, h)}
+
+
+def to_world(cam: dict, depth: np.ndarray, mask: np.ndarray) -> np.ndarray:
+    """마스크 안의 픽셀을 월드 좌표 점으로 (mm). depth는 영상 평면까지의 거리 (mm)."""
+    v, u = np.nonzero(mask & np.isfinite(depth) & (depth > 0))
+    z = depth[v, u].astype(float)
+    pc = np.stack([(u + 0.5 - cam["cx"]) / cam["f"] * z, (v + 0.5 - cam["cy"]) / cam["f"] * z, z], 1)
+    return pc @ cam["R"] + cam["eye"]
+
+
+def project(cam: dict, pts: np.ndarray) -> np.ndarray:
+    pc = (np.asarray(pts, float) - cam["eye"]) @ cam["R"].T
+    return np.stack([cam["f"] * pc[:, 0] / pc[:, 2] + cam["cx"], cam["f"] * pc[:, 1] / pc[:, 2] + cam["cy"]], 1)
+
+
+def astra_noise(depth: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+    """Astra S 비슷한 깊이 잡음: 표준편차 = 1.5mm × (거리/500mm)², 1mm 단위로 끊음, 깊이가 크게 바뀌는 모서리 근처 20%는 빈 값(0)."""
+    d = depth.astype(np.float32)
+    noisy = d + rng.normal(0, 1, d.shape) * 1.5 * (d / 500) ** 2
+    noisy = np.round(noisy)
+    edge = cv2.morphologyEx(d, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 8
+    edge = cv2.dilate(edge.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    noisy[edge & (rng.random(d.shape) < 0.2)] = 0
+    return noisy
+
+
+def shapes(cfg: dict) -> list[tuple[str, tuple[float, float], float]]:
+    """(종류, 윗면 가로세로(긴 것부터), 높이) 후보: 종류마다 세 방향으로 눕힌 것."""
+    out = []
+    for kind, (l, w, h) in cfg["box_types"].items():
+        for top, height in (((l, w), h), ((l, h), w), ((w, h), l)):
+            entry = (kind, tuple(sorted(top, reverse=True)), height)
+            if entry not in out:
+                out.append(entry)
+    return out
+
+
+def measure(cam: dict, depth: np.ndarray, mask: np.ndarray, z0: float) -> dict | None:
+    """마스크 하나의 윗면 (가운데, 방향, 가로세로, 높이)."""
+    m = cv2.erode(mask.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    pts = to_world(cam, depth, m if m.sum() > 20 else mask)
+    if len(pts) < 15:
+        return None
+    top_z = float(np.percentile(pts[:, 2], 95))
+    top = pts[pts[:, 2] > top_z - TOP_BAND]
+    if len(top) < 10:
+        return None
+    (cx, cy), (a, b), ang = cv2.minAreaRect(top[:, :2].astype(np.float32))
+    yaw = math.radians(ang) if a >= b else math.radians(ang + 90)
+    return {"xy": np.array([cx, cy]), "top": (max(a, b), min(a, b)), "yaw": yaw, "top_h": top_z - z0, "points": top}
+
+
+def classify(found: list[dict], cfg: dict) -> None:
+    """종류, 높이, 층을 고른다. 높은 것부터: 아래에 있는(윗면이 더 낮고 겹치는) 박스의 윗면 높이를 받침으로 본다."""
+    cands = shapes(cfg)
+    for k, f in enumerate(found):
+        supports = [0.0]
+        for o in found:
+            if o is not f and o["top_h"] < f["top_h"] - 10:
+                d = np.linalg.norm(o["xy"] - f["xy"])
+                if d < (max(o["top"]) + max(f["top"])) / 2:
+                    supports.append(o["top_h"])
+        best = None
+        for kind, (tl, tw), h in cands:
+            for s in supports:
+                # 위에서 보이는 윗면은 가려진 만큼 작게 재므로 큰 쪽으로 어긋나는 것만 크게 벌한다
+                err = abs(f["top_h"] - s - h) * 1.5 + max(0, f["top"][0] - tl) + max(0, f["top"][1] - tw) \
+                    + 0.4 * max(0, tl - f["top"][0]) + 0.4 * max(0, tw - f["top"][1])
+                if best is None or err < best[0]:
+                    best = (err, kind, h, s)
+        f.update(type=best[1], height=best[2], layer=int(best[3] > 0), center=np.array([*f["xy"], f["top_h"] - best[2] / 2]),
+                 fit_err=best[0])
+
+
+def perceive(cfg: dict, depth: np.ndarray, masks: list[np.ndarray]) -> list[dict]:
+    cam = camera(cfg)
+    z0 = cfg["plane_height"]
+    found = []
+    for i, m in enumerate(masks):
+        r = measure(cam, depth, m, z0)
+        if r is not None:
+            r["mask_index"] = i
+            found.append(r)
+    classify(found, cfg)
+    return found
+
+
+def yaw_error(est: float, rot: np.ndarray, top_dims) -> float:
+    """윗면의 긴 쪽 방향 차이 (도, 180도 대칭. 정사각형 윗면은 90도 대칭)."""
+    R = np.asarray(rot)
+    axes = [R[:, i] for i in range(3)]
+    horiz = [a for a in axes if abs(a[2]) < 0.7]
+    long_axis = max(horiz, key=lambda a: np.hypot(a[0], a[1])) if horiz else axes[0]
+    gt = math.atan2(long_axis[1], long_axis[0])
+    period = math.pi / 2 if abs(top_dims[0] - top_dims[1]) < 3 else math.pi
+    d = (est - gt) % period
+    return math.degrees(min(d, period - d))
+
+
+def gt_top_dims(box: dict) -> tuple[float, float]:
+    R = np.asarray(box["rot"])
+    vertical = int(np.argmax(np.abs(R[2, :])))
+    dims = [box["size"][i] for i in range(3) if i != vertical]
+    return tuple(sorted(dims, reverse=True))
+
+
+def covered(b: dict, boxes: list[dict]) -> bool:
+    """정답 자세로 보아 위에 다른 박스가 얹혀 있는가."""
+    for o in boxes:
+        if o is not b and o["center"][2] > b["center"][2] + 10 and \
+                np.linalg.norm(np.subtract(o["center"][:2], b["center"][:2])) < (max(o["size"]) + max(b["size"])) / 2 * 0.8:
+            return True
+    return False
+
+
+def evaluate(cfg: dict, folders: list[Path], model=None, noise: bool = True, limit: int = 0, only: set | None = None) -> dict:
+    """only: 이 장면(파일 앞부분 경로)만 본다. 학습에 쓰지 않은 검증 장면만 재려고 쓴다."""
+    import seg_train
+    rng = np.random.default_rng(0)
+    stats = {"gt": 0, "found": 0, "pos": [], "yaw": [], "layer_ok": 0, "type_ok": 0, "visible_gt": 0, "false": 0,
+             "open_pos": [], "open_yaw": [], "open_type": [], "confusion": {}}
+    for folder in folders:
+        meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+        for scene in meta[: limit or None]:
+            stem = folder / f"{scene['sample']:05d}"
+            if only is not None and stem.resolve() not in only:
+                continue
+            depth = np.load(f"{stem}_top_depth.npy").astype(np.float32)
+            if noise:
+                depth = astra_noise(depth, rng)
+            gt_mask = cv2.imread(f"{stem}_top_mask.png", cv2.IMREAD_UNCHANGED)
+            if model is None:
+                masks = [gt_mask == i for i in range(1, len(scene["boxes"]) + 1)]
+            else:
+                rgb = cv2.imread(f"{stem}_top.png")[..., ::-1].copy()
+                masks = [p["mask"] for p in seg_train.predict(model, rgb)]
+            found = perceive(cfg, depth, masks)
+            gts = [gt_mask == i for i in range(1, len(scene["boxes"]) + 1)]
+            pairs = seg_train.match([masks[f["mask_index"]] for f in found], gts, 0.3)
+            stats["gt"] += len(scene["boxes"])
+            stats["visible_gt"] += sum(g.sum() >= seg_train.MIN_AREA for g in gts)
+            stats["found"] += len(pairs)
+            stats["false"] += len(found) - len(pairs)
+            for i, j, _ in pairs:
+                f, b = found[i], scene["boxes"][j]
+                stats["pos"].append(float(np.linalg.norm(f["center"][:2] - np.array(b["center"][:2]))))
+                stats["yaw"].append(yaw_error(f["yaw"], b["rot"], gt_top_dims(b)))
+                gt_layer = int(b["height"] > max(b["size"]) / 2 + 8)
+                stats["layer_ok"] += f["layer"] == gt_layer
+                stats["type_ok"] += f["type"] == b["type"]
+                key = f"{b['type']}->{f['type']}"
+                if f["type"] != b["type"]:
+                    stats["confusion"][key] = stats["confusion"].get(key, 0) + 1
+                if not covered(b, scene["boxes"]):  # 위에 다른 박스가 없는 것: Arm 1이 먼저 다루는 박스
+                    stats["open_pos"].append(stats["pos"][-1])
+                    stats["open_yaw"].append(stats["yaw"][-1])
+                    stats["open_type"].append(f["type"] == b["type"])
+    n = max(stats["found"], 1)
+    return {"scenes_boxes": stats["gt"], "visible": stats["visible_gt"], "found": stats["found"], "false": stats["false"],
+            "pos_mm_median": float(np.median(stats["pos"])) if stats["pos"] else None,
+            "pos_mm_p95": float(np.percentile(stats["pos"], 95)) if stats["pos"] else None,
+            "yaw_deg_median": float(np.median(stats["yaw"])) if stats["yaw"] else None,
+            "yaw_deg_p95": float(np.percentile(stats["yaw"], 95)) if stats["yaw"] else None,
+            "layer_acc": stats["layer_ok"] / n, "type_acc": stats["type_ok"] / n,
+            "open_boxes": len(stats["open_pos"]),
+            "open_pos_mm_median": float(np.median(stats["open_pos"])), "open_pos_mm_p95": float(np.percentile(stats["open_pos"], 95)),
+            "open_yaw_deg_median": float(np.median(stats["open_yaw"])), "open_yaw_deg_p95": float(np.percentile(stats["open_yaw"], 95)),
+            "open_type_acc": float(np.mean(stats["open_type"])), "confusion": stats["confusion"]}
+
+
+def main() -> None:
+    import sys
+    sys.path.insert(0, str(HERE))
+    from config import load_config
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", action="store_true")
+    parser.add_argument("--weights", default="", help="분할 모델 파일 (기본 out/seg/model.pt)")
+    parser.add_argument("--data", default="out/perception")
+    parser.add_argument("--limit", type=int, default=0)
+    parser.add_argument("--no-noise", action="store_true")
+    parser.add_argument("--val-only", action="store_true", help="seg_train.py가 검증용으로 뗀 장면(마지막 10%)만 본다")
+    args = parser.parse_args()
+    cfg = load_config("workcell_line.yaml")
+    folders = [p for p in sorted((HERE / args.data).iterdir()) if (p / "meta.json").exists()]
+    model = None
+    if args.model:
+        import seg_train
+        model = seg_train.load_model(Path(args.weights)) if args.weights else seg_train.load_model()
+    only = None
+    if args.val_only:
+        import seg_train
+        stems = sorted({s for s, _ in seg_train.samples()})
+        only = {s.resolve() for s in stems[-max(1, len(stems) // 10):]}
+    res = evaluate(cfg, folders, model, noise=not args.no_noise, limit=args.limit, only=only)
+    print(json.dumps(res, ensure_ascii=False, indent=1, default=float))
+
+
+if __name__ == "__main__":
+    main()
