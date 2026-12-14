@@ -29,14 +29,19 @@ FACES: dict[str, tuple[np.ndarray, np.ndarray]] = {
     "side2": (np.array([1, 0, 0]), np.array([0, 0, 1])),
 }
 
-PALETTE = [
+PALETTE = [  # 상품 번호 -> (바탕색, 무늬색). 무늬 모양은 상품 번호를 3으로 나눈 나머지로 정한다 (줄무늬, 물방울, 세모)
     ((214, 69, 65), (255, 226, 140)),
     ((38, 110, 180), (235, 245, 255)),
     ((56, 142, 84), (250, 240, 120)),
     ((242, 153, 32), (70, 40, 20)),
     ((120, 70, 160), (240, 220, 250)),
     ((30, 150, 160), (255, 255, 255)),
+    ((230, 210, 60), (40, 60, 140)),
+    ((200, 90, 150), (30, 30, 30)),
+    ((90, 90, 95), (240, 120, 40)),
+    ((150, 200, 230), (180, 30, 40)),
 ]
+DAMAGES = ("torn", "crushed", "wet")  # 겉면 파손: 찢어져 속 골판지가 보임, 눌려 접힌 자국과 그늘, 젖은 얼룩
 
 
 @dataclass(frozen=True)
@@ -178,7 +183,80 @@ def face_size_mm(face: str, size_mm: list[float]) -> tuple[float, float]:
     return float(np.abs(u) @ s), float(np.abs(v) @ s)
 
 
-def _draw_face(product: int, w_mm: float, h_mm: float, with_barcode: bool) -> Image.Image:
+def barcode_scale(w_mm: float, h_mm: float) -> float | None:
+    """이 면에 넣을 EAN-13의 배율. 표준 크기(1.0)가 들어가지 않으면 표준이 허용하는 가장 작은 80%로 줄인다. 그래도 안 되면 None."""
+    bw = (BARCODE_MODULES + QUIET_LEFT + QUIET_RIGHT) * MODULE_MM
+    bh = BAR_HEIGHT_MM + 4 * MODULE_MM
+    return next((k for k in (1.0, 0.8) if bw * k <= w_mm and bh * k <= h_mm), None)
+
+
+def _barcode_image(product: int, scale: float) -> Image.Image:
+    _, bits = ean13(product)
+    bw = (BARCODE_MODULES + QUIET_LEFT + QUIET_RIGHT) * PX_PER_MODULE
+    bh = round(BAR_HEIGHT_MM * PX_PER_MM) + 4 * PX_PER_MODULE
+    img = Image.new("RGB", (bw, bh), (250, 250, 250))
+    d = ImageDraw.Draw(img)
+    for i, b in enumerate(bits):
+        if b == "1":
+            x = (QUIET_LEFT + i) * PX_PER_MODULE
+            d.rectangle([x, 6, x + PX_PER_MODULE - 1, bh - 7], fill=(10, 10, 10))
+    if scale != 1.0:  # 막대 하나가 정수 픽셀이 되게 크게 그린 뒤 줄인다
+        img = img.resize((round(bw * scale), round(bh * scale)), Image.LANCZOS)
+    return img
+
+
+def _draw_damage(img: Image.Image, kind: str, keep: tuple | None, seed: int) -> None:
+    """겉면 파손을 그린다. keep(바코드 자리)은 피해서, 바코드는 읽히고 외관만 달라지게 한다."""
+    rng = np.random.default_rng(seed)
+    w, h = img.size
+    m = min(w, h)
+    corners = [(0, 0), (w, 0), (w, h), (0, h)]
+    if keep:  # 바코드에서 가장 먼 모서리 쪽에 둔다
+        kx, ky = (keep[0] + keep[2]) / 2, (keep[1] + keep[3]) / 2
+        corners.sort(key=lambda c: -math.hypot(c[0] - kx, c[1] - ky))
+    cx, cy = corners[0]
+    d = ImageDraw.Draw(img, "RGBA")
+    if kind == "torn":  # 모서리에서 찢겨 나간 자리: 들쭉날쭉한 테두리, 속 골판지 색과 골 무늬
+        r = 0.7 * m
+        n = 22
+        pts = []
+        for k in range(n + 1):
+            a = math.pi / 2 * k / n
+            rr = r * rng.uniform(0.7, 1.15)
+            pts.append((cx + (rr * math.cos(a) if cx == 0 else -rr * math.cos(a)), cy + (rr * math.sin(a) if cy == 0 else -rr * math.sin(a))))
+        pts.append((cx, cy))
+        step = max(6, m // 18)
+        img_mask = Image.new("L", img.size, 0)
+        ImageDraw.Draw(img_mask).polygon(pts, fill=255)
+        inner = Image.new("RGB", img.size, (196, 160, 110))
+        di = ImageDraw.Draw(inner)
+        for x in range(0, w, step):  # 골판지의 골
+            di.line([(x, 0), (x, h)], fill=(150, 115, 70), width=max(2, step // 3))
+        img.paste(inner, (0, 0), img_mask)
+        d.line(pts[:-1], fill=(245, 240, 225, 255), width=max(3, m // 40))  # 찢긴 겉종이의 흰 테두리
+    elif kind == "crushed":  # 눌려 접힌 자국: 모서리에서 뻗은 어두운 주름과 그늘
+        for _ in range(4):
+            a = rng.uniform(0.15, 1.4)
+            length = rng.uniform(0.45, 0.9) * m
+            sx = cx + (1 if cx == 0 else -1) * rng.uniform(0, 0.25) * m
+            sy = cy + (1 if cy == 0 else -1) * rng.uniform(0, 0.25) * m
+            ex = sx + (1 if cx == 0 else -1) * length * math.cos(a)
+            ey = sy + (1 if cy == 0 else -1) * length * math.sin(a)
+            d.line([(sx, sy), (ex, ey)], fill=(20, 15, 10, 200), width=max(4, m // 25))
+            d.line([(sx + 4, sy + 4), (ex + 4, ey + 4)], fill=(255, 255, 255, 110), width=max(2, m // 50))
+        r = 0.6 * m
+        d.pieslice([cx - r, cy - r, cx + r, cy + r], 0, 360, fill=(0, 0, 0, 130))  # 눌려 꺼진 자리의 그늘
+    elif kind == "wet":  # 젖은 얼룩: 겹친 갈색 반투명 덩어리
+        for _ in range(7):
+            r = rng.uniform(0.15, 0.32) * m
+            x = cx + (1 if cx == 0 else -1) * rng.uniform(0.05, 0.55) * m
+            y = cy + (1 if cy == 0 else -1) * rng.uniform(0.05, 0.55) * m
+            d.ellipse([x - r, y - r, x + r, y + r], fill=(90, 60, 25, 120))
+    else:
+        raise ValueError(f"damage는 {DAMAGES} 중 하나여야 한다: {kind}")
+
+
+def _draw_face(product: int, w_mm: float, h_mm: float, with_barcode: bool, damage: str | None = None, seed: int = 0) -> Image.Image:
     base, accent = PALETTE[product % len(PALETTE)]
     w, h = round(w_mm * PX_PER_MM), round(h_mm * PX_PER_MM)
     img = Image.new("RGB", (w, h), base)
@@ -196,26 +274,30 @@ def _draw_face(product: int, w_mm: float, h_mm: float, with_barcode: bool) -> Im
     else:
         d.polygon([(w // 2, h // 8), (w * 7 // 8, h * 7 // 8), (w // 8, h * 7 // 8)], fill=accent)
     d.rectangle([0, 0, w - 1, h - 1], outline=(25, 25, 25), width=max(4, m // 45))
+    keep = None
     if with_barcode:
-        _, bits = ean13(product)
-        bw = (BARCODE_MODULES + QUIET_LEFT + QUIET_RIGHT) * PX_PER_MODULE
-        bh = round(BAR_HEIGHT_MM * PX_PER_MM) + 4 * PX_PER_MODULE
-        if bw > w or bh > h:
-            raise ValueError(f"바코드({bw / PX_PER_MM:.1f}mm)가 면({w_mm}x{h_mm}mm)보다 크다")
-        x0, y0 = (w - bw) // 2, (h - bh) // 2
-        d.rectangle([x0, y0, x0 + bw - 1, y0 + bh - 1], fill=(250, 250, 250))
-        for i, b in enumerate(bits):
-            if b == "1":
-                x = x0 + (QUIET_LEFT + i) * PX_PER_MODULE
-                d.rectangle([x, y0 + 6, x + PX_PER_MODULE - 1, y0 + bh - 7], fill=(10, 10, 10))
+        scale = barcode_scale(w_mm, h_mm)
+        if scale is None:
+            raise ValueError(f"바코드가 면({w_mm}x{h_mm}mm)보다 크다 (80%로 줄여도)")
+        bar = _barcode_image(product, scale)
+        x0, y0 = (w - bar.width) // 2, (h - bar.height) // 2
+        keep = (x0, y0, x0 + bar.width, y0 + bar.height)
+    if damage:
+        _draw_damage(img, damage, keep, seed)
+    if with_barcode:
+        img.paste(bar, keep[:2])
     return img
 
 
-def make_atlas(product: int, size_mm: list[float], barcode_face: str) -> tuple[Image.Image, dict[str, tuple]]:
-    """여섯 면을 세로로 쌓은 텍스처와 면별 UV 범위 (u0, v0, u1, v1). v는 아래가 0."""
+def make_atlas(product: int, size_mm: list[float], barcode_face: str, damage: str | None = None,
+               damage_face: str | None = None) -> tuple[Image.Image, dict[str, tuple]]:
+    """여섯 면을 세로로 쌓은 텍스처와 면별 UV 범위 (u0, v0, u1, v1). v는 아래가 0. damage를 주면 damage_face에 파손을 그린다."""
     if barcode_face not in FACES and barcode_face != "none":
         raise ValueError(f"barcode는 {list(FACES)} 중 하나이거나 none(바코드를 가림)이어야 한다: {barcode_face}")
-    tiles = {f: _draw_face(product, *face_size_mm(f, size_mm), f == barcode_face) for f in FACES}
+    if damage and damage_face not in FACES:
+        raise ValueError(f"damage_face는 {list(FACES)} 중 하나여야 한다: {damage_face}")
+    tiles = {f: _draw_face(product, *face_size_mm(f, size_mm), f == barcode_face, damage if f == damage_face else None, product * 7 + len(f))
+             for f in FACES}
     width, height = max(t.width for t in tiles.values()), sum(t.height for t in tiles.values())
     atlas = Image.new("RGB", (width, height))
     uv, y = {}, 0

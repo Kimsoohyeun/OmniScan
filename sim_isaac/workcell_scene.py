@@ -49,6 +49,7 @@ sys.path.insert(0, str(HERE))
 from arms import add_arm, ensure_usd
 from config import load_config
 from box_model import Content, box_mass_properties, box_mesh, content_inertia, make_atlas, sample_content
+from arm6 import make_kin
 from so101 import GRIP_DEPTH, So101, wrist_camera_mount
 
 OUT = HERE / "out"
@@ -129,9 +130,10 @@ class Scene:
             self._bind_friction(c.GetPrim())
 
     def box(self, path: str, product: int, center_mm, yaw: float, barcode: str, content: Content | None,
-            loose: bool = False, xray: bool = False, size=None) -> str:
+            loose: bool = False, xray: bool = False, size=None, damage: str | None = None, damage_face: str | None = None) -> str:
         """박스 하나. loose면 속이 빈 껍데기와 속 물건을 따로 만들어 속에서 실제로 움직이게 한다.
-        size를 주면 설정의 박스 크기 대신 쓰고, 빈 박스 무게는 겉넓이에 비례해 바꾼다."""
+        size를 주면 설정의 박스 크기 대신 쓰고, 빈 박스 무게는 겉넓이에 비례해 바꾼다.
+        damage를 주면 damage_face에 겉면 파손(찢김, 눌림, 얼룩)을 그린다. 모양은 그대로다 (겉면만)."""
         b = self.cfg["box"]
         size = list(size or b["size"])
         shell = b["shell_mass"] * surface_area(size) / surface_area(b["size"])
@@ -142,7 +144,7 @@ class Scene:
         if xray:
             self._box_edges(path, size)
         else:
-            self._box_surface(path, product, barcode, size)
+            self._box_surface(path, product, barcode, size, damage, damage_face)
 
         if loose and content:
             self._shell_colliders(path, size)
@@ -201,9 +203,10 @@ class Scene:
         if content.shape == "ball":
             PhysxSchema.PhysxRigidBodyAPI(prim).CreateAngularDampingAttr(self.cfg["content"]["ball_damping"])
 
-    def _box_surface(self, path: str, product: int, barcode: str, size) -> None:
-        atlas, uv = make_atlas(product, size, barcode)
-        tex = OUT / "textures" / f"product{product}_{barcode}_{size[0]:.0f}x{size[1]:.0f}x{size[2]:.0f}.png"
+    def _box_surface(self, path: str, product: int, barcode: str, size, damage: str | None = None, damage_face: str | None = None) -> None:
+        atlas, uv = make_atlas(product, size, barcode, damage, damage_face)
+        hurt = f"_{damage}_{damage_face}" if damage else ""
+        tex = OUT / "textures" / f"product{product}_{barcode}_{size[0]:.0f}x{size[1]:.0f}x{size[2]:.0f}{hurt}.png"
         tex.parent.mkdir(parents=True, exist_ok=True)
         # 다른 실행이 같은 파일을 읽는 중일 수 있어, 임시 파일에 쓴 뒤 한 번에 바꾼다 (두 흐름을 동시에 돌릴 때 반쯤 쓴 텍스처를 읽었다)
         tmp = tex.with_name(f"{tex.stem}.{os.getpid()}.tmp.png")
@@ -320,8 +323,16 @@ def box_size(cfg: dict, entry: dict) -> list[float]:
     return list(cfg["box_types"][entry["type"]]) if entry.get("type") else list(cfg["box"]["size"])
 
 
+def product_size(cfg: dict, product: int) -> list[float]:
+    """상품의 박스 크기 (상품마다 하나). products 표가 있으면 거기서, 없으면 더미에 나온 크기, 그것도 없으면 box.size."""
+    table = cfg.get("products") or {}
+    if product in table:
+        return list(cfg["box_types"][table[product]["type"]])
+    return next((box_size(cfg, b) for b in cfg.get("pile", []) if b["product"] == product), list(cfg["box"]["size"]))
+
+
 def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[str]]:
-    arm_usd = {name: ensure_usd(OUT, name) for name in ("arm1", "arm2")}  # 변환기가 장면을 바꾸므로 먼저 끝낸다
+    arm_usd = {name: ensure_usd(OUT, name, make_kin(cfg, name).n == 6) for name in ("arm1", "arm2")}  # 변환기가 장면을 바꾸므로 먼저 끝낸다
     s = Scene(cfg)
     z0, box_h = cfg["plane_height"], cfg["box"]["size"][2]
     gray, dark, blue = (0.75, 0.75, 0.73), (0.12, 0.12, 0.13), (0.25, 0.4, 0.6)
@@ -352,7 +363,7 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
 
     links = {}
     for name, usd in arm_usd.items():
-        arm = So101(cfg[name]["axis_xy"], cfg[name]["facing"], z0 + cfg["arm_riser"])
+        arm = make_kin(cfg, name, z0 + cfg["arm_riser"])
         back = arm.base[:3, :3] @ np.array([21.0, 0, 0]) + arm.base[:3, 3]  # 바닥판의 가운데
         height = z0 + cfg["arm_riser"]
         s.block(f"/World/Riser/{name}", (back[0], back[1], height / 2), (112, 90, height), gray)
@@ -366,7 +377,7 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
     tx, ty = tt["center_xy"]
     stand = tt["diameter"] + 10
     s.block("/World/TurntableStand", (tx, ty, z0 / 2 - tt["height"] / 2), (stand, stand, z0 - tt["height"]), gray)
-    s.cylinder("/World/Turntable", (tx, ty, z0 - tt["height"] / 2), tt["diameter"] / 2, tt["height"], (0.95, 0.95, 0.95))
+    s.cylinder("/World/Turntable", (tx, ty, z0 - tt["height"] / 2), tt["diameter"] / 2, tt["height"], tuple(tt.get("color", (0.95, 0.95, 0.95))))
 
     motion = cfg["content"]["motion"]
     if motion not in ("fixed", "loose"):
@@ -376,13 +387,17 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
     sx, sy = cfg["scan_slot_xy"]
     px, py = cfg.get("pile_zone_xy", (0, 0))  # 더미 배치의 기준점. 트레이 배치에서는 트레이 중심
     z_rest = z0 + box_h / 2 + 1
-    placed = [(f"pile{i}", b, (b["xy"][0] + px, b["xy"][1] + py, z_rest + b["layer"] * box_h)) for i, b in enumerate(cfg["pile"])]
+    # z가 있으면 그 높이(벨트 윗면에서 박스 아랫면까지)에, 없으면 층 번호에 기본 박스 높이를 곱한 높이에 놓는다
+    placed = [(f"pile{i}", b, (b["xy"][0] + px, b["xy"][1] + py,
+                              z0 + b["z"] + box_size(cfg, b)[2] / 2 + 1 if "z" in b else z_rest + b["layer"] * box_h))
+              for i, b in enumerate(cfg["pile"])]
     placed += [(name, b, (*xy, z_rest)) for name, b, xy in (("slot", sb, (sx, sy)), ("table", tb, (tx, ty))) if b]
     boxes = []
     for name, b, center in placed:
         size = box_size(cfg, b)
         content = sample_content(rng, dict(cfg["box"], size=size), cfg["content"])
-        boxes.append(s.box(f"/World/Boxes/{name}", b["product"], center, b["yaw"], b["barcode"], content, motion == "loose", args.xray, size))
+        boxes.append(s.box(f"/World/Boxes/{name}", b["product"], center, b["yaw"], b["barcode"], content, motion == "loose", args.xray, size,
+                           b.get("damage"), b.get("damage_face")))
         shape = "공" if content.shape == "ball" else "네모"
         size = "x".join(f"{v:.0f}" for v in content.size_mm[: 1 if content.shape == "ball" else 3])
         print(f"[내용물] {name}: {shape} {size}mm {content.mass_g:.0f}g ({motion})", flush=True)
@@ -486,7 +501,7 @@ def print_reach(cfg: dict) -> None:
     _, width, height = cfg["box"]["size"]
     low = cfg["plane_height"] + height - cfg["grasp"]["depth"] + GRIP_DEPTH  # 바닥에 놓인 박스를 잡는 높이
     for name, targets in (("arm1", common if cfg.get("tray") else common | isolation), ("arm2", common | isolation)):
-        arm = So101(cfg[name]["axis_xy"], cfg[name]["facing"], cfg["plane_height"] + cfg["arm_riser"])
+        arm = make_kin(cfg, name)
         for place, (x, y) in targets.items():
             lifts = [up for up in range(0, 200, 2)
                      if any(arm.solve_down((x, y, low + up), yaw, width) is not None for yaw in (0, math.pi / 2, math.pi, -math.pi / 2))]

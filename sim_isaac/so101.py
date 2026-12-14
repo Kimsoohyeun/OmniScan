@@ -102,21 +102,34 @@ def load_joints(urdf: Path) -> dict[str, UrdfJoint]:
 class So101:
     """작업 셀에 놓인 팔 한 대. axis_xy는 어깨 회전축의 위치, base_z는 받침 윗면의 높이."""
 
+    n = 5  # 관절 수 (그리퍼 빼고). 가상 6축 팔은 arm6.Arm6
+    joint_names = JOINTS
+    chain = CHAIN
+
     def __init__(self, axis_xy, facing_deg: float, base_z: float, urdf: Path | None = None) -> None:
-        self.joints = load_joints(urdf or model_dir() / "so101_new_calib.urdf")
+        self.joints = self._load(urdf)
         self.facing = math.radians(facing_deg)
         self.axis = np.array([*axis_xy, base_z + BASE_BOTTOM], float)
-        self.lower = np.array([self.joints[link].lower for link in CHAIN])
-        self.upper = np.array([self.joints[link].upper for link in CHAIN])
+        self.lower = np.array([self.joints[link].lower for link in self.chain])
+        self.upper = np.array([self.joints[link].upper for link in self.chain])
+        self.lower5 = np.array([self.joints[link].lower for link in CHAIN])  # 식으로 푸는 SO-101 관절 다섯
+        self.upper5 = np.array([self.joints[link].upper for link in CHAIN])
         pan = self.joints["shoulder_link"].origin[:3, 3]
         self.base = np.eye(4)  # 작업 셀에서 본 base_link의 자세
         self.base[:3, :3] = rot_z(self.facing)
         self.base[:3, 3] = self.axis - rot_z(self.facing) @ np.array([pan[0], pan[1], 0])
         self._measure()
 
+    def _load(self, urdf: Path | None) -> dict[str, "UrdfJoint"]:
+        return load_joints(urdf or model_dir() / "so101_new_calib.urdf")
+
+    def expand(self, q5) -> np.ndarray:
+        """SO-101 관절각 다섯을 이 팔의 관절각으로. SO-101은 그대로다."""
+        return np.asarray(q5, float)
+
     def _measure(self) -> None:
         """관절각이 모두 0인 자세에서 식에 쓸 치수를 잰다. 이때 팔은 x 방향으로 뻗고 그리퍼는 수평이다."""
-        t = self._links(np.zeros(5))
+        t = self._links(np.zeros(self.n))
         pan = t["shoulder_link"][:3, 3]
         s, e, w, g = (t[n][:3, 3] - [pan[0], pan[1], 0] for n in CHAIN[1:])
         self.shoulder = np.array([s[0], s[2]])  # 어깨 들기 축의 (반지름, 높이), base_link 기준
@@ -130,7 +143,7 @@ class So101:
 
     def _links(self, q) -> dict[str, np.ndarray]:
         poses = {"base_link": np.eye(4)}
-        for link, angle in zip(CHAIN, q):
+        for link, angle in zip(self.chain, q):
             j = self.joints[link]
             motion = np.eye(4)
             motion[:3, :3] = rot_z(float(angle))
@@ -155,8 +168,14 @@ class So101:
         return bool(np.all(q >= self.lower + margin) and np.all(q <= self.upper - margin))
 
     # ---- 역기구학 ----
-    def solve(self, point, pitch: float, spin: float, tcp) -> np.ndarray | None:
-        """tcp(grip과 같은 뜻)를 point에, 그리퍼를 pitch, spin으로 두는 관절각. 닿지 않거나 관절 한계를 넘으면 None."""
+    def solve(self, point, pitch: float, spin: float, tcp, yaw: float = 0.0) -> np.ndarray | None:
+        """tcp(grip과 같은 뜻)를 point에, 그리퍼를 pitch, spin으로 두는 관절각. 닿지 않거나 관절 한계를 넘으면 None.
+        yaw: 그리퍼를 팔 평면 밖으로 돌리는 각. 5축은 팔 평면 밖으로 돌릴 수 없어 0이 아니면 None이다 (arm6.Arm6은 푼다)."""
+        if abs(yaw) > 1e-9:
+            return None
+        return self._solve5(point, pitch, spin, tcp)
+
+    def _solve5(self, point, pitch: float, spin: float, tcp) -> np.ndarray | None:
         ox, oy, oz = as_tcp(tcp)
         tool = np.array([math.cos(pitch), 0.0, -math.sin(pitch)])
         normal = np.array([math.sin(pitch), 0.0, math.cos(pitch)])
@@ -179,7 +198,8 @@ class So101:
         if reach2 <= 0:
             return None
         pan = wrap(math.atan2(rel[1], rel[0]) - math.atan2(self.lateral, math.sqrt(reach2)) - self.facing)
-        return self.solve(point, math.pi / 2, wrap(finger_yaw - self.facing - pan), tcp)
+        q = self._solve5(point, math.pi / 2, wrap(finger_yaw - self.facing - pan), tcp)
+        return None if q is None else self.expand(q)
 
     def _planar(self, pan: float, r: float, z: float, pitch: float, spin: float) -> np.ndarray | None:
         dr, dz = r - self.shoulder[0], z - self.shoulder[1]
@@ -193,11 +213,11 @@ class So101:
         # 어깨 회전축은 아래를 보므로 부호가 반대다
         roll = spin + self.roll0
         for turn in (0, 2 * math.pi, -2 * math.pi):
-            if self.lower[4] <= roll + turn <= self.upper[4]:
+            if self.lower5[4] <= roll + turn <= self.upper5[4]:
                 roll += turn
                 break
         q = np.array([-pan, lift, wrap(fore - lift), wrap(pitch - fore), roll])
-        return q if self.within_limits(q) else None
+        return q if np.all(q >= self.lower5) and np.all(q <= self.upper5) else None
 
 
 def grip_offset(width: float, depth: float = GRIP_DEPTH) -> np.ndarray:
