@@ -3,7 +3,6 @@
 실행: python sim_isaac/trials.py make --seeds 0-19         (더미 설정만 만든다: out/trials/workcell_trial_XX.yaml)
       python sim_isaac/trials.py run --seeds 0-19 --jobs 2  (만들고 돌린다. 한 번에 약 20~40분, 두 개씩 동시에)
       python sim_isaac/trials.py report --seeds 0-19        (끝난 실행의 결과를 모아 out/trials/report.md와 report.json으로)
-      --arm2-dof 6을 붙이면 같은 더미를 Arm 2만 가상 6축(arm6.py)으로 바꿔 돌린다 (workcell_trial6_XX.yaml, report_6dof.md)
 
 더미 만들기
   - 박스 4~6개. 상품은 products 표에서 고르고 (DB 상품이 많게, 신상품은 실행마다 0~2개), 상품마다 박스 크기는 정해져 있다
@@ -136,19 +135,13 @@ def _make_pile(rng: np.random.Generator, seed: int, cfg: dict) -> list[dict]:
     return entries
 
 
-def tag(dof: int) -> str:
-    return "trial" if dof == 5 else f"trial{dof}"
-
-
-def write_config(seed: int, dof: int = 5) -> Path:
+def write_config(seed: int) -> Path:
     cfg = load_config("workcell_line.yaml")
-    pile = make_pile(seed, cfg)  # 같은 seed면 5축과 6축이 같은 더미
+    pile = make_pile(seed, cfg)
     OUT.mkdir(parents=True, exist_ok=True)
-    path = OUT / f"workcell_{tag(dof)}_{seed:02d}.yaml"
+    path = OUT / f"workcell_trial_{seed:02d}.yaml"
     body = {"base": "workcell_line.yaml", "pile": pile}
-    if dof != 5:
-        body["arm2_dof"] = dof
-    path.write_text(f"# trials.py가 만든 무작위 더미 (seed {seed}, Arm 2 {dof}축)\n" + yaml.safe_dump(body, allow_unicode=True, sort_keys=False),
+    path.write_text(f"# trials.py가 만든 무작위 더미 (seed {seed})\n" + yaml.safe_dump(body, allow_unicode=True, sort_keys=False),
                     encoding="utf-8")
     return path
 
@@ -161,19 +154,19 @@ def seeds_of(text: str) -> list[int]:
     return out
 
 
-def out_dir(seed: int, dof: int = 5) -> Path:
-    return HERE / "out" / f"flow_{tag(dof)}_{seed:02d}"
+def out_dir(seed: int) -> Path:
+    return HERE / "out" / f"flow_trial_{seed:02d}"
 
 
-def run(seeds: list[int], jobs: int, dof: int = 5) -> None:
+def run(seeds: list[int], jobs: int) -> None:
     python = sys.executable
     queue = list(seeds)
     running: dict[int, tuple[subprocess.Popen, float]] = {}
     while queue or running:
         while queue and len(running) < jobs:
             seed = queue.pop(0)
-            cfg = write_config(seed, dof)
-            log = OUT / f"{tag(dof)}_{seed:02d}.log"
+            cfg = write_config(seed)
+            log = OUT / f"trial_{seed:02d}.log"
             cmd = [python, str(HERE / "flow_line.py"), "--config", str(cfg.relative_to(HERE)), "--no-movie"]
             running[seed] = (subprocess.Popen(cmd, stdout=log.open("w"), stderr=subprocess.STDOUT, cwd=OUT), time.time())
             print(f"[시작] seed {seed}", flush=True)
@@ -199,7 +192,7 @@ def expected(entry: dict, known: set) -> str:
     return final
 
 
-def report(seeds: list[int], dof: int = 5) -> None:
+def report(seeds: list[int]) -> None:
     cfg = load_config("workcell_line.yaml")
     known = {p for p, v in cfg["products"].items() if v["db"]}
     rows, totals = [], {"boxes": 0, "ok": 0, "failed": 0, "dropped": 0, "runs": 0, "crashed": 0}
@@ -214,8 +207,8 @@ def report(seeds: list[int], dof: int = 5) -> None:
     work = {k: 0 for k in ("rolls", "roll_fails", "unrollable", "end_reads", "wrist_shots", "table_jobs", "reinducted")}
     sim_minutes = []
     for seed in seeds:
-        path = OUT / f"workcell_{tag(dof)}_{seed:02d}.yaml"
-        folder = out_dir(seed, dof)
+        path = OUT / f"workcell_trial_{seed:02d}.yaml"
+        folder = out_dir(seed)
         summary = folder / "summary.json"
         if not path.exists():
             continue
@@ -280,7 +273,7 @@ def report(seeds: list[int], dof: int = 5) -> None:
             fv = first_verdict.get(name)
             want_first = "new_product" if e["product"] not in known and e["barcode"] != "none" else want
             if e["barcode"] in ("front", "back"):
-                want_first = None  # 턴테이블에서 정정(5축)하거나 스캔 지점에서 끝면을 읽어(6축) 첫 판정이 갈린다. 마지막 처리로만 본다
+                want_first = None  # 턴테이블에서 정정하거나 스캔 지점에서 끝면을 읽어 첫 판정이 갈린다. 마지막 처리로만 본다
             if want_first in ("normal", "item_damage", "barcode_damage", "hold", "new_product") and fv is not None:
                 verdict_hits.setdefault(want_first, [0, 0])
                 verdict_hits[want_first][0] += fv == want_first
@@ -292,13 +285,13 @@ def report(seeds: list[int], dof: int = 5) -> None:
     result = {"totals": totals, "by_kind": by_kind, "by_type": by_type, "damage_seen": damage_seen, "verdict_hits": verdict_hits,
               "table": {k: (v if not isinstance(v, list) else [round(float(x), 3) for x in v]) for k, v in table.items()},
               "damage_scores": damage_scores, "hidden": hidden, "minutes": minutes, "sim_minutes": sim_minutes, "work": work, "rows": rows}
-    name = "report" if dof == 5 else f"report_{dof}dof"
+    name = "report"
     (OUT / f"{name}.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
 
     def pct(a, b):
         return f"{a}/{b} ({a / b:.0%})" if b else "-"
 
-    lines = [f"# 반복 실행 결과 (시뮬레이션, Arm 2 {dof}축{'' if dof == 5 else ' 가상 모델'}, seed {seeds[0]}~{seeds[-1]})", "",
+    lines = [f"# 반복 실행 결과 (시뮬레이션, 두 팔 모두 5축 SO-101, seed {seeds[0]}~{seeds[-1]})", "",
              f"- 실행 {totals['runs']}번 (중간에 멈춘 실행 {totals['crashed']}번), 박스 {totals['boxes']}개",
              f"- 박스가 기대한 곳으로 간 비율: {pct(totals['ok'], totals['boxes'])}",
              f"- 처리 실패 {totals['failed']}번, 떨어뜨림 {totals['dropped']}번", ""]
@@ -350,20 +343,19 @@ def main() -> None:
     ap.add_argument("what", choices=["make", "run", "report"])
     ap.add_argument("--seeds", default="0-19")
     ap.add_argument("--jobs", type=int, default=2)
-    ap.add_argument("--arm2-dof", type=int, choices=[5, 6], default=5, help="6이면 Arm 2를 가상 6축으로")
     a = ap.parse_args()
     seeds = seeds_of(a.seeds)
     if a.what == "make":
         for seed in seeds:
-            path = write_config(seed, a.arm2_dof)
+            path = write_config(seed)
             pile = yaml.safe_load(path.read_text(encoding="utf-8"))["pile"]
             print(path.name, [f"{e['type']}/p{e['product']}/{e['barcode']}" + (f"/{e['damage']}@{e['damage_face']}" if e.get("damage") else "")
                               + f"/L{e['layer']}" for e in pile])
     elif a.what == "run":
-        run(seeds, a.jobs, a.arm2_dof)
-        report(seeds, a.arm2_dof)
+        run(seeds, a.jobs)
+        report(seeds)
     else:
-        report(seeds, a.arm2_dof)
+        report(seeds)
 
 
 if __name__ == "__main__":

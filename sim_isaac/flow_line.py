@@ -93,7 +93,6 @@ LONG_FACES = ("top", "bottom", "side", "side2")  # 굴려서 위로 올릴 수 �
 LOOK = {  # 손목 카메라로 볼 면: 이름 -> 그 면이 보는 작업 셀 방향
     "up": (0, 0, 1), "far": (0, -1, 0), "near": (0, 1, 0), "plus_x": (1, 0, 0), "minus_x": (-1, 0, 0)}
 SIDE_VIEWS = ("far", "near", "plus_x", "minus_x")  # 윗면에서 못 읽으면 보는 면 (볼 자세가 있으면). 5축은 대개 far만 풀린다
-YAWS6 = tuple(math.radians(a) for a in range(-60, 61, 20))  # 6축: 그리퍼를 팔 평면 밖으로 돌려 볼 각 후보
 FACE_KO = {"top": "윗면", "bottom": "바닥면", "front": "끝면", "back": "끝면", "side": "긴 옆면", "side2": "긴 옆면"}
 GIF_STYLE = {  # 이름 앞부분 -> (가로 픽셀, 한 장 시간 ms, 최대 장 수, 장을 건너뛰면 그만큼 길게 보여 실제 속도를 지킬지)
     "overview": (480, 80, 160, False), "line": (480, 100, 120, False), "flip": (480, 66, 80, True), "wrist": (400, 100, 80, True),
@@ -366,7 +365,7 @@ class LineFlow(flow.Flow):
 
     def wrist_look(self, b: Box, which: str):
         """손목 카메라로 박스의 면 하나를 볼 자세. which: LOOK의 이름 (up 윗면, far 먼 쪽, near Arm 2 쪽, plus_x와 minus_x 벨트 방향).
-        반환: (면 이름, ViewPose 또는 None). 윗면과 먼 쪽 면은 예전 그대로 촘촘히 찾고, 나머지는 성기게 찾되 6축은 그리퍼를 팔 평면 밖으로도 돌린다."""
+        반환: (면 이름, ViewPose 또는 None). 윗면과 먼 쪽 면은 예전 그대로 촘촘히 찾고, 나머지는 성기게 찾는다."""
         face = face_toward(b, LOOK[which])
         c, n, u, (fw, fh) = face_frame(face, b.size)
         center, normal = b.rot @ c + b.center, b.rot @ n
@@ -384,8 +383,7 @@ class LineFlow(flow.Flow):
             self.views[key] = view_pose(kin, self.wrist, center, normal, corners, self.body, keep, self.z0 + 5,
                                         dists=VIEW_DISTS if fine else VIEW_DISTS[::2], max_angle=35 if which == "up" else 60,
                                         bars_across_tilt=which in ("far", "near"), aims=VIEW_AIMS if fine else VIEW_AIMS[::2],
-                                        hidden=self.hidden(), own=self.own, step=(5, 15) if fine else (10, 30),
-                                        yaws=YAWS6 if kin.n == 6 and not fine else (0.0,))
+                                        hidden=self.hidden(), own=self.own, step=(5, 15) if fine else (10, 30))
         return face, self.views[key]
 
     def wrist_read(self, name: str, which: str) -> tuple[str | None, np.ndarray | None, str]:
@@ -1438,7 +1436,6 @@ class LineFlow(flow.Flow):
 
     def finish_run(self) -> None:
         self.stats["sim_s"] = round(getattr(self.cell, "ticks", 0) / 60, 1)  # 셀이 일한 시간 (시뮬레이션 시계)
-        self.stats["arm2_dof"] = self.cell.arms["arm2"].kin.n
         self.recognize_hidden()
         self.cell.wait(0.3)  # 치운 박스의 자리가 렌더에 반영되게
         save("end_overview.png", self.cell.shoot("overview")["rgb"])

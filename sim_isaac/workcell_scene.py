@@ -49,7 +49,6 @@ sys.path.insert(0, str(HERE))
 from arms import add_arm, ensure_usd
 from config import load_config
 from box_model import Content, box_mass_properties, box_mesh, content_inertia, make_atlas, sample_content
-from arm6 import make_kin
 from so101 import GRIP_DEPTH, So101, wrist_camera_mount
 
 OUT = HERE / "out"
@@ -332,7 +331,7 @@ def product_size(cfg: dict, product: int) -> list[float]:
 
 
 def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[str]]:
-    arm_usd = {name: ensure_usd(OUT, name, make_kin(cfg, name).n == 6) for name in ("arm1", "arm2")}  # 변환기가 장면을 바꾸므로 먼저 끝낸다
+    arm_usd = {name: ensure_usd(OUT, name) for name in ("arm1", "arm2")}  # 변환기가 장면을 바꾸므로 먼저 끝낸다
     s = Scene(cfg)
     z0, box_h = cfg["plane_height"], cfg["box"]["size"][2]
     gray, dark, blue = (0.75, 0.75, 0.73), (0.12, 0.12, 0.13), (0.25, 0.4, 0.6)
@@ -363,7 +362,7 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
 
     links = {}
     for name, usd in arm_usd.items():
-        arm = make_kin(cfg, name, z0 + cfg["arm_riser"])
+        arm = So101(cfg[name]["axis_xy"], cfg[name]["facing"], z0 + cfg["arm_riser"])
         back = arm.base[:3, :3] @ np.array([21.0, 0, 0]) + arm.base[:3, 3]  # 바닥판의 가운데
         height = z0 + cfg["arm_riser"]
         s.block(f"/World/Riser/{name}", (back[0], back[1], height / 2), (112, 90, height), gray)
@@ -501,7 +500,7 @@ def print_reach(cfg: dict) -> None:
     _, width, height = cfg["box"]["size"]
     low = cfg["plane_height"] + height - cfg["grasp"]["depth"] + GRIP_DEPTH  # 바닥에 놓인 박스를 잡는 높이
     for name, targets in (("arm1", common if cfg.get("tray") else common | isolation), ("arm2", common | isolation)):
-        arm = make_kin(cfg, name)
+        arm = So101(cfg[name]["axis_xy"], cfg[name]["facing"], cfg["plane_height"] + cfg["arm_riser"])
         for place, (x, y) in targets.items():
             lifts = [up for up in range(0, 200, 2)
                      if any(arm.solve_down((x, y, low + up), yaw, width) is not None for yaw in (0, math.pi / 2, math.pi, -math.pi / 2))]

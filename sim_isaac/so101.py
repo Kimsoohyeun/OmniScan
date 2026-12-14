@@ -102,7 +102,7 @@ def load_joints(urdf: Path) -> dict[str, UrdfJoint]:
 class So101:
     """작업 셀에 놓인 팔 한 대. axis_xy는 어깨 회전축의 위치, base_z는 받침 윗면의 높이."""
 
-    n = 5  # 관절 수 (그리퍼 빼고). 가상 6축 팔은 arm6.Arm6
+    n = 5  # 관절 수 (그리퍼 빼고)
     joint_names = JOINTS
     chain = CHAIN
 
@@ -170,7 +170,7 @@ class So101:
     # ---- 역기구학 ----
     def solve(self, point, pitch: float, spin: float, tcp, yaw: float = 0.0) -> np.ndarray | None:
         """tcp(grip과 같은 뜻)를 point에, 그리퍼를 pitch, spin으로 두는 관절각. 닿지 않거나 관절 한계를 넘으면 None.
-        yaw: 그리퍼를 팔 평면 밖으로 돌리는 각. 5축은 팔 평면 밖으로 돌릴 수 없어 0이 아니면 None이다 (arm6.Arm6은 푼다)."""
+        yaw: 그리퍼를 팔 평면 밖으로 돌리는 각. 5축은 팔 평면 밖으로 돌릴 수 없어 0이 아니면 None이다."""
         if abs(yaw) > 1e-9:
             return None
         return self._solve5(point, pitch, spin, tcp)

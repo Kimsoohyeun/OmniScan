@@ -14,7 +14,6 @@ from pathlib import Path
 import numpy as np
 from pxr import Gf, PhysxSchema, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 from scipy.spatial.transform import Rotation
-from arm6 import make_kin, write_simple_urdf6
 from so101 import COLLISION_BOXES, FINGER_TIP_Z, GRIPPER, So101, wedge_pad, write_simple_urdf
 
 # 서보를 흉내 낸 값. 실물에서 잰 값이 아니다
@@ -28,16 +27,15 @@ PUSHER_X = -25.0  # 푸셔 판의 안쪽 면 (gripper_link의 x). 고정 손가�
 COLORS = {"arm1": (0.95, 0.75, 0.1), "arm2": (0.9, 0.35, 0.2)}
 
 
-def ensure_usd(out: Path, name: str, six: bool = False) -> Path:
-    """공식 URDF를 USD로 바꾼다. 이미 있으면 그대로 쓴다. six면 아래팔 회전 관절을 넣은 가상 6축 (arm6)."""
-    model = f"{name}_6dof" if six else name
+def ensure_usd(out: Path, name: str) -> Path:
+    """공식 URDF를 USD로 바꾼다. 이미 있으면 그대로 쓴다."""
+    model = name
     top = out / "so101" / model / f"{model}.usda"
     if top.exists():
         return top
     from isaacsim.asset.importer.urdf import URDFImporter, URDFImporterConfig
 
-    write = write_simple_urdf6 if six else write_simple_urdf
-    urdf = write(out / "so101" / f"{model}.urdf", model, COLORS[name])
+    urdf = write_simple_urdf(out / "so101" / f"{model}.urdf", model, COLORS[name])
     shutil.rmtree(top.parent, ignore_errors=True)  # 남아 있으면 변환기가 이름에 _1을 붙인다
     made = Path(URDFImporter(URDFImporterConfig(
         urdf_path=str(urdf), usd_path=str(out / "so101"), merge_fixed_joints=False, fix_base=True,
@@ -116,7 +114,7 @@ def add_arm(stage: Usd.Stage, usd: Path, path: str, arm: So101, surface, pad, pa
 
 
 def park_q(kin: So101, pan_deg: float) -> np.ndarray:
-    """대기 자세의 관절각 (rad). 가상 6축은 아래팔 회전 0."""
+    """대기 자세의 관절각 (rad)."""
     return kin.expand(np.radians([pan_deg, *PARK_DEG[1:]]))
 
 
@@ -133,7 +131,7 @@ class ArmDriver:
 
         arm = cfg[name]
         self.name, self.tick = name, tick
-        self.kin = make_kin(cfg, name)
+        self.kin = So101(arm["axis_xy"], arm["facing"], cfg["plane_height"] + cfg["arm_riser"])
         self.n = self.kin.n
         self.body = Articulation(path)
         names = list(self.body.dof_names)
