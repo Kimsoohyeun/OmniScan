@@ -278,10 +278,12 @@ def valid_ean13(text: str) -> bool:
 
 def decode(images: list[np.ndarray]) -> str | None:
     """EAN-13만 받는다 (체크 숫자 확인). 막대가 좁으면 같은 영상을 EAN-8이나 UPC-A로 잘못 읽는 일이 있어
-    (막대당 약 3px인 윗면에서 '00448000'으로 읽음) 그런 결과는 버리고 두 배로 키운 영상도 본다. 실물 스캐너도 받을 형식을 정해 둔다."""
+    (막대당 약 3px인 윗면에서 '00448000'으로 읽음) 그런 결과는 버리고 두 배로 키운 영상도 본다. 실물 스캐너도 받을 형식을 정해 둔다.
+    막대가 픽셀 간격에 가까우면 렌더 영상의 막대가 픽셀과 겹쳐 무늬가 지므로 반으로 줄인(평균 낸) 영상도 본다 (턴테이블 카메라에서
+    원본은 못 읽고 반으로 줄여 저장한 영상은 읽은 정육면체 옆면, seed 1)."""
     for im in images:
-        for scale in (1, 2):
-            x = im if scale == 1 else cv2.resize(im, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC)
+        for scale in (1, 2, 0.5):
+            x = im if scale == 1 else cv2.resize(im, None, fx=scale, fy=scale, interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA)
             _, texts, kinds, _ = DETECTOR.detectAndDecodeWithType(cv2.cvtColor(x, cv2.COLOR_RGB2BGR))
             for text, kind in zip(texts or (), kinds or ()):
                 if kind == "EAN_13" and valid_ean13(text):

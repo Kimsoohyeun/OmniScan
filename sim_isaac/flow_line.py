@@ -94,9 +94,9 @@ ROLL_SPEED = 60.0  # 굴리는 각속도 (도/초)
 ROLL_OPEN_WAIT = 0.2  # 굴린 끝에서 손을 연 뒤 다 열릴 때까지 기다리는 시간 (초)
 ROLL_RETRACT_AWAY = 15.0  # 놓은 뒤 손을 뺄 방향: 그리퍼 축(박스 위쪽 축)에서 가까운 면 바깥으로 기울인 각 (도).
 # 축을 따라만 빼면 면에 붙은 고정 손가락이 박스를 67도에서 60도로 끌어 되돌렸다 (seed 2 납작 박스)
-ROLL_RETRACT_MARGIN = 5.0  # 잡은 깊이보다 이만큼은 꼭 뺀다. 굴릴 수 있는 각은 이 자세에 팔이 닿는지로 정해진다
-ROLL_RETRACT_MORE = 12.0  # 팔이 닿으면 잡은 깊이보다 이만큼까지 뺀다. 깊이+5mm에서 멈추면 손가락 끝이 윗모서리 옆에 남아
-# 72도로 기댄 박스를 받쳤고, 팔이 대기 자세로 돌아가며 박스를 되돌렸다
+ROLL_RETRACT_MORE = 12.0  # 잡은 깊이보다 이만큼 뺀다. 굴릴 수 있는 각은 이 자세에 팔이 닿는지로 정해진다. 깊이+5mm에서 멈추면
+# 손가락 끝이 박스가 넘어가는 길에 남아 72도(높이 25)와 69도(높이 40, seed 1 정육면체)로 기댄 박스를 받쳤고, 팔이 대기 자세로
+# 돌아가며 박스를 되돌렸다. 박스를 1도 덜 기울이더라도 끝까지 빼는 편이 낫다
 PLATE_GAP = 35.0  # 받침에 놓은 박스의 가까운 아래 모서리와 벨트 가장자리 사이. 팔에서 멀수록 더 기울일 수 있지만(경사 12도에서
 # 30이면 높이 40 박스 64도, 35면 65도, 40이면 66도) 경사판은 멀수록 높아져 박스를 든 채 위에서 내려올 여유가 준다 (40이면 35mm)
 PLATE_GAP_TALL = 30.0  # 높이가 40mm를 넘는 박스(끝면으로 선 50mm 박스). 35면 놓을 때 위로 들 여유가 35mm로 준다
@@ -498,8 +498,8 @@ class LineFlow(flow.Flow):
         return min(ROLL_DEPTH, max(MIN_ROLL_DEPTH, height - ROLL_TIP))
 
     def roll_retract(self, height: float) -> float:
-        """굴린 뒤 꼭 빼야 하는 거리: 잡은 깊이 + ROLL_RETRACT_MARGIN."""
-        return self.roll_depth(height) + ROLL_RETRACT_MARGIN
+        """굴린 뒤 빼는 거리: 잡은 깊이 + ROLL_RETRACT_MORE."""
+        return self.roll_depth(height) + ROLL_RETRACT_MORE
 
     @staticmethod
     def roll_back(a: float) -> np.ndarray:
@@ -1520,6 +1520,16 @@ class LineFlow(flow.Flow):
                     return known, feature, shown  # 바코드는 읽어 두었다. 올리지 못했어도 그 값으로 판정한다
                 if face_toward(self.cell.box(name), (0, 0, 1)) == up:
                     if turned:
+                        now = self.cell.box(name)
+                        ends = [face for face in FACES if face not in seen and face not in rollable_faces(now)]
+                        if ends and abs(float(now.dims[0] - now.dims[1])) < 3 and not quartered:
+                            # 정육면체는 90도 돌리면 벨트 방향 끝의 면을 먼 쪽에서 보고 읽을 수 있다 (seed 1: 옆면 바코드를 못 보고 판정)
+                            log("Stage 2", f"{name}: 반대로도 넘어가지 않았다. 길이와 폭이 같은 박스라 제자리에서 90도 돌려 벨트 방향 끝의 면 "
+                                           f"{ends}을 먼 쪽과 Arm 2 쪽으로 보낸다", box=name, unseen=ends)
+                            quartered = True
+                            if self.turn_quarter(name):
+                                rescan, faced, turned = False, False, False
+                                continue
                         log("Stage 2", f"{name}: 반대로도 넘어가지 않았다. 못 본 긴 면 {left}을 남기고 판정한다", box=name, unseen=left)
                         break
                     # 속 물건이 Arm 2 쪽 반대편으로 쏠리면 넘어가는 각이 커진다. 180도 돌려 놓으면 쏠림이 Arm 2 쪽으로 와서 작아진다
