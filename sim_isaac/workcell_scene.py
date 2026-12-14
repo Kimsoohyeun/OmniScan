@@ -465,6 +465,11 @@ def line_cameras(s: Scene, cfg: dict, links: dict) -> dict[str, tuple[str, list]
     return cams
 
 
+def _no_shadow(prim) -> None:
+    """직사광 그림자가 박스 면에 걸려 파손 검사를 오판하게 만들지 않도록 그림자를 끈다 (팔과 같은 확산 조명 가정)."""
+    UsdGeom.PrimvarsAPI(prim).CreatePrimvar("doNotCastShadows", Sdf.ValueTypeNames.Bool).Set(True)
+
+
 def wrist_body(s: Scene, link: str, eye: np.ndarray, target: np.ndarray) -> None:
     """손목 카메라 모듈과 받침을 그린다 (화면에만 보임, 링크 좌표 mm). 렌즈가 몸체 앞면에 오게 뒤로 뺀다.
     받침은 SO-101 공식 부품 메시를 쓰고, 모델 폴더에 없으면 판으로 대신한다."""
@@ -473,10 +478,12 @@ def wrist_body(s: Scene, link: str, eye: np.ndarray, target: np.ndarray) -> None
     tilt = math.degrees(math.atan2(look[1], -look[2]))  # 링크 x축 둘레로 기운 각
     cube = s.block(f"{link}/wrist_cam_body", body, (32, 32, 16), (0.08, 0.08, 0.09), collide=False)
     UsdGeom.XformCommonAPI(cube).SetRotate((tilt, 0, 0))
+    _no_shadow(cube.GetPrim())
     mount = wrist_camera_mount()
     if mount is None:
-        s.block(f"{link}/wrist_cam_bracket", (body[0], (body[1] + 22) / 2, body[2] - 10), (24, max(4.0, body[1] - 22), 4),
-                (0.95, 0.35, 0.1), collide=False)
+        br = s.block(f"{link}/wrist_cam_bracket", (body[0], (body[1] + 22) / 2, body[2] - 10), (24, max(4.0, body[1] - 22), 4),
+                     (0.95, 0.35, 0.1), collide=False)
+        _no_shadow(br.GetPrim())
         return
     mesh = UsdGeom.Mesh.Define(s.stage, f"{link}/wrist_cam_mount")
     pts = mount.reshape(-1, 3) / 1000
@@ -485,6 +492,7 @@ def wrist_body(s: Scene, link: str, eye: np.ndarray, target: np.ndarray) -> None
     mesh.CreateFaceVertexIndicesAttr(list(range(len(pts))))
     mesh.CreateSubdivisionSchemeAttr("none")
     mesh.CreateDisplayColorAttr([Gf.Vec3f(0.95, 0.35, 0.1)])
+    _no_shadow(mesh.GetPrim())
 
 
 def camera_mount(s: Scene, name: str, eye: np.ndarray, look: np.ndarray, mount_xy) -> None:
@@ -493,15 +501,16 @@ def camera_mount(s: Scene, name: str, eye: np.ndarray, look: np.ndarray, mount_x
     size = (165, 40, 30) if name == "top" else (32, 32, 28)  # Astra S는 가로로 긴 몸체
     body = eye - look * (size[2] / 2 + 12)  # 렌즈가 몸체 앞면에 오게, 카메라가 몸체 안에 갇히지 않게 뒤로 뺀다
     yaw = 0.0 if name == "top" else math.degrees(math.atan2(look[1], look[0])) + 90
-    s.block(f"/World/Mounts/{name}_body", body, size, black, yaw=yaw, collide=False)
+    _no_shadow(s.block(f"/World/Mounts/{name}_body", body, size, black, yaw=yaw, collide=False).GetPrim())
     mx, my = mount_xy
     top = body[2] + 25
-    s.block(f"/World/Mounts/{name}_post", (mx, my, top / 2), (20, 20, top), alu, collide=False)
+    _no_shadow(s.block(f"/World/Mounts/{name}_post", (mx, my, top / 2), (20, 20, top), alu, collide=False).GetPrim())
     reach = np.array([body[0] - mx, body[1] - my])
     length = float(np.linalg.norm(reach))
     if length > 1:
         mid = (mx + reach[0] / 2, my + reach[1] / 2, top - 10)
-        s.block(f"/World/Mounts/{name}_arm", mid, (length + 20, 20, 20), alu, yaw=math.degrees(math.atan2(reach[1], reach[0])), collide=False)
+        _no_shadow(s.block(f"/World/Mounts/{name}_arm", mid, (length + 20, 20, 20), alu,
+                           yaw=math.degrees(math.atan2(reach[1], reach[0])), collide=False).GetPrim())
 
 
 def inspect_stand(s: Scene, name: str, eye: np.ndarray, c: dict, z0: float) -> None:

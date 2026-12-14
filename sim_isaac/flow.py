@@ -454,6 +454,10 @@ class Flow:
     def jaw_angle(self, gap: float) -> float:
         return jaw_angle(gap, trim=self.finger_trim)
 
+    def open_gap(self, width: float) -> float:
+        """집으러 내려갈 때 벌리는 간격. 트레이 배치는 늘 OPEN_GAP을 쓰고, 일렬 배치는 좁은 박스 크기에 맞춘다."""
+        return OPEN_GAP
+
     def tcp_of(self, name: str) -> np.ndarray:
         return self.grip_offset(self.held_dims(name)[0])
 
@@ -486,7 +490,7 @@ class Flow:
                 self.cell.recorder = recorder
             before = self.cell.box(name)
             z_before, bottom_before = before.center[2], before.bottom
-            arm.gripper(self.jaw_angle(OPEN_GAP), 0.4)
+            arm.gripper(self.jaw_angle(self.open_gap(width)), 0.4)
             arm.move(arm.kin.solve_down(above, g.finger_yaw, tcp_open))
             arm.line(lambda p: arm.kin.solve_down(p, g.finger_yaw, tcp_open), above, at, 60)
             reached = arm.kin.grip(arm.joints()[:-1], tcp_open)[:3, 3]
@@ -519,7 +523,7 @@ class Flow:
                          f"박스가 기운 각 {math.degrees(math.acos(np.clip(box_in_grip[2, 2], -1, 1))):.1f}도", box=name)
                 return box_in_grip
             self.stats["pick_retries"] += 1
-            arm.gripper(self.jaw_angle(OPEN_GAP), 0.4)
+            arm.gripper(self.jaw_angle(self.open_gap(width)), 0.4)
             now = arm.kin.grip(arm.target[:-1], tcp_open)[:3, 3]
             arm.line(lambda p: arm.kin.solve_down(p, g.finger_yaw, tcp_open), now, above, 60)
             self.cell.wait(0.5)
@@ -683,7 +687,8 @@ class Flow:
     def on_inspect_flat(self, name: str, face: str, flat: np.ndarray) -> None:
         """검사 카메라로 면을 편 뒤 호출된다. 일렬 배치에서는 파손 검사용 기록에 넣는다."""
 
-    def show_faces(self, name: str, box_in_grip: np.ndarray, only_faces=None, stop_on_code: bool = True) -> tuple[str | None, list, bool, np.ndarray]:
+    def show_faces(self, name: str, box_in_grip: np.ndarray, only_faces=None, stop_on_code: bool = True,
+                   should_stop=None) -> tuple[str | None, list, bool, np.ndarray]:
         """집게가 닿지 않는 면을 검사 카메라에 하나씩 보여 주며 바코드를 찾는다.
 
         반환: 읽은 바코드, 면마다의 결과, 놓쳤는가, 끝난 뒤 다시 잰 손 안의 박스 자세
@@ -762,6 +767,8 @@ class Flow:
                 self.last_show_code_face = face
                 if stop_on_code:
                     break
+            if should_stop is not None and should_stop(face, code, flat):
+                break
         if dropped:
             return None, shown, True, box_in_grip
         arm.move(hub_q, 0.5)
