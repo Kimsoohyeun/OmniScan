@@ -150,10 +150,10 @@ def grip_depth(box: Box, depth: float) -> float:
     return min(depth, box.dims[2] - TIP_CLEAR)
 
 
-def grasps(box: Box, boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float) -> list[Grasp]:
+def grasps(box: Box, boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, max_tilt: float = MAX_TILT) -> list[Grasp]:
     """이 박스를 위에서 집을 수 있는 방법. 좋은 것부터. 집을 수 없으면 빈 목록.
     잡는 점은 윗면에서 grip_depth만큼 내려간 손끝보다 tip_to_grip(so101.GRIP_DEPTH) 위다."""
-    if box.tilt > MAX_TILT or covered(box, boxes):
+    if box.tilt > max_tilt or covered(box, boxes):
         return []
     along, across = box.axes()
     length, width, _ = box.dims

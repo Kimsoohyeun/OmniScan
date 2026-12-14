@@ -80,6 +80,7 @@ BELT_CLEAR = 40.0  # 벨트 위 박스 위로 들고 지나갈 때의 여유. 15
 EXIT_X = 185.0  # 판정이 끝난 박스가 여기를 지나면 벨트 끝에서 다음 공정으로 넘어간 것으로 본다
 ASIDE_PAN = {"arm1": 45.0, "arm2": -20.0}  # 턴테이블을 다른 팔이 쓸 때 비켜 두는 어깨 각. 옮기는 팔의 관절과 박스가 다른 팔의 링크 축
 # (손가락 끝까지)에서 37mm → 83~85mm. 처음에 고른 Arm 1 -45는 손가락 끝을 경로 쪽으로 내밀어 10mm였고, 실제로 옮기던 박스를 떨어뜨렸다
+PLATE_MAX_TILT = math.radians(20.0)  # 뒤집기 받침 근처의 박스를 다시 집을 때 받아들이는 기운 각 (그 밖은 cell_logic.MAX_TILT 15도)
 LINE_PUSH_DISTANCES = (10.0, 20.0, 30.0, 45.0)  # 벨트 위 밀기 거리 후보. 트레이(cell_logic.PUSH_DISTANCES, 3~5cm)보다 짧은 것도 둔다
 PUSHER_FROM_FACE = (15.0, 31.0)  # Arm 1이 집으러 내려갈 때 푸셔 판이 박스 면에서 떨어진 범위 (arms.PUSHER_X, 판 두께 6, 내려갈 때 틈 6)
 TRAY_ARM = {"new_product": "arm1", "item_damage": "arm2", "barcode_damage": "arm2"}
@@ -700,13 +701,15 @@ class LineFlow(flow.Flow):
         else:
             turns = [0.0]
         tcp = grip_offset(b.dims[1])
-        options = [g for g in self.reachable("arm2", b, self.cell.pile())
+        # 뒤집기 받침(12도 경사)에서 넘어가지 못하고 돌아온 박스와 경사에 걸쳐 넘어간 박스는 12~14도 기운다. 받침 근처에서는 20도까지 집는다
+        tilt_ok = PLATE_MAX_TILT if b.center[1] < -self.cfg["belt"]["width"] / 2 + 20 else MAX_TILT
+        options = [g for g in self.reachable("arm2", b, self.cell.pile(), tilt_ok)
                    if any(arm.kin.solve_down([*self.scan_xy, self.z0 + self.held_dims(name)[1] + 1], g.finger_yaw + yaw - b.yaw + t, tcp) is not None
                           for t in turns)]
         box_in_grip = self.grasp_box(arm, name, options, record=False)
         if box_in_grip is None:
-            every = grasps(b, self.cell.pile(), self.tray, self.depth, GRIP_DEPTH)
-            reach = self.reachable("arm2", b, self.cell.pile())
+            every = grasps(b, self.cell.pile(), self.tray, self.depth, GRIP_DEPTH, tilt_ok)
+            reach = self.reachable("arm2", b, self.cell.pile(), tilt_ok)
             log("집기", f"{name} 다시 놓기 집기 후보: 전부 {len(every)}개 (손가락 {sorted({round(math.degrees(g.finger_yaw)) for g in every})}), "
                        f"팔이 닿는 것 {len(reach)}개, 놓을 자세까지 풀리는 것 {len(options)}개. 박스 길이 방향 {math.degrees(b.yaw):.0f}도, "
                        f"놓을 방향 {math.degrees(yaw):.0f}도, 가운데 {np.round(b.center, 1).tolist()}, 기운 각 {math.degrees(b.tilt):.1f}도", box=name)
@@ -882,6 +885,14 @@ class LineFlow(flow.Flow):
         return any(cv2.pointPolygonTest(hull, (float(x), float(y)), False) >= 0 for x, y in px)
 
     @staticmethod
+    def shadow(rgb: np.ndarray, bg: np.ndarray) -> np.ndarray:
+        """박스 그림자가 진 자리: 빈 턴테이블 사진보다 세 채널이 같은 비율로 어두워진 곳 (색은 그대로, 밝기만 준다).
+        색 차이만 쓰면 턴테이블에 진 그림자까지 박스로 잡혀 정답 분할과의 IoU가 0.67에 그쳤다."""
+        ratio = (rgb.astype(np.float32) + 8) / (bg.astype(np.float32) + 8)
+        mean = ratio.mean(axis=2)
+        return (mean > 0.2) & (mean < 0.95) & (np.abs(ratio - mean[..., None]).max(axis=2) < 0.1)
+
+    @staticmethod
     def solid(mask: np.ndarray) -> np.ndarray:
         """가장 큰 덩어리의 구멍을 메운다 (박스의 흰 무늬가 배경과 비슷해 빠진 자리)."""
         mask = cv2.morphologyEx(mask.astype(np.uint8), cv2.MORPH_CLOSE, np.ones((15, 15), np.uint8))
@@ -898,7 +909,7 @@ class LineFlow(flow.Flow):
         bg = self.backgrounds[k % 12]
         rgb = shot["rgb"]
         roi = self.table_roi(cam, rgb.shape, height)
-        by_color = self.solid((np.abs(rgb.astype(int) - bg["rgb"].astype(int)).sum(axis=2) > 45) & roi)
+        by_color = self.solid((np.abs(rgb.astype(int) - bg["rgb"].astype(int)).sum(axis=2) > 45) & ~self.shadow(rgb, bg["rgb"]) & roi)
         tt = np.array(self.cfg["turntable"]["center_xy"], float)
         with np.errstate(invalid="ignore"):
             closer = (bg["depth"] - shot["depth"]) > 0.003
@@ -1191,11 +1202,11 @@ class LineFlow(flow.Flow):
                     return x
         return None
 
-    def reachable(self, arm: str, b: Box, boxes: list[Box]) -> list:
+    def reachable(self, arm: str, b: Box, boxes: list[Box], max_tilt: float = MAX_TILT) -> list:
         """이 팔이 닿는 집기만. 닿지 않는 후보를 남겨 두면 집기에 실패한 박스로 잘못 세어 포기한다."""
         kin, width = self.cell.arms[arm].kin, b.dims[1]
         tcp_open, tcp_hold = grip_offset(width + 2 * FIXED_GAP), grip_offset(width)
-        return [g for g in grasps(b, boxes, self.tray, self.depth, GRIP_DEPTH)
+        return [g for g in grasps(b, boxes, self.tray, self.depth, GRIP_DEPTH, max_tilt)
                 if all(kin.solve_down(g.point + [0, 0, up], g.finger_yaw, tcp) is not None for up, tcp in ((60, tcp_open), (0, tcp_open), (30, tcp_hold)))]
 
     def plate_free(self, g, b: Box, boxes: list[Box]) -> bool:
