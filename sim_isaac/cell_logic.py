@@ -182,11 +182,15 @@ def moved(box: Box, offset: np.ndarray) -> Box:
 
 
 def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade: tuple[float, float],
-           push_height: float, bounds=None) -> list[Push]:
+           push_height: float, bounds=None, graspable=None, distances=PUSH_DISTANCES) -> list[Push]:
     """집을 수 있는 박스를 늘리는 밀기 후보. 좋은 것부터. blade는 푸셔 (폭, 두께).
-    bounds: 민 뒤 박스가 있어야 할 (x 최소, x 최대, y 최소, y 최대). None이면 트레이 안 (가운데 기준 ±half)."""
+    bounds: 민 뒤 박스가 있어야 할 (x 최소, x 최대, y 최소, y 최대). None이면 트레이 안 (가운데 기준 ±half).
+    graspable(box, boxes): 집을 수 있는가. 없으면 grasps가 있는가로 본다 (손가락 바깥에 푸셔 판이 있는 팔은 그 자리도 봐야 한다).
+    distances: 밀 거리 후보."""
     blade_w, blade_t = blade
-    before = sum(bool(grasps(b, boxes, tray, depth, tip_to_grip)) for b in boxes)
+    if graspable is None:
+        graspable = lambda b, layout: bool(grasps(b, layout, tray, depth, tip_to_grip))  # noqa: E731
+    before = sum(graspable(b, boxes) for b in boxes)
     out = []
     for box in boxes:
         if box.tilt > MAX_TILT or covered(box, boxes) or box.bottom > tray.floor + 5:
@@ -203,7 +207,7 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
                 slack = abs(blade_w - face_len) / 2
                 for slide in sorted({0.0, slack, -slack}, key=abs):
                     behind = face - d * (PUSH_GAP + blade_t / 2) + side * slide
-                    for dist in PUSH_DISTANCES:
+                    for dist in distances:
                         sweep = rect(behind + d * (dist + PUSH_GAP) / 2, d, side, (dist + PUSH_GAP + blade_t) / 2, blade_w / 2)
                         if _blocked(sweep, push_height, boxes, box.id, tray):
                             continue
@@ -217,7 +221,7 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
                                     for o in boxes):
                             continue
                         layout = [after if b.id == box.id else b for b in boxes]
-                        gain = sum(bool(grasps(b, layout, tray, depth, tip_to_grip)) for b in layout) - before
+                        gain = sum(graspable(b, layout) for b in layout) - before
                         if gain > 0:
                             out.append(Push(box.id, behind + d * blade_t / 2, d, dist, gain))
     return sorted(out, key=lambda p: (-p.gain, p.distance))

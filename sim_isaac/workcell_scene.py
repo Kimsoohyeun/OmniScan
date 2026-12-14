@@ -371,6 +371,15 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
     if cfg.get("flip_plate"):  # 뒤집기 받침: 벨트와 같은 높이의 고정 판
         fp = cfg["flip_plate"]
         s.block("/World/FlipPlate", (*fp["center_xy"], z0 / 2), (*fp["size"], z0), (0.55, 0.57, 0.6))
+        if fp.get("incline"):  # 그 위에 얹은 경사판: 벨트 쪽 가장자리는 벨트와 같은 높이, 먼 쪽으로 갈수록 높다
+            beta = math.radians(fp["incline"])
+            edge, far = -cfg["belt"]["width"] / 2, fp["center_xy"][1] - fp["size"][1] / 2
+            run, thick = edge - far, 10.0
+            normal = np.array([0.0, math.sin(beta), math.cos(beta)])
+            top_mid = np.array([fp["center_xy"][0], (edge + far) / 2, z0 + run / 2 * math.tan(beta)])
+            slope = s.block("/World/FlipPlateSlope", tuple(top_mid - normal * thick / 2), (fp["size"][0], run / math.cos(beta), thick),
+                            (0.55, 0.57, 0.6))
+            UsdGeom.XformCommonAPI(slope).SetRotate((-fp["incline"], 0, 0))
 
     tt = cfg["turntable"]
     tx, ty = tt["center_xy"]

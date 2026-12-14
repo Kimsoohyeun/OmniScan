@@ -198,7 +198,7 @@ def report(seeds: list[int]) -> None:
     rows, totals = [], {"boxes": 0, "ok": 0, "failed": 0, "dropped": 0, "runs": 0, "crashed": 0}
     by_kind: dict[str, list[int]] = {}
     by_type: dict[str, list[int]] = {}
-    damage_seen = {"barcode_face": [0, 0], "other_face": [0, 0]}
+    damage_seen = {"barcode_face": [0, 0], "other_face": [0, 0], "seen_face": [0, 0]}
     verdict_hits: dict[str, list[int]] = {}
     table = {"jobs": 0, "seconds": [], "picks_meanwhile": 0, "scanned_meanwhile": 0, "iou": [], "iou_depth": [], "wait": []}
     damage_scores = {"normal": [], "damaged": []}
@@ -224,15 +224,21 @@ def report(seeds: list[int]) -> None:
             minutes.append(events[-1]["wall_s"] / 60)
         last: dict[str, dict] = {}
         first_verdict: dict[str, str] = {}
+        first_checked: dict[str, set] = {}  # 첫 판정에서 파손 검사로 본 면
         for o in data["outcomes"]:
             last[o["box"]] = o
         for ev in events:
             box = ev.get("box")
             if ev.get("kind") == "판정" and box and "verdict" in ev and box not in first_verdict:
                 first_verdict[box] = ev["verdict"]["result"]
+                first_checked[box] = {f.split("/")[0] for f in ev.get("faces_checked", [])}
             if ev.get("kind") == "판정" and box and "damage" in ev and box.startswith("pile"):
                 i = int(box[4:])
-                damage_scores["damaged" if pile[i].get("damage") and pile[i]["damage_face"] == pile[i]["barcode"] else "normal"].append(ev["damage"])
+                checked = {f.split("/")[0] for f in ev.get("faces_checked", [])}
+                if not pile[i].get("damage"):
+                    damage_scores["normal"].append(ev["damage"])
+                elif pile[i]["damage_face"] in checked:
+                    damage_scores["damaged"].append(ev["damage"])
             if ev.get("kind") == "Stage 3" and "seconds" in ev:
                 table["jobs"] += 1
                 table["seconds"].append(ev["seconds"])
@@ -270,6 +276,9 @@ def report(seeds: list[int]) -> None:
                 key = "barcode_face" if e["damage_face"] == e["barcode"] else "other_face"
                 damage_seen[key][0] += first_verdict.get(name) == "item_damage"
                 damage_seen[key][1] += 1
+                if e["damage_face"] in first_checked.get(name, ()):
+                    damage_seen["seen_face"][0] += first_verdict.get(name) == "item_damage"
+                    damage_seen["seen_face"][1] += 1
             fv = first_verdict.get(name)
             want_first = "new_product" if e["product"] not in known and e["barcode"] != "none" else want
             if e["barcode"] in ("front", "back"):
@@ -310,10 +319,11 @@ def report(seeds: list[int]) -> None:
     lines += [f"| {k} | {pct(*v)} |" for k, v in sorted(verdict_hits.items())]
     lines += ["", "## 파손 찾기", "",
               f"- 바코드 면의 파손: {pct(*damage_seen['barcode_face'])}을 첫 판정에서 item_damage로 찾음",
-              f"- 다른 면의 파손: {pct(*damage_seen['other_face'])} (바코드 면만 비교해서 보지 못하는 경우)"]
+              f"- 다른 면의 파손: {pct(*damage_seen['other_face'])}",
+              f"- 파손된 면을 손목 카메라로 본 경우: {pct(*damage_seen['seen_face'])} (못 본 면은 바닥면, 끝면 등)"]
     if damage_scores["normal"]:
-        lines.append(f"- 바뀐 자리 비율: 파손 없는 면 최대 {max(damage_scores['normal']):.1%}, "
-                     f"바코드 면 파손 최소 {min(damage_scores['damaged'], default=float('nan')):.1%} (기준 1%)")
+        lines.append(f"- 바뀐 자리 비율: 파손 없는 박스 최대 {max(damage_scores['normal']):.1%}, "
+                     f"파손된 면을 본 박스 최소 {min(damage_scores['damaged'], default=float('nan')):.1%} (기준 1%)")
     if table["jobs"]:
         lines += ["", "## 턴테이블 고정 카메라", "",
                   f"- 촬영 {table['jobs']}번, 한 번에 중앙값 {np.median(table['seconds']):.0f}초 (시뮬레이션 시간)",

@@ -43,10 +43,13 @@ def changed_mask(flat: np.ndarray, ref: np.ndarray) -> np.ndarray:
 
 
 def damage_score(flat: np.ndarray, refs: list[np.ndarray]) -> tuple[float, np.ndarray | None]:
-    """등록 사진 중 가장 잘 맞는 것(180도 돌린 것 포함)과 비교해 바뀐 자리의 비율과 그 자리를 돌려준다. 등록 사진이 없으면 (0, None)."""
+    """등록 사진 중 가장 잘 맞는 것(180도 돌린 것 포함, 정사각형 면은 90도도)과 비교해 바뀐 자리의 비율과 그 자리를 돌려준다.
+    등록 사진이 없으면 (0, None)."""
     best, best_mask = None, None
+    square = abs(flat.shape[0] - flat.shape[1]) <= 2
     for ref in refs:
-        for r in (ref, ref[::-1, ::-1]):
+        turns = (ref, ref[::-1, ::-1]) + ((np.rot90(ref), np.rot90(ref, 3)) if square else ())
+        for r in turns:
             mask = changed_mask(flat, r)
             score = float(mask.mean())
             if best is None or score < best:
