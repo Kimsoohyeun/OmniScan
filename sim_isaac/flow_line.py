@@ -729,6 +729,18 @@ class LineFlow(flow.Flow):
         log("Stage 2", f"{name}을 제자리에서 돌림: 길이 방향 {math.degrees(math.remainder(b.yaw - yaw0, 2 * math.pi)):.0f}도", box=name)
         return True
 
+    def inspect_far(self, name: str, code: str) -> None:
+        """윗면에서 바코드를 읽었을 때, 아직 보지 않은 먼 쪽 면을 한 장 더 찍어 파손 검사에 넣는다. 윗면만 보면 다른 면의 파손을
+        놓친다 (이전 20배치에서 바코드가 아닌 면의 파손은 1/12). 굴린 뒤라면 먼 쪽 면은 처음의 바닥면이다. 옆에서 찍은 등록 사진이
+        없는 상품(DB에 없거나 턴테이블에서 새로 등록한 상품)은 비교할 수 없으므로 찍지 않는다."""
+        if code not in self.db or self.seen_flats is None or self.seen_flats[0] != name \
+                or not any(k[0] == self.db[code] and k[1] == "side" for k in self.ref_flats):
+            return
+        face = face_toward(self.cell.box(name), LOOK["far"])
+        if any(f == face for f, _, _ in self.seen_flats[1]):
+            return
+        self.wrist_read(name, "far")
+
     def turn_quarter(self, name: str) -> bool:
         """스캔 지점의 정육면체에 가까운 박스를 제자리에서 90도 돌린다. 어느 쪽으로도 집어 놓지 못하면 (박스를 건드리지 않았을 때) False."""
         yaw0 = self.cell.box(name).yaw
@@ -1450,6 +1462,7 @@ class LineFlow(flow.Flow):
             rescan = True
             if code:
                 self.code_on_top = True
+                self.inspect_far(name, code)
                 return code, feature, shown
             if name in self.tracked and not known:
                 # 턴테이블에서 읽어 붙여 둔 바코드가 있다 (끝면 바코드처럼 굴려도 올라오지 않는 박스가 많다). 다시 찾으며 굴리지 않는다
