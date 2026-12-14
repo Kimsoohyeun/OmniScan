@@ -8,6 +8,8 @@ Isaac Sim 없이 numpy와 OpenCV만 쓴다. 지금 흐름(flow_line.py)이 쓰�
 계산
   1. 마스크 안의 깊이 픽셀을 3차원 점으로 바꾼다 (카메라 위치와 화각은 설정값).
   2. 가장 높은 면(윗면 높이에서 4mm 안의 점)을 윗면으로 보고, 그 점들의 최소 넓이 사각형으로 윗면 가운데, 방향, 가로세로를 잰다.
+     RANSAC으로 맞춘 윗면 평면이 5도 넘게 기울었고 수평 띠보다 점을 1.3배 넘게 담으면 (다른 박스에 기댄 박스) 평면 좌표로 재고,
+     박스 가운데를 법선 방향으로 높이의 반만큼 내린다.
   3. 종류: 박스 종류 표(box_types)의 모든 종류와 눕는 방향 중 윗면 가로세로와 높이가 가장 잘 맞는 것.
      높이는 윗면 높이 그대로(1층)이거나, 아래에 다른 박스가 있으면 그 박스의 윗면 높이를 뺀 것(2층)으로 본다.
   4. 깊이에는 Astra S를 흉내 낸 잡음(거리 제곱에 비례하는 표준편차, 모서리 근처 빈 픽셀)을 얹어 시험한다.
@@ -29,6 +31,10 @@ import numpy as np
 
 HERE = Path(__file__).resolve().parent
 TOP_BAND = 4.0  # 윗면으로 볼 높이 폭 (mm)
+PLANE_TOL = 3.0  # 윗면 평면에서 이만큼 안의 점을 윗면으로 본다 (mm). Astra S 잡음은 600mm에서 표준편차 약 2mm
+TILT_MIN = 5.0  # 윗면 평면이 이보다 더 기울면 기운 박스로 계산한다 (도)
+TILTED_MORE = 1.3  # 기운 평면에 놓인 점이 수평 띠(TOP_BAND)의 점보다 이 배수 넘게 많아야 기운 박스로 본다
+MIN_FACE = 22.0  # 기운 윗면의 짧은 변이 이보다 짧으면 (가장 작은 면 25mm) 옆면 조각으로 보고 쓰지 않는다
 
 
 def camera(cfg: dict, name: str = "top") -> dict:
@@ -81,19 +87,62 @@ def shapes(cfg: dict) -> list[tuple[str, tuple[float, float], float]]:
     return out
 
 
-def measure(cam: dict, depth: np.ndarray, mask: np.ndarray, z0: float) -> dict | None:
-    """마스크 하나의 윗면 (가운데, 방향, 가로세로, 높이)."""
+def top_plane(pts: np.ndarray, rng: np.random.Generator, iters: int = 80) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """RANSAC으로 점이 가장 많이 놓인 평면 (법선이 수직에서 50도 안). (위쪽 법선, 평면 위 한 점, 평면에 놓인 점 표시)."""
+    best = None
+    for _ in range(iters):
+        a, b, c = pts[rng.choice(len(pts), 3, replace=False)]
+        n = np.cross(b - a, c - a)
+        if np.linalg.norm(n) < 1e-6:
+            continue
+        n = n / np.linalg.norm(n) * (1 if n[2] >= 0 else -1)
+        if n[2] < math.cos(math.radians(50)):
+            continue
+        near = np.abs((pts - a) @ n) < PLANE_TOL
+        score = (int(near.sum()), float(pts[near, 2].mean()))  # 같은 개수면 높은 면
+        if best is None or score > best[0]:
+            best = (score, near)
+    if best is None or best[0][0] < 10:
+        return None
+    q = pts[best[1]]
+    c = q.mean(0)
+    n = np.linalg.svd(q - c)[2][2]
+    n = n if n[2] >= 0 else -n
+    return n, c, np.abs((pts - c) @ n) < PLANE_TOL
+
+
+def measure(cam: dict, depth: np.ndarray, mask: np.ndarray, z0: float, rng: np.random.Generator | None = None) -> dict | None:
+    """마스크 하나의 윗면 (가운데, 방향, 가로세로, 높이). 윗면이 TILT_MIN보다 기울었으면 (다른 박스에 기댄 박스)
+    평면 좌표로 윗면을 재고 기울기와 법선을 함께 돌려준다."""
     m = cv2.erode(mask.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
     pts = to_world(cam, depth, m if m.sum() > 20 else mask)
     if len(pts) < 15:
         return None
     top_z = float(np.percentile(pts[:, 2], 95))
+    band = int((pts[:, 2] > top_z - TOP_BAND).sum())
+    plane = top_plane(pts, rng if rng is not None else np.random.default_rng(0))
+    # 기운 평면이 수평 띠보다 점을 확실히 더 많이 담을 때만 기운 박스로 본다. 많이 가려진 박스에서는 옆면 조각을 기운 윗면으로
+    # 잡곤 했다 (검증 장면에서 반듯한 박스 19개의 종류가 틀어짐)
+    if plane is not None and math.degrees(math.acos(min(1.0, plane[0][2]))) > TILT_MIN and plane[2].sum() > TILTED_MORE * band:
+        n, c, on = plane
+        top = pts[on]
+        u = np.cross(n, [0.0, 0.0, 1.0])
+        u /= np.linalg.norm(u)  # 평면 안의 수평 방향
+        v = np.cross(n, u)
+        (cx, cy), (a, b), ang = cv2.minAreaRect(np.c_[(top - c) @ u, (top - c) @ v].astype(np.float32))
+        center = c + u * cx + v * cy
+        t = math.radians(ang if a >= b else ang + 90)
+        long_axis = u * math.cos(t) + v * math.sin(t)
+        if min(a, b) >= MIN_FACE:
+            return {"xy": center[:2], "top": (max(a, b), min(a, b)), "yaw": math.atan2(long_axis[1], long_axis[0]),
+                    "top_h": float(center[2] - z0), "points": top, "normal": n, "tilt": math.degrees(math.acos(min(1.0, n[2])))}
     top = pts[pts[:, 2] > top_z - TOP_BAND]
     if len(top) < 10:
         return None
     (cx, cy), (a, b), ang = cv2.minAreaRect(top[:, :2].astype(np.float32))
     yaw = math.radians(ang) if a >= b else math.radians(ang + 90)
-    return {"xy": np.array([cx, cy]), "top": (max(a, b), min(a, b)), "yaw": yaw, "top_h": top_z - z0, "points": top}
+    return {"xy": np.array([cx, cy]), "top": (max(a, b), min(a, b)), "yaw": yaw, "top_h": top_z - z0, "points": top,
+            "normal": np.array([0.0, 0.0, 1.0]), "tilt": 0.0}
 
 
 def classify(found: list[dict], cfg: dict) -> None:
@@ -107,15 +156,17 @@ def classify(found: list[dict], cfg: dict) -> None:
                 if d < (max(o["top"]) + max(f["top"])) / 2:
                     supports.append(o["top_h"])
         best = None
+        # 기운 박스는 윗면 가운데 높이가 기댄 자세에 따라 달라 높이는 약하게 본다 (윗면 크기는 평면 좌표로 바로 잰다)
+        h_weight = 1.5 if f["tilt"] < TILT_MIN else 0.3
         for kind, (tl, tw), h in cands:
             for s in supports:
                 # 위에서 보이는 윗면은 가려진 만큼 작게 재므로 큰 쪽으로 어긋나는 것만 크게 벌한다
-                err = abs(f["top_h"] - s - h) * 1.5 + max(0, f["top"][0] - tl) + max(0, f["top"][1] - tw) \
+                err = abs(f["top_h"] - s - h * f["normal"][2]) * h_weight + max(0, f["top"][0] - tl) + max(0, f["top"][1] - tw) \
                     + 0.4 * max(0, tl - f["top"][0]) + 0.4 * max(0, tw - f["top"][1])
                 if best is None or err < best[0]:
                     best = (err, kind, h, s)
-        f.update(type=best[1], height=best[2], layer=int(best[3] > 0), center=np.array([*f["xy"], f["top_h"] - best[2] / 2]),
-                 fit_err=best[0])
+        top_center = np.array([*f["xy"], f["top_h"]])
+        f.update(type=best[1], height=best[2], layer=int(best[3] > 0), center=top_center - f["normal"] * best[2] / 2, fit_err=best[0])
 
 
 def perceive(cfg: dict, depth: np.ndarray, masks: list[np.ndarray]) -> list[dict]:
