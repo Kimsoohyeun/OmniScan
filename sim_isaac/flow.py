@@ -41,7 +41,7 @@ from config import load_config
 from isaacsim.core.experimental.prims import RigidPrim
 from pxr import Gf, PhysxSchema, UsdPhysics
 from scan_test import flatten_top
-from so101 import GRIP_DEPTH, grip_offset, jaw_angle, rot_z
+from so101 import GRIP_DEPTH, collision_boxes, finger_spec, grip_offset, jaw_angle, rot_z
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--boxes", type=int, default=99, help="이 개수만큼 집으면 멈춘다")
@@ -113,9 +113,7 @@ class Cell:
         new = sorted({b["product"] for b in cfg["pile"]} - set(known))
         rng = np.random.default_rng(99)
         # 흐름에 쓰는 추가 박스는 책상 구석에 둔다: DB 정상 사진용(폭과 높이가 다른 상품은 옆면에 바코드가 있는 것도), 바코드를 가린 재투입용
-        extras = [(f"ref{p}", p, "top") for p in known]
-        extras += [(f"ref{p}s", p, "side") for p in known if ws.product_size(cfg, p)[1] != ws.product_size(cfg, p)[2]]
-        extras += [(f"hidden{p}", p, "none") for p in [*new, 0]]
+        extras = self.extra_boxes(cfg, known, new)
         self.hidden_names = [name for name, _, barcode in extras if barcode == "none"]
         for k, (name, product, barcode) in enumerate(extras):
             size = tuple(ws.product_size(cfg, product))
@@ -137,6 +135,12 @@ class Cell:
         self.wait(1.0)
 
     parking_yaw = 0.0  # 책상 구석에 둘 때 박스 길이 방향 (도)
+
+    def extra_boxes(self, cfg: dict, known, new) -> list[tuple[str, int, str]]:
+        extras = [(f"ref{p}", p, "top") for p in known]
+        extras += [(f"ref{p}s", p, "side") for p in known if ws.product_size(cfg, p)[1] != ws.product_size(cfg, p)[2]]
+        extras += [(f"hidden{p}", p, "none") for p in [*new, 0]]
+        return extras
 
     def parking(self, k: int) -> tuple[float, float, float]:
         return (300 + 70 * (k % 6), -330 + 75 * (k // 6), self.size[2] / 2 + 1)  # 책상 끝(x 720) 안에 여섯 개씩
@@ -408,6 +412,8 @@ class Flow:
         self.size = tuple(cfg["box"]["size"])
         g = cfg["grasp"]
         self.depth = g["depth"]
+        self.finger_trim, self.finger_thickness = finger_spec(cfg)
+        self.col_boxes = collision_boxes(self.finger_trim, self.finger_thickness)
         self.grip_h = self.size[2] - self.depth + GRIP_DEPTH  # 기본 크기 박스의 바닥에서 잡는 점까지
         self.held: dict[str, tuple[float, float]] = {}  # 든 박스 -> (두 손가락 사이 폭, 박스 바닥에서 잡는 점까지). 집을 때 잰다
         self.tray = Tray(cfg["tray"]["size"][0] / 2, self.z0, self.z0 + cfg["tray"]["wall_height"]) if cfg.get("tray") else None
@@ -415,6 +421,9 @@ class Flow:
         self.slot_name = "스캔 슬롯"
         self.show_hub = SHOW_HUB_XY
         self.show_grid = None  # Stage 2 자세를 찾을 잡는 점 격자 (None이면 cell_logic.show_pose의 기본값)
+        self.show_keep_above = self.z0 + 15.0
+        self.show_pose_kw: dict = {}
+        self.last_show_code_face: str | None = None
         self.table_cam = "inspect"  # 턴테이블을 찍는 카메라
         self.blade = cfg["arm1"]["pusher"]
         self.features = Features()
@@ -439,8 +448,14 @@ class Flow:
         b = self.cell.box(name)
         return float(b.dims[1]), float(b.dims[2] - grip_depth(b, self.depth) + GRIP_DEPTH)
 
+    def grip_offset(self, width: float, depth: float = GRIP_DEPTH) -> np.ndarray:
+        return grip_offset(width, depth, trim=self.finger_trim)
+
+    def jaw_angle(self, gap: float) -> float:
+        return jaw_angle(gap, trim=self.finger_trim)
+
     def tcp_of(self, name: str) -> np.ndarray:
-        return grip_offset(self.held_dims(name)[0])
+        return self.grip_offset(self.held_dims(name)[0])
 
     def let_go(self, name: str) -> None:
         self.held.pop(name, None)
@@ -452,7 +467,7 @@ class Flow:
         """
         self.let_go(name)
         width = self.held_dims(name)[0]  # 지금 놓인 자세에서 수평으로 짧은 쪽 (박스의 폭 축이 아닐 수 있다)
-        tcp_open, tcp_hold = grip_offset(width + 2 * FIXED_GAP), grip_offset(width)
+        tcp_open, tcp_hold = self.grip_offset(width + 2 * FIXED_GAP), self.grip_offset(width)
         tried: set = set()
         options = list(options)
         for attempt in range(4):
@@ -471,7 +486,7 @@ class Flow:
                 self.cell.recorder = recorder
             before = self.cell.box(name)
             z_before, bottom_before = before.center[2], before.bottom
-            arm.gripper(jaw_angle(OPEN_GAP), 0.4)
+            arm.gripper(self.jaw_angle(OPEN_GAP), 0.4)
             arm.move(arm.kin.solve_down(above, g.finger_yaw, tcp_open))
             arm.line(lambda p: arm.kin.solve_down(p, g.finger_yaw, tcp_open), above, at, 60)
             reached = arm.kin.grip(arm.joints()[:-1], tcp_open)[:3, 3]
@@ -504,7 +519,7 @@ class Flow:
                          f"박스가 기운 각 {math.degrees(math.acos(np.clip(box_in_grip[2, 2], -1, 1))):.1f}도", box=name)
                 return box_in_grip
             self.stats["pick_retries"] += 1
-            arm.gripper(jaw_angle(OPEN_GAP), 0.4)
+            arm.gripper(self.jaw_angle(OPEN_GAP), 0.4)
             now = arm.kin.grip(arm.target[:-1], tcp_open)[:3, 3]
             arm.line(lambda p: arm.kin.solve_down(p, g.finger_yaw, tcp_open), now, above, 60)
             self.cell.wait(0.5)
@@ -567,7 +582,7 @@ class Flow:
         """놓은 뒤 손을 뺄 때의 잡는 점. 고정 손가락을 박스 면에서 FIXED_GAP만큼 떼고 위로 25mm 뺀다.
         쥔 채로는 닿아도 그만큼 떼면 닿지 않는 자리가 있어 (일렬 배치의 바코드 훼손 트레이, 손가락 -90도) 닿을 때까지 덜 뗀다. 끝내 안 되면 None."""
         for gap in (FIXED_GAP, FIXED_GAP * 2 / 3, FIXED_GAP / 3):
-            candidate = grip_offset(width + 2 * gap)
+            candidate = self.grip_offset(width + 2 * gap)
             if all(arm.kin.solve_down(np.asarray(point, float) + [0, 0, up], finger_yaw, candidate) is not None for up in range(0, 30, 5)):
                 return candidate
         return None
@@ -618,7 +633,7 @@ class Flow:
                 log("경로", f"{arm.name} {error}. 다른 손가락 방향으로 다시 계산", box=name)
                 continue
             self.release_attach(name)
-            arm.gripper(jaw_angle(OPEN_GAP), 0.4)
+            arm.gripper(self.jaw_angle(OPEN_GAP), 0.4)
             release = lambda p, tcp_r=release_tcp: arm.kin.solve_down(p, finger_yaw, tcp_r)  # noqa: E731
             # 손가락이 박스 윗면 위로 빠져나오면 된다. 먼 자리에 키 큰 박스를 놓으면 50mm가 닿지 않아 닿는 만큼만 뺀다
             rise = next((up for up in range(50, 24, -5) if release(point + [0, 0, up]) is not None), 25)
@@ -644,7 +659,7 @@ class Flow:
     # -- Stage 1 --
     def push(self, p) -> None:
         arm = self.cell.arms["arm1"]
-        tcp = pusher_tcp(self.blade)
+        tcp = pusher_tcp(self.blade, self.finger_trim)
         yaw = math.atan2(-p.direction[1], -p.direction[0])  # 푸셔 면은 gripper_link의 -x를 본다
         low = self.z0 + 10.0
         start, end = np.array([*p.start, low]), np.array([*p.end, low])
@@ -665,7 +680,10 @@ class Flow:
             moved=float(np.linalg.norm((after - before)[:2])))
 
     # -- Stage 2 --
-    def show_faces(self, name: str, box_in_grip: np.ndarray) -> tuple[str | None, list, bool, np.ndarray]:
+    def on_inspect_flat(self, name: str, face: str, flat: np.ndarray) -> None:
+        """검사 카메라로 면을 편 뒤 호출된다. 일렬 배치에서는 파손 검사용 기록에 넣는다."""
+
+    def show_faces(self, name: str, box_in_grip: np.ndarray, only_faces=None, stop_on_code: bool = True) -> tuple[str | None, list, bool, np.ndarray]:
         """집게가 닿지 않는 면을 검사 카메라에 하나씩 보여 주며 바코드를 찾는다.
 
         반환: 읽은 바코드, 면마다의 결과, 놓쳤는가, 끝난 뒤 다시 잰 손 안의 박스 자세
@@ -673,11 +691,15 @@ class Flow:
         """
         arm = self.cell.arms["arm2"]
         tcp = self.tcp_of(name)
+        size = self.cell.box(name).size
         cam = self.cell.camera_model("inspect")
         shown = []
         faces = []
+        only = set(only_faces) if only_faces is not None else None
         for face in ("bottom", "front", "back", "side", "side2", "top"):
-            _, n, _, _ = face_frame(face, self.size)
+            if only is not None and face not in only:
+                continue
+            _, n, _, _ = face_frame(face, size)
             n_grip = box_in_grip[:3, :3] @ n
             if abs(n_grip[0]) > 0.7:
                 shown.append({"face": face, "result": "집게가 닿아 가려짐"})
@@ -685,7 +707,8 @@ class Flow:
             if n_grip[2] > 0.7:
                 shown.append({"face": face, "result": "그리퍼 쪽이라 보여 줄 수 없음"})
                 continue
-            faces.append(face)
+            faces.append((0 if n_grip[2] < -0.7 else 1, face))
+        faces = [f for _, f in sorted(faces, key=lambda x: x[0])]  # 지금 바닥을 보는 면(수직 자세)부터
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
         # 어디서 집었든 먼저 트레이 위의 정해진 자리로 수직 자세 그대로 옮긴다. 슬롯에서 검사 카메라 쪽 자세로 바로 가면
         # 어깨가 110도 넘게 돌며 박스가 대기 중인 Arm 1 근처를 낮게 지나가 떨어졌다
@@ -698,12 +721,13 @@ class Flow:
             log("경로", f"Stage 2 시작 자리로 못 감 ({error}). 집은 자리에서 바로 보인다", box=name)
         hub_q = arm.target[:-1].copy()
         found, dropped = None, False
+        self.last_show_code_face = None
         for face in faces:
-            key = (face, tuple(np.round(box_in_grip[:3, :3], 1).ravel()), tuple(np.round(box_in_grip[:3, 3] / 5)))
+            key = (face, size, tuple(np.round(box_in_grip[:3, :3], 1).ravel()), tuple(np.round(box_in_grip[:3, 3] / 5)))
             if key not in self.show_cache:
                 self.show_cache[key] = show_pose(
-                    arm.kin, tcp, box_in_grip, self.size, face, cam, keep_above=self.z0 + 15,
-                    keep_out=self.show_keep_out(name), grid=self.show_grid)
+                    arm.kin, tcp, box_in_grip, size, face, cam, keep_above=self.show_keep_above,
+                    keep_out=self.show_keep_out(name), grid=self.show_grid, **self.show_pose_kw)
             pose = self.show_cache[key]
             if pose is None:
                 shown.append({"face": face, "result": "보여 줄 자세 없음"})
@@ -722,9 +746,10 @@ class Flow:
             rgb = self.cell.shoot("inspect", subframes=24)["rgb"]
             b = self.cell.box(name)  # 손 안에서 밀렸을 수 있어 면을 펼 때는 정답 자세를 쓴다 (인지는 정답값이라는 가정)
             t_box = np.block([[b.rot, b.center[:, None]], [np.zeros((1, 3)), np.ones((1, 1))]])
-            c, n, u, size_uv = face_frame(face, self.size)
+            c, n, u, size_uv = face_frame(face, size)
             v = np.cross(n, u)
             flat = flatten_face(rgb, cam, t_box[:3, :3] @ c + t_box[:3, 3], t_box[:3, :3] @ u, t_box[:3, :3] @ v, size_uv)
+            self.on_inspect_flat(name, face, flat)
             code = decode([flat])  # 전체 영상에서 읽으면 뒤쪽 트레이의 다른 박스 바코드를 읽는다
             save(f"stage2/{name}_{face}.png", rgb)
             save(f"stage2/{name}_{face}_flat.png", flat)
@@ -732,9 +757,11 @@ class Flow:
             log("Stage 2", f"{name} {face}면을 검사 카메라에 보임 (비스듬한 각 {pose.angle:.0f}도, 막대당 {pose.px_per_bar:.1f}px): "
                           f"{'읽음 ' + code if code else '못 읽음'}", box=name, face=face, code=code)
             arm.move(rolled, 0.4)
-            if code:
+            if code and found is None:
                 found = code
-                break
+                self.last_show_code_face = face
+                if stop_on_code:
+                    break
         if dropped:
             return None, shown, True, box_in_grip
         arm.move(hub_q, 0.5)

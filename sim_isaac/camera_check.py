@@ -13,7 +13,7 @@ import math
 import numpy as np
 from config import load_config
 from layout_check import BAR_MM, MIN_PX_PER_BAR, box_corners
-from so101 import GRIP_DEPTH, So101
+from so101 import GRIP_DEPTH, So101, finger_spec
 
 
 class Camera:
@@ -79,19 +79,29 @@ def coverage(cfg: dict) -> None:
 
 def presentation(cfg: dict, near: float, far: float, max_angle: float) -> None:
     """Arm 2가 수직으로 잡은 박스의 바닥·앞·뒤 면을 검사 카메라에 가장 크게 보여주는 자세. 거리는 초점을 맞출 범위로 묶는다."""
-    cam = Camera(cfg["cameras"]["inspect"], cfg["plane_height"])
+    c = cfg["cameras"]["inspect"]
+    cam = Camera(c, cfg["plane_height"])
     size = cfg["box"]["size"]
     grip_h = size[2] - cfg["grasp"]["depth"] + GRIP_DEPTH
-    arm = So101(cfg["arm2"]["axis_xy"], cfg["arm2"]["facing"], cfg["plane_height"] + cfg["arm_riser"])
+    trim, _ = finger_spec(cfg)
+    arm = So101(cfg["arm2"]["axis_xy"], cfg["arm2"]["facing"], cfg["plane_height"] + cfg["arm_riser"], finger_trim=trim)
     faces = {"bottom": (np.array([0, 0, -grip_h]), np.array([0, 0, -1.0])),
              "front": (np.array([0, size[0] / 2, size[2] / 2 - grip_h]), np.array([0, 1.0, 0])),
              "back": (np.array([0, -size[0] / 2, size[2] / 2 - grip_h]), np.array([0, -1.0, 0]))}
-    clear = cfg["plane_height"] + 10  # 든 박스 아랫면이 벨트에서 10mm 위
-    ax, ay = arm.axis[:2]
+    clear = cfg["plane_height"] + float(c.get("plate_z", 0.0)) + 15  # 든 박스 아랫면이 벨트·아크릴 판에서 15mm 위
+    if cam.look[2] > 0.7:
+        cx, cy = cam.eye[:2]
+        xs, ys = range(int(cx) - 30, int(cx) + 31, 15), range(int(cy) - 30, int(cy) + 31, 15)
+        zs = range(int(clear) + 35, int(clear) + 205, 15)
+        near = min(near, 100.0)
+    else:
+        ax, ay = arm.axis[:2]
+        xs, ys = range(int(ax) - 100, int(ax) + 101, 20), range(int(ay) - 210, int(ay) - 9, 20)
+        zs = range(int(clear) + 40, int(clear) + 260, 15)
     best: dict[str, tuple] = {}
-    for x in range(int(ax) - 100, int(ax) + 101, 20):
-        for y in range(int(ay) - 210, int(ay) - 9, 20):
-            for z in range(int(clear) + 40, int(clear) + 260, 15):
+    for x in xs:
+        for y in ys:
+            for z in zs:
                 for pitch in range(-30, 91, 15):
                     for spin in range(-150, 181, 30):
                         q = arm.solve((x, y, z), math.radians(pitch), math.radians(spin), size[1])
@@ -100,8 +110,8 @@ def presentation(cfg: dict, near: float, far: float, max_angle: float) -> None:
                         t = arm.grip(q, size[1])
                         if box_corners(size, t, grip_h)[:, 2].min() < clear:
                             continue
-                        for face, (c, n) in faces.items():
-                            v = cam.face(t[:3, 3] + t[:3, :3] @ c, t[:3, :3] @ n)
+                        for face, (fc, fn) in faces.items():
+                            v = cam.face(t[:3, 3] + t[:3, :3] @ fc, t[:3, :3] @ fn)
                             if v and near <= v["dist"] <= far and v["angle"] <= max_angle and (
                                     face not in best or v["px_per_bar"] > best[face][0]["px_per_bar"]):
                                 best[face] = (v, (x, y, z), pitch, spin)

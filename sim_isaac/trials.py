@@ -204,7 +204,8 @@ def report(seeds: list[int]) -> None:
     damage_scores = {"normal": [], "damaged": []}
     hidden = {"처음 DB": [0, 0], "끝난 뒤 DB": [0, 0]}
     minutes = []
-    work = {k: 0 for k in ("rolls", "roll_fails", "unrollable", "end_reads", "wrist_shots", "table_jobs", "reinducted")}
+    work = {k: 0 for k in ("rolls", "roll_fails", "unrollable", "end_reads", "wrist_shots", "inspect_boxes", "inspect_shots", "table_jobs", "reinducted")}
+    inspect_s = 0.0
     sim_minutes = []
     for seed in seeds:
         path = OUT / f"workcell_trial_{seed:02d}.yaml"
@@ -252,6 +253,7 @@ def report(seeds: list[int]) -> None:
                 hidden[ev["stage"]][1] += 1
         for k in work:
             work[k] += data["stats"].get(k, 0)
+        inspect_s += float(data["stats"].get("inspect_s", 0.0))
         if "sim_s" in data["stats"]:
             sim_minutes.append(data["stats"]["sim_s"] / 60)
         totals["failed"] += data["stats"]["failed"]
@@ -308,8 +310,10 @@ def report(seeds: list[int]) -> None:
         lines.append(f"- 실행 시간(실제 시계): 중앙값 {np.median(minutes):.0f}분, 최대 {max(minutes):.0f}분")
     if sim_minutes:
         lines.append(f"- 셀이 일한 시간(시뮬레이션 시계): 합 {sum(sim_minutes):.0f}분, 실행당 중앙값 {np.median(sim_minutes):.1f}분")
+    ins_text = (f", 검사 카메라 {work['inspect_boxes']}박스/{work['inspect_shots']}장 (박스당 평균 {inspect_s / work['inspect_boxes']:.1f}초)"
+                if work["inspect_boxes"] else "")
     lines += [f"- Arm 2 동작: 굴리기 {work['rolls']}번 (실패 {work['roll_fails']}번), 굴릴 수 없어 건너뜀 {work['unrollable']}번, "
-              f"끝면에서 바로 읽음 {work['end_reads']}번, 손목 카메라 촬영 {work['wrist_shots']}번, 턴테이블 {work['table_jobs']}번, "
+              f"끝면에서 바로 읽음 {work['end_reads']}번, 손목 카메라 촬영 {work['wrist_shots']}번{ins_text}, 턴테이블 {work['table_jobs']}번, "
               f"다시 올림 {work['reinducted']}번", ""]
     lines += ["## 박스 유형별", "", "| 유형 | 기대한 곳으로 감 |", "|---|---|"]
     lines += [f"| {k} | {pct(*v)} |" for k, v in sorted(by_kind.items())]
@@ -320,7 +324,7 @@ def report(seeds: list[int]) -> None:
     lines += ["", "## 파손 찾기", "",
               f"- 바코드 면의 파손: {pct(*damage_seen['barcode_face'])}을 첫 판정에서 item_damage로 찾음",
               f"- 다른 면의 파손: {pct(*damage_seen['other_face'])}",
-              f"- 파손된 면을 손목 카메라로 본 경우: {pct(*damage_seen['seen_face'])} (못 본 면은 바닥면, 끝면 등)"]
+              f"- 파손된 면을 카메라로 본 경우: {pct(*damage_seen['seen_face'])}"]
     if damage_scores["normal"]:
         lines.append(f"- 바뀐 자리 비율: 파손 없는 박스 최대 {max(damage_scores['normal']):.1%}, "
                      f"파손된 면을 본 박스 최소 {min(damage_scores['damaged'], default=float('nan')):.1%} (기준 1%)")

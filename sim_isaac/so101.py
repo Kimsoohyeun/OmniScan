@@ -37,6 +37,20 @@ GRIP_DEPTH = 14.3  # 손가락 끝에서 잡는 점까지. 40mm 박스를 잡을
 # 그리퍼 관절각에 따른 두 손가락 사이 간격 (mm). 메시에서 잰 값으로, 끝에서 24mm 깊이까지 중 가장 좁은 곳이다
 JAW_ANGLE_DEG = (-10, 0, 10, 20, 30, 40)
 JAW_CLEAR_MM = (1.9, 15.8, 28.5, 37.8, 47.8, 59.8)
+_JAW_TABLE_CACHE: dict[float, tuple[np.ndarray, np.ndarray]] = {}
+
+
+def finger_spec(cfg: dict) -> tuple[float, float | None]:
+    """설정의 grasp 항목에서 (줄인 손가락 길이, 고정 손가락 두께) mm를 읽는다. 없으면 기본 손가락 (0.0, None)."""
+    g = cfg.get("grasp") or {}
+    trim = float(g.get("finger_trim") or 0.0)
+    thick = g.get("finger_thickness")
+    return trim, (None if thick is None else float(thick))
+
+
+def finger_tip_z(trim: float = 0.0) -> float:
+    """gripper_link에서 고정 손가락 끝의 z (mm). trim만큼 짧게 만든 손가락은 손목 쪽(+z)으로 올라온다."""
+    return FINGER_TIP_Z + trim
 
 
 def model_dir() -> Path:
@@ -68,11 +82,35 @@ def wrap(a: float) -> float:
     return math.pi - (math.pi - a) % (2 * math.pi)
 
 
-def jaw_angle(gap: float) -> float:
+def _jaw_table(trim: float) -> tuple[np.ndarray, np.ndarray]:
+    """움직이는 턱을 trim만큼 줄였을 때 관절각(도) -> 두 손가락 사이 간격(mm) 표."""
+    key = round(float(trim), 3)
+    if key not in _JAW_TABLE_CACHE:
+        joint = load_joints(model_dir() / "so101_new_calib.urdf")["moving_jaw_so101_v1_link"]
+        _, center, size, _ = next(b for b in collision_boxes(trim)["moving_jaw_so101_v1_link"] if b[0] == "jaw_pad")
+        corners = np.array([[x, y, z] for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (-0.5, 0.5)]) * size + center
+        degs = np.arange(-10.0, 81.0, 2.0)
+        clears = []
+        for deg in degs:
+            turn = np.eye(4)
+            turn[:3, :3] = rot_z(math.radians(float(deg)))
+            jaw = joint.origin @ turn
+            g = corners @ jaw[:3, :3].T + jaw[:3, 3]
+            clears.append(float(g[:, 0].min() - FIXED_FINGER_X))
+        _JAW_TABLE_CACHE[key] = (degs, np.array(clears))
+    return _JAW_TABLE_CACHE[key]
+
+
+def jaw_angle(gap: float, trim: float = 0.0) -> float:
     """두 손가락 사이 간격(mm)이 되는 그리퍼 관절각(rad)."""
-    if not JAW_CLEAR_MM[0] <= gap <= JAW_CLEAR_MM[-1]:
-        raise ValueError(f"그리퍼로 만들 수 없는 간격: {gap}mm")
-    return math.radians(float(np.interp(gap, JAW_CLEAR_MM, JAW_ANGLE_DEG)))
+    if trim == 0.0:
+        if not JAW_CLEAR_MM[0] <= gap <= JAW_CLEAR_MM[-1]:
+            raise ValueError(f"그리퍼로 만들 수 없는 간격: {gap}mm")
+        return math.radians(float(np.interp(gap, JAW_CLEAR_MM, JAW_ANGLE_DEG)))
+    degs, clears = _jaw_table(trim)
+    if not clears[0] <= gap <= clears[-1]:
+        raise ValueError(f"그리퍼로 만들 수 없는 간격: {gap}mm (trim {trim}mm)")
+    return math.radians(float(np.interp(gap, clears, degs)))
 
 
 @dataclass(frozen=True)
@@ -106,8 +144,9 @@ class So101:
     joint_names = JOINTS
     chain = CHAIN
 
-    def __init__(self, axis_xy, facing_deg: float, base_z: float, urdf: Path | None = None) -> None:
+    def __init__(self, axis_xy, facing_deg: float, base_z: float, urdf: Path | None = None, finger_trim: float = 0.0) -> None:
         self.joints = self._load(urdf)
+        self.finger_trim = float(finger_trim)
         self.facing = math.radians(facing_deg)
         self.axis = np.array([*axis_xy, base_z + BASE_BOTTOM], float)
         self.lower = np.array([self.joints[link].lower for link in self.chain])
@@ -161,7 +200,7 @@ class So101:
         x축: 고정 손가락 -> 움직이는 손가락, z축: 그리퍼가 뻗은 방향의 반대 (수직 자세에서 위)
         """
         t = self.links(q)["gripper_link"].copy()
-        t[:3, 3] += t[:3, :3] @ as_tcp(tcp)
+        t[:3, 3] += t[:3, :3] @ as_tcp(tcp, self.finger_trim)
         return t
 
     def within_limits(self, q, margin: float = 0.0) -> bool:
@@ -176,7 +215,7 @@ class So101:
         return self._solve5(point, pitch, spin, tcp)
 
     def _solve5(self, point, pitch: float, spin: float, tcp) -> np.ndarray | None:
-        ox, oy, oz = as_tcp(tcp)
+        ox, oy, oz = as_tcp(tcp, self.finger_trim)
         tool = np.array([math.cos(pitch), 0.0, -math.sin(pitch)])
         normal = np.array([math.sin(pitch), 0.0, math.cos(pitch)])
         finger = math.cos(spin) * normal + math.sin(spin) * np.array([0, 1.0, 0])
@@ -192,7 +231,7 @@ class So101:
 
     def solve_down(self, point, finger_yaw: float, tcp) -> np.ndarray | None:
         """수직으로 내려다보며 손가락을 잇는 방향(고정 -> 움직이는 손가락)을 작업 셀의 finger_yaw로 맞춘다."""
-        offset = rot_z(finger_yaw) @ (as_tcp(tcp) * [1, 1, 0])
+        offset = rot_z(finger_yaw) @ (as_tcp(tcp, self.finger_trim) * [1, 1, 0])
         rel = np.asarray(point, float) - self.axis - offset  # 손목 회전축이 지나는 곳
         reach2 = rel[0] ** 2 + rel[1] ** 2 - self.lateral**2
         if reach2 <= 0:
@@ -220,13 +259,13 @@ class So101:
         return q if np.all(q >= self.lower5) and np.all(q <= self.upper5) else None
 
 
-def grip_offset(width: float, depth: float = GRIP_DEPTH) -> np.ndarray:
+def grip_offset(width: float, depth: float = GRIP_DEPTH, trim: float = 0.0) -> np.ndarray:
     """gripper_link에서 본 잡는 점: 폭 width인 물건을 고정 손가락에 붙여 잡았을 때 물건의 가운데."""
-    return np.array([FIXED_FINGER_X + width / 2, -0.2, FINGER_TIP_Z + depth])
+    return np.array([FIXED_FINGER_X + width / 2, -0.2, finger_tip_z(trim) + depth])
 
 
-def as_tcp(tcp) -> np.ndarray:
-    return grip_offset(float(tcp)) if np.isscalar(tcp) else np.asarray(tcp, float)
+def as_tcp(tcp, trim: float = 0.0) -> np.ndarray:
+    return grip_offset(float(tcp), trim=trim) if np.isscalar(tcp) else np.asarray(tcp, float)
 
 
 # ---- 단순 충돌 모양 ----
@@ -252,7 +291,31 @@ COLLISION_BOXES: dict[str, list[tuple[str, tuple, tuple, bool]]] = {
 }
 
 
-def wedge_pad(width: float, thick: float = 8.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+def collision_boxes(trim: float = 0.0, thickness: float | None = None) -> dict[str, list[tuple[str, tuple, tuple, bool]]]:
+    """링크별 단순 충돌 상자. trim이나 thickness가 있으면 고정 손가락을 짧고 얇은 직선 부품으로, 움직이는 턱도 trim만큼 줄인다."""
+    if trim == 0.0 and thickness is None:
+        return COLLISION_BOXES
+    out = {k: list(v) for k, v in COLLISION_BOXES.items()}
+    tip_z = finger_tip_z(trim)
+    thick = 7.0 if thickness is None else float(thickness)
+    pad_h = 16.4
+    fin_top, fin_bot = -48.0, tip_z + pad_h - 2.0  # 손바닥 아랫면(-48)에서 패드 위까지 2mm 겹쳐 잇는다
+    fin_h = max(4.0, fin_top - fin_bot)
+    out["gripper_link"] = [
+        COLLISION_BOXES["gripper_link"][0],  # palm
+        ("finger", (FIXED_FINGER_X - thick / 2, 0.0, (fin_top + fin_bot) / 2), (thick, 15.0, fin_h), False),
+        ("pad", (FIXED_FINGER_X - thick / 2, 0.0, tip_z + pad_h / 2), (thick, 13.0, pad_h), True),
+    ]
+    if trim != 0.0:
+        out["moving_jaw_so101_v1_link"] = [
+            COLLISION_BOXES["moving_jaw_so101_v1_link"][0],  # jaw_root
+            ("jaw", (-1.0, -48.0 + trim / 2, 19.0), (14.6, max(6.0, 36.0 - trim), 17.0), False),
+            ("jaw_pad", (-8.3, -74.0 + trim, 19.0), (8.0, 16.0, 13.0), True),
+        ]
+    return out
+
+
+def wedge_pad(width: float, thick: float = 8.0, trim: float = 0.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """폭 width인 물건을 잡았을 때 움직이는 턱의 패드 면이 고정 손가락과 나란해지게 붙이는 쐐기 (턱 링크 좌표, mm).
 
     기본 턱은 40mm를 잡으면 약 20도 기울어 패드 모서리만 닿고, 박스가 그 모서리를 축으로 쉽게 돈다.
@@ -260,9 +323,9 @@ def wedge_pad(width: float, thick: float = 8.0) -> tuple[np.ndarray, np.ndarray,
     """
     joint = load_joints(model_dir() / "so101_new_calib.urdf")["moving_jaw_so101_v1_link"]
     turn = np.eye(4)
-    turn[:3, :3] = rot_z(jaw_angle(width))
+    turn[:3, :3] = rot_z(jaw_angle(width, trim))
     jaw = joint.origin @ turn  # 그리퍼 링크에서 본 턱 링크
-    _, center, size, _ = next(b for b in COLLISION_BOXES["moving_jaw_so101_v1_link"] if b[0] == "jaw_pad")
+    _, center, size, _ = next(b for b in collision_boxes(trim)["moving_jaw_so101_v1_link"] if b[0] == "jaw_pad")
     corners = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]) * np.asarray(size) / 2 + center
     g = corners @ jaw[:3, :3].T + jaw[:3, 3]
     lo, hi = g.min(axis=0), g.max(axis=0)
@@ -287,10 +350,68 @@ def wrist_camera_mount() -> np.ndarray | None:
     return load_stl(stl) @ t[:3, :3].T + t[:3, 3]  # 이 파일은 단위가 mm다 (URDF에서 0.001배로 쓴다)
 
 
-def write_simple_urdf(path: Path, name: str, color=None) -> Path:
+def save_stl(path: Path, tris: np.ndarray) -> None:
+    """삼각형 (n, 3, 3)을 이진 STL로 저장한다."""
+    tris = np.asarray(tris, np.float32)
+    n = np.cross(tris[:, 1] - tris[:, 0], tris[:, 2] - tris[:, 0])
+    norm = np.linalg.norm(n, axis=1, keepdims=True)
+    n = np.divide(n, np.maximum(norm, 1e-12))
+    rec = np.zeros(len(tris), dtype=[("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")])
+    rec["n"], rec["v"] = n, tris
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(b"\x00" * 80 + len(tris).to_bytes(4, "little") + rec.tobytes())
+
+
+def _box_tris(center, size) -> np.ndarray:
+    """직육면체 하나의 삼각형 12개 (m 단위, center와 size는 mm)."""
+    cx, cy, cz = np.asarray(center, float) / 1000.0
+    hx, hy, hz = np.asarray(size, float) / 2000.0
+    v = np.array([[cx + sx * hx, cy + sy * hy, cz + sz * hz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)])
+    faces = ((0, 2, 3, 1), (4, 5, 7, 6), (0, 1, 5, 4), (2, 6, 7, 3), (0, 4, 6, 2), (1, 3, 7, 5))
+    return np.array([[v[a], v[b], v[c]] for f in faces for a, b, c in ((f[0], f[1], f[2]), (f[0], f[2], f[3]))])
+
+
+def _make_short_meshes(src: Path, out_dir: Path, name: str, root: ET.Element, trim: float, thickness: float | None) -> dict[str, Path]:
+    """줄이고 얇게 만든 고정 손가락과 움직이는 턱의 보이는 메시(STL)를 충돌 상자에 맞춰 새로 쓴다."""
+    made = {}
+    boxes = collision_boxes(trim, thickness)
+    for link in root.findall("link"):
+        lname = link.get("name")
+        if lname not in ("gripper_link", "moving_jaw_so101_v1_link"):
+            continue
+        for vis in link.findall("visual"):
+            mesh = vis.find("geometry/mesh")
+            fn = mesh.get("filename") if mesh is not None else ""
+            if "wrist_roll_follower" not in fn and "moving_jaw" not in fn:
+                continue
+            o = vis.find("origin")
+            xyz = np.array(list(map(float, o.get("xyz").split())))
+            r = rpy_matrix(*map(float, o.get("rpy").split()))
+            tris = load_stl(src / fn)  # m 단위
+            link_pts = tris @ r.T + xyz  # 링크 좌표 (m)
+            if "wrist_roll_follower" in fn:
+                # 손바닥(z >= -48mm)만 남기고, 고정 손가락은 충돌 상자 크기의 직선 부품으로 바꾼다
+                keep = link_pts[:, :, 2].mean(axis=1) >= -0.048
+                added = np.vstack([_box_tris(c, sz) for n, c, sz, _ in boxes["gripper_link"] if n != "palm"])
+                new_link = np.vstack([link_pts[keep], added])
+                out = out_dir / f"{name}_follower.stl"
+            else:
+                # 움직이는 턱: 뿌리(y >= -30mm)는 두고 그 아래(y < -30mm)를 trim만큼 줄여 손끝을 -82+trim mm에 맞춘다
+                scale = (52.0 - trim) / 52.0
+                new_link = link_pts.copy()
+                below = new_link[:, :, 1] < -0.030
+                new_link[:, :, 1] = np.where(below, -0.030 + (new_link[:, :, 1] + 0.030) * scale, new_link[:, :, 1])
+                out = out_dir / f"{name}_jaw.stl"
+            save_stl(out, (new_link - xyz) @ r)
+            made[fn] = out
+    return made
+
+
+def write_simple_urdf(path: Path, name: str, color=None, trim: float = 0.0, thickness: float | None = None) -> Path:
     """공식 URDF에서 충돌 모양만 빼고 메시를 절대 경로로 바꾼 사본을 쓴다. 충돌 상자는 USD에서 붙인다.
 
     color를 주면 3D 프린팅 부품의 색을 바꿔 두 팔을 구분하기 쉽게 한다.
+    trim이나 thickness를 주면 손가락과 움직이는 턱의 보이는 메시도 충돌 모양에 맞춰 줄여 쓴다.
     """
     src = model_dir()
     tree = ET.parse(src / "so101_new_calib.urdf")
@@ -302,8 +423,10 @@ def write_simple_urdf(path: Path, name: str, color=None) -> Path:
     for material in root.findall("material"):
         if color and material.get("name") == "3d_printed":
             material.find("color").set("rgba", " ".join(map(str, (*color, 1.0))))
+    replaced = _make_short_meshes(src, path.parent, name, root, trim, thickness) if (trim != 0.0 or thickness is not None) else {}
     for mesh in root.iter("mesh"):
-        mesh.set("filename", (src / mesh.get("filename")).resolve().as_posix())
+        fn = mesh.get("filename")
+        mesh.set("filename", (replaced[fn] if fn in replaced else src / fn).resolve().as_posix())
     path.parent.mkdir(parents=True, exist_ok=True)
     tree.write(path, encoding="utf-8", xml_declaration=True)
     return path
@@ -339,6 +462,14 @@ def self_test() -> None:
     # URDF의 숫자가 반올림돼 있어 축이 완전히 평행하지는 않다. 그래서 0이 되지는 않는다
     print(f"역기구학: 무작위 자세 20000개 중 {solved}개를 풀었고 되돌린 오차는 최대 {worst_mm:.1e}mm, {worst_deg:.1e}도")
     assert solved > 3000 and worst_mm < 0.01 and worst_deg < 0.01
+    # 짧고 얇은 손가락 계산 확인 (기본값은 그대로, trim/thickness를 줄 때만 바뀐다)
+    assert collision_boxes() is COLLISION_BOXES
+    short = collision_boxes(18.0, 5.0)
+    pad = next(b for b in short["gripper_link"] if b[0] == "pad")
+    assert abs((pad[1][0] + pad[2][0] / 2) - FIXED_FINGER_X) < 1e-6 and abs((pad[1][2] - pad[2][2] / 2) - finger_tip_z(18.0)) < 1e-6
+    assert abs(grip_offset(40, trim=18.0)[2] - (grip_offset(40)[2] + 18.0)) < 1e-6
+    assert jaw_angle(40, trim=18.0) > jaw_angle(40) and wedge_pad(40, trim=18.0)[2][0] == 8.0
+    print(f"짧은 손가락(18mm, 두께 5mm): 손끝 z {finger_tip_z(18.0):.1f}mm, 40mm 턱 각도 {math.degrees(jaw_angle(40, 18.0)):.1f}도 (기본 {math.degrees(jaw_angle(40)):.1f}도)")
 
 
 if __name__ == "__main__":
