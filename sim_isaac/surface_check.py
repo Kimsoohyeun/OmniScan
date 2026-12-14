@@ -15,6 +15,7 @@ import numpy as np
 DIFF_LAB = 28.0  # 이웃 자리 중 가장 가까운 값과도 이만큼(Lab 거리) 넘게 다르면 바뀐 자리로 본다
 SHIFT_PX = 3  # 어긋남을 넘겨 주는 범위
 EDGE_PX = 12  # 면 가장자리(모서리 선, 펼 때 어긋나는 곳)는 보지 않는다
+EDGE_PX_SIDE = 32  # 비스듬히(42도) 본 옆면은 가장자리 4mm를 뺀다. 그늘과 펼 때의 어긋남이 가장자리에 몰려 정상 면을 2%로 잰 일이 있었다
 MIN_AREA = 0.01  # 바뀐 자리가 면의 이 비율을 넘으면 파손으로 본다. 작은 면은 바코드가 대부분을 덮어 파손이 보이는 자리가 좁다
 
 
@@ -26,7 +27,7 @@ def _lab(img: np.ndarray) -> np.ndarray:
     return lab
 
 
-def changed_mask(flat: np.ndarray, ref: np.ndarray) -> np.ndarray:
+def changed_mask(flat: np.ndarray, ref: np.ndarray, edge: int = EDGE_PX) -> np.ndarray:
     """ref와 비교해 바뀐 자리 (flat 크기의 bool). 두 영상은 같은 면을 같은 방향으로 편 것이어야 한다."""
     h, w = flat.shape[:2]
     ref = cv2.resize(ref, (w, h), interpolation=cv2.INTER_AREA) if ref.shape[:2] != (h, w) else ref
@@ -38,11 +39,11 @@ def changed_mask(flat: np.ndarray, ref: np.ndarray) -> np.ndarray:
             best = np.minimum(best, np.linalg.norm(q - pad[dy:dy + h, dx:dx + w], axis=2))
     mask = (best > DIFF_LAB).astype(np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
-    mask[:EDGE_PX], mask[-EDGE_PX:], mask[:, :EDGE_PX], mask[:, -EDGE_PX:] = 0, 0, 0, 0
+    mask[:edge], mask[-edge:], mask[:, :edge], mask[:, -edge:] = 0, 0, 0, 0
     return mask.astype(bool)
 
 
-def damage_score(flat: np.ndarray, refs: list[np.ndarray]) -> tuple[float, np.ndarray | None]:
+def damage_score(flat: np.ndarray, refs: list[np.ndarray], edge: int = EDGE_PX) -> tuple[float, np.ndarray | None]:
     """등록 사진 중 가장 잘 맞는 것(180도 돌린 것 포함, 정사각형 면은 90도도)과 비교해 바뀐 자리의 비율과 그 자리를 돌려준다.
     등록 사진이 없으면 (0, None)."""
     best, best_mask = None, None
@@ -50,7 +51,7 @@ def damage_score(flat: np.ndarray, refs: list[np.ndarray]) -> tuple[float, np.nd
     for ref in refs:
         turns = (ref, ref[::-1, ::-1]) + ((np.rot90(ref), np.rot90(ref, 3)) if square else ())
         for r in turns:
-            mask = changed_mask(flat, r)
+            mask = changed_mask(flat, r, edge)
             score = float(mask.mean())
             if best is None or score < best:
                 best, best_mask = score, mask

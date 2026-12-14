@@ -62,7 +62,7 @@ from config import load_config  # noqa: E402
 from flow import CLEAR_ABOVE, CLOSED, FIXED_GAP, MATCH_THRESHOLD, OPEN_GAP, decode, flatten_face, log, save  # noqa: E402
 from PIL import Image  # noqa: E402
 from so101 import COLLISION_BOXES, GRIP_DEPTH, grip_offset, jaw_angle, rot_z  # noqa: E402
-from surface_check import MIN_AREA, damage_score  # noqa: E402
+from surface_check import EDGE_PX, EDGE_PX_SIDE, MIN_AREA, damage_score  # noqa: E402
 
 _extra = argparse.ArgumentParser()
 _extra.add_argument("--only", help="Stage 1 없이 이 박스를 스캔 지점에 놓고 Arm 2 동작만 본다 (예: pile2)")
@@ -1371,6 +1371,10 @@ class LineFlow(flow.Flow):
             if code:
                 self.code_on_top = True
                 return code, feature, shown
+            if name in self.tracked and not known:
+                # 턴테이블에서 읽어 붙여 둔 바코드가 있다 (끝면 바코드처럼 굴려도 올라오지 않는 박스가 많다). 다시 찾으며 굴리지 않는다
+                log("Stage 2", f"{name}: 턴테이블에서 읽어 붙여 둔 바코드 {self.tracked[name]}가 있어 다른 면은 찾지 않는다", box=name)
+                return None, feature, shown
             if known and known_face == up:
                 return known, feature, shown  # 올렸는데 윗면에서 못 읽었으면 그래도 읽어 둔 값을 쓴다
             if not known:
@@ -1453,7 +1457,7 @@ class LineFlow(flow.Flow):
                 refs = self.ref_flats.get((self.db[code], view, flat.shape[:2]), [])
                 if not refs:
                     continue
-                score, dmask = damage_score(flat, refs)
+                score, dmask = damage_score(flat, refs, EDGE_PX_SIDE if view == "side" else EDGE_PX)
                 faces_checked.append(f"{face}/{view} {score:.1%}")
                 if score > MIN_AREA / 4:
                     shown_damage = flat.copy()

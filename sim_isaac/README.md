@@ -156,7 +156,7 @@ C:\isaacsim\python.bat sim_isaac\box_motion_test.py --check --push --flip
 | `cell_logic.py` | 정답 박스 자세로 밀기·집기를 고르고, 든 박스의 면을 카메라에 보일 자세를 찾고, 판정하는 규칙. numpy만 씀 |
 | `flow.py` | Stage 1~3 전체 흐름 (트레이 배치) |
 | `flow_line.py` | 일렬 배치의 Stage 1~3 전체 흐름. `flow.py`의 부품을 쓰고 배치에 따라 바뀌는 동작(벨트 위 줄 세우기, 벨트 이동, 손목 카메라 판독, 뒤집기, 턴테이블 비켜 서기)만 다시 씀. `--only pile2`로 박스 하나의 Arm 2 동작만 볼 수 있음 |
-| `surface_check.py` | 바코드 면을 편 영상과 등록 사진을 자리별로 비교하는 파손 검사. numpy, OpenCV만 씀 |
+| `surface_check.py` | 손목 카메라로 본 면을 편 영상과 같은 면의 등록 사진을 자리별로 비교하는 파손 검사. numpy, OpenCV만 씀 |
 | `trials.py` | 무작위 더미 설정을 만들고 `flow_line.py`를 여러 번 돌려 성공률 보고서(`out/trials/report.md`)를 씀 |
 
 ## 결과
