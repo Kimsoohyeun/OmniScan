@@ -1,0 +1,96 @@
+# 일렬 배치 (초안). 더미가 벨트를 타고 들어오면 앞쪽 Arm 1이 밀고 집어서 낱개로 풀고,
+# 뒤쪽 Arm 2가 손목 카메라로 바코드 면을 찾아 뒤집기 받침에서 굴려 위로 맞추고 불량을 골라낸다.
+#
+# 이 파일에 적은 항목은 base 파일의 같은 항목을 통째로 바꾼다. null이면 없앤다.
+# 적지 않은 항목(박스 재질, 속 물건, 그리퍼, 서보)은 base 파일의 값을 그대로 쓴다.
+#
+# 좌표: 벨트 가운데가 (0, 0). x는 벨트 진행 방향, z는 위.
+# 두 팔은 벨트 뒤쪽(+y)에 나란히 서고, 앞쪽(-y)은 사람과 카메라 자리로 비운다.
+# 카메라의 eye(카메라 위치)와 target(보는 점)의 z는 벨트 윗면에서 잰 높이다.
+
+base: workcell.yaml
+
+tray: null                  # 더미는 고정 트레이가 아니라 벨트 위로 들어온다
+slot_box: {product: 4, yaw: 0, barcode: top}     # 배치 확인용. 스캔 지점
+table_box: {product: 2, yaw: 180, barcode: side} # 배치 확인용. 턴테이블 위
+
+box_types:                  # 길이만 다르게 한다. 폭 40은 움직이는 턱의 쐐기 패드(grasp.jaw_wedge)에 맞춘 값이고,
+  small: [50, 40, 40]       # 단면을 40x40 정사각형으로 두어야 굴려 뒤집을 때 넘어가는 각(속 물건이 바닥에 깔려 중앙값 51도, 98%가 64도 이하)이
+  standard: [80, 40, 40]    # Arm 2가 뒤집기 받침에서 기울일 수 있는 각(64도) 안에 든다. 빈 박스 무게는 겉넓이에 비례
+  long: [150, 40, 40]
+
+# 쌓여 들어온 더미. xy는 pile_zone_xy 기준, layer는 층, yaw는 회전, barcode는 바코드가 있는 면
+# (top 윗면, bottom 바닥면, side/side2 긴 옆면, front/back 끝면). 상품 3은 DB에 없는 신상품이다
+pile:
+  - {type: standard, product: 0, xy: [-45, -30], layer: 0, yaw: 10,  barcode: top}
+  - {type: long,     product: 1, xy: [10, 35],   layer: 0, yaw: 0,   barcode: side}
+  - {type: small,    product: 2, xy: [50, -30],  layer: 0, yaw: -20, barcode: bottom}
+  - {type: standard, product: 3, xy: [-20, 3],   layer: 1, yaw: 25,  barcode: top}
+  - {type: small,    product: 2, xy: [62, 8],    layer: 1, yaw: 70,  barcode: side2}
+
+belt:
+  center_x: 0
+  length: 450               # 실측 (2026-12-11)
+  width: 150                # 실측 (2026-12-11)
+  speed: 70                 # mm/s
+
+pile_zone_xy: [-125, 0]     # 들어온 더미를 멈춰 세우는 자리 (Arm 1 앞). pile의 xy는 이 점 기준
+scan_slot_xy: [125, 0]      # 낱개를 하나씩 멈춰 세우고 Arm 2가 손목 카메라로 읽는 자리
+
+arm1:                       # 밀고 집어서 더미를 낱개로 풀기. 등록이 끝난 신상품을 턴테이블에서 신상품 트레이로
+  axis_xy: [-125, 150]      # 베이스 앞쪽 받침이 벨트 가장자리에서 9mm 떨어지는 자리
+  facing: -90
+  park_pan: 90              # 손끝을 상류(-x) 바깥으로 접는다. 접은 팔꿈치는 턴테이블 쪽으로 기울어,
+                            # 다른 팔이 턴테이블을 쓸 때 손가락 끝까지 재면 37mm까지 가까워진다. 그때만 +45로 비켜 세우면 83mm
+  pusher: [60, 6, 24]
+arm2:                       # 바코드 면 찾기와 위로 맞추기, 처음 보는 물건을 턴테이블로, 불량 격리
+  axis_xy: [125, 150]
+  facing: -90
+  park_pan: -90             # 손끝을 하류(+x) 바깥으로 접는다. 턴테이블 쪽 간격은 Arm 1과 같다 (비켜 설 때 -20, 85mm)
+
+flip_plate:                 # 뒤집기 받침. 벨트 앞쪽 가장자리에 붙인 고정 판 (벨트와 같은 높이). Arm 2가 박스를 올려 잡고
+  center_xy: [125, -117.5]  # 자기 쪽으로 굴리면 벨트 위로 넘어간다. 스캔 지점(어깨에서 150mm)에서는 팔꿈치가 한계(97도)에 걸려
+  size: [190, 85]           # 50도까지만 기울일 수 있었고, 280mm 떨어진 이 판 위에서는 64도까지 된다 (flow_line.roll_limit이 계산)
+
+turntable:                  # 두 팔 사이. 두 팔 모두 닿고 Arm 2 손목 카메라로 찍는다
+  center_xy: [0, 170]
+  diameter: 120
+  height: 20
+
+isolation:                  # Arm 2의 뒤쪽은 어깨가 돌지 않아, 하류 쪽에 두 개, 신상품은 Arm 1 쪽에 둔다
+  size: [100, 60]
+  trays:
+    - {name: new_product, xy: [-262, 115]}     # 신상품 (Arm 1)
+    - {name: item_damage, xy: [262, 115]}      # 물건 파손 (Arm 2)
+    - {name: barcode_damage, xy: [262, 182]}   # 바코드 훼손, 판단 보류 (Arm 2)
+
+cameras:
+  top:                      # Astra S (보유). 벨트 전체와 두 팔 작업 구역의 RGB-D. 바코드는 못 읽는다
+    eye: [0, 60, 600]       # 최소 인식 거리 400mm. 2층 더미 윗면에서도 520mm. 팔과 턴테이블이 들어오게 뒤쪽으로 60
+    target: [0, 60, 0]
+    up: [0, 1, 0]           # 화면 가로를 벨트 방향에 맞춘다
+    hfov: 60
+    resolution: [640, 480]
+    mount_xy: [-50, -300]   # 앞쪽 기둥에서 벨트 위로 뻗은 외팔보
+  wrist:                    # 구매 1. Arm 2 그리퍼에 단 32x32mm 5MP UVC 모듈 (초점을 약 10~20cm에 맞춘다고 가정)
+    mount: arm2             # eye와 target은 gripper_link 좌표 (mm). SO-101 공식 손목 카메라 받침(wrist_camera_mount_so101_v1)의 자리와 각도
+    eye: [2.5, 73.4, 6.6]
+    target: [2.5, 9.8, -129.3]   # 손끝 쪽으로 25도 기울어 손가락이 화면 위쪽 가운데에 비친다. 볼 자세를 찾을 때 그 자리를 피한다
+    up: [0, 0, 1]
+    hfov: 66
+    resolution: [2592, 1944]  # 15cm에서 바코드 막대당 약 4px. 스캔 지점 윗면과 먼 쪽 옆면 읽기, 굴린 뒤 확인, 턴테이블 촬영, 외관 비교
+  assist:                   # 구매 2. Arm 1 보조. 더미를 앞쪽에서 40도로 내려다보며 층과 아래 박스를 본다
+    eye: [-125, -291, 284]
+    target: [-125, 0, 40]
+    hfov: 70
+    resolution: [1920, 1080]
+    mount_xy: [-125, -330]
+
+movie_views:                # 영상(GIF)용 렌더 시점 (실제 카메라 아님). 앞쪽 카메라 기둥에 가리지 않게 옆에서 본다
+  flip: {eye: [360, -430, 250], target: [120, -60, 10], hfov: 42}    # 뒤집기 받침
+  line: {eye: [-520, -330, 420], target: [-60, 30, 10], hfov: 48}    # 더미와 Arm 1 (Stage 1)
+  wide: {eye: [-760, -620, 640], target: [10, 30, 60], hfov: 45}     # 셀 전체
+
+view:                       # 전체 모습을 찍는 렌더용 시점 (실제 카메라 아님)
+  eye: [760, -1050, 1050]
+  target: [-20, 20, 280]

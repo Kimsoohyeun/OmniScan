@@ -34,3 +34,6 @@ sim/out/
 # 개인용 Claude Code 파일 (각자 컴퓨터에만 둔다)
 CLAUDE.local.md
 .claude/settings.local.json
+
+# Isaac Sim이 실행한 폴더에 만드는 파일
+ucode.elf

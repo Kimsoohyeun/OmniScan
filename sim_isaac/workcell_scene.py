@@ -7,17 +7,19 @@
   --headless   창 없이 실행
   --capture    카메라 4대와 전체 모습을 sim_isaac/out 에 저장
   --xray       박스 겉면 대신 테두리만 그려 속 물건을 보이게 함
+  --config F   배치 설정 파일 (기본 workcell.yaml). workcell_line.yaml은 두 팔을 벨트를 따라 세운 일렬 배치다
 옵션 없이 실행하면 창이 열리고, 창을 닫을 때까지 시뮬레이션이 돈다.
 속 물건의 종류, 무게, 고정 여부는 workcell.yaml의 content에서 정한다.
 밀기·뒤집기 시험은 box_motion_test.py에 있다.
 
-로봇팔은 간이 모형이다. 원은 표준 SO-101이 위에서 수직으로 잡을 수 있는 범위(계산값)를 뜻한다.
+로봇팔은 공식 SO-101 모델이다. 모델이 있는 폴더를 환경 변수 SO101_DIR로 알려 주거나 sim/setup_assets.py로 받아 둔다.
 """
 
 from __future__ import annotations
 
 import argparse
 import math
+import os
 import sys
 from pathlib import Path
 
@@ -25,6 +27,7 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--headless", action="store_true")
 parser.add_argument("--capture", action="store_true")
 parser.add_argument("--xray", action="store_true")
+parser.add_argument("--config", default="workcell.yaml")
 args, _ = parser.parse_known_args()
 
 from isaacsim import SimulationApp
@@ -37,26 +40,26 @@ import isaacsim.core.experimental.utils.stage as stage_utils
 import numpy as np
 import omni.replicator.core as rep
 import omni.usd
-import yaml
 from isaacsim.core.experimental.prims import RigidPrim
 from PIL import Image
 from pxr import Gf, PhysxSchema, Sdf, UsdGeom, UsdLux, UsdPhysics, UsdShade
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
+from arms import add_arm, ensure_usd
+from config import load_config
 from box_model import Content, box_mass_properties, box_mesh, content_inertia, make_atlas, sample_content
+from so101 import GRIP_DEPTH, So101, wrist_camera_mount
 
 OUT = HERE / "out"
 PHYSICS_HZ = 480  # 240보다 박스 안에서 속 물건이 떨리는 폭이 대체로 작았다
 SETTLE_STEPS = 120
-COLLIDER_GRID = (8, 4)  # 박스 충돌 모양을 길이, 폭 방향으로 나누는 칸 수
-# 표준 SO-101 공식 URDF로 계산한 값: 손끝 높이 40mm에서 수직으로 잡을 수 있는 거리 (mm)
-REACH_VERTICAL = (54, 263)
-PAN_LIMIT = 110  # 어깨가 정면에서 좌우로 돌 수 있는 각도 (deg)
+COLLIDER_GRID = (8, 4)  # 박스 충돌 모양을 길이, 폭 방향으로 나누는 칸 수 (80mm 박스 기준. 길이가 다르면 칸이 약 10mm가 되게 나눈다)
 
 
 def mm(*v: float) -> tuple[float, ...]:
     return tuple(x / 1000.0 for x in v)
+
 
 
 class Scene:
@@ -85,6 +88,9 @@ class Scene:
         b, c = cfg["box"], cfg["content"]
         self.friction = self._physics_material("surface", b["friction_static"], b["friction_dynamic"], 0.0)
         self.content_friction = self._physics_material("content", c["friction"], c["friction"], c["restitution"])
+        # 손가락 패드가 무엇에 닿든 패드의 마찰계수를 쓴다 (기본은 두 재질의 평균)
+        self.pad_friction = self._physics_material("pad", cfg["grasp"]["pad_friction"], cfg["grasp"]["pad_friction"], 0.0)
+        PhysxSchema.PhysxMaterialAPI.Apply(self.pad_friction.GetPrim()).CreateFrictionCombineModeAttr("max")
 
     def _physics_material(self, name: str, static: float, dynamic: float, restitution: float) -> UsdShade.Material:
         mat = UsdShade.Material.Define(self.stage, f"/World/Materials/{name}")
@@ -122,40 +128,29 @@ class Scene:
             UsdPhysics.CollisionAPI.Apply(c.GetPrim())
             self._bind_friction(c.GetPrim())
 
-    def ring(self, path: str, center_mm, radius: float, color) -> None:
-        n = 72
-        pts = [
-            Gf.Vec3f(*mm(center_mm[0] + radius * math.cos(a), center_mm[1] + radius * math.sin(a), center_mm[2]))
-            for a in np.linspace(0, 2 * math.pi, n + 1)
-        ]
-        curve = UsdGeom.BasisCurves.Define(self.stage, path)
-        curve.CreateTypeAttr("linear")
-        curve.CreateCurveVertexCountsAttr([n + 1])
-        curve.CreatePointsAttr(pts)
-        curve.CreateWidthsAttr([0.003])
-        curve.SetWidthsInterpolation("constant")
-        curve.CreateDisplayColorAttr([Gf.Vec3f(*color)])
-
     def box(self, path: str, product: int, center_mm, yaw: float, barcode: str, content: Content | None,
-            loose: bool = False, xray: bool = False) -> str:
-        """박스 하나. loose면 속이 빈 껍데기와 속 물건을 따로 만들어 속에서 실제로 움직이게 한다."""
+            loose: bool = False, xray: bool = False, size=None) -> str:
+        """박스 하나. loose면 속이 빈 껍데기와 속 물건을 따로 만들어 속에서 실제로 움직이게 한다.
+        size를 주면 설정의 박스 크기 대신 쓰고, 빈 박스 무게는 겉넓이에 비례해 바꾼다."""
         b = self.cfg["box"]
+        size = list(size or b["size"])
+        shell = b["shell_mass"] * surface_area(size) / surface_area(b["size"])
         root = UsdGeom.Xform.Define(self.stage, path)
         api = UsdGeom.XformCommonAPI(root)
         api.SetTranslate(mm(*center_mm))
         api.SetRotate((0, 0, yaw))
         if xray:
-            self._box_edges(path)
+            self._box_edges(path, size)
         else:
-            self._box_surface(path, product, barcode)
+            self._box_surface(path, product, barcode, size)
 
         if loose and content:
-            self._shell_colliders(path)
-            self._rigid_body(root.GetPrim(), box_mass_properties(b["size"], b["wall"], b["shell_mass"], None))
+            self._shell_colliders(path, size)
+            self._rigid_body(root.GetPrim(), box_mass_properties(size, b["wall"], shell, None))
             self._loose_content(f"{path}_content", content, center_mm, yaw)
         else:
-            self._solid_colliders(path)
-            self._rigid_body(root.GetPrim(), box_mass_properties(b["size"], b["wall"], b["shell_mass"], content))
+            self._solid_colliders(path, size)
+            self._rigid_body(root.GetPrim(), box_mass_properties(size, b["wall"], shell, content))
             if content and xray:
                 self._content_shape(f"{path}/content", content, content.offset_mm)
         return path
@@ -206,12 +201,14 @@ class Scene:
         if content.shape == "ball":
             PhysxSchema.PhysxRigidBodyAPI(prim).CreateAngularDampingAttr(self.cfg["content"]["ball_damping"])
 
-    def _box_surface(self, path: str, product: int, barcode: str) -> None:
-        size = self.cfg["box"]["size"]
+    def _box_surface(self, path: str, product: int, barcode: str, size) -> None:
         atlas, uv = make_atlas(product, size, barcode)
-        tex = OUT / "textures" / f"product{product}_{barcode}.png"
+        tex = OUT / "textures" / f"product{product}_{barcode}_{size[0]:.0f}x{size[1]:.0f}x{size[2]:.0f}.png"
         tex.parent.mkdir(parents=True, exist_ok=True)
-        atlas.save(tex)
+        # 다른 실행이 같은 파일을 읽는 중일 수 있어, 임시 파일에 쓴 뒤 한 번에 바꾼다 (두 흐름을 동시에 돌릴 때 반쯤 쓴 텍스처를 읽었다)
+        tmp = tex.with_name(f"{tex.stem}.{os.getpid()}.tmp.png")
+        atlas.save(tmp)
+        os.replace(tmp, tex)
         pts, sts = box_mesh(size, uv)
         mesh = UsdGeom.Mesh.Define(self.stage, f"{path}/visual")
         mesh.CreatePointsAttr([Gf.Vec3f(*p) for p in pts])
@@ -222,8 +219,8 @@ class Scene:
         st.Set([Gf.Vec2f(*s) for s in sts])
         UsdShade.MaterialBindingAPI.Apply(mesh.GetPrim()).Bind(self._print_material(tex))
 
-    def _box_edges(self, path: str) -> None:
-        half = np.asarray(self.cfg["box"]["size"], float) / 2000
+    def _box_edges(self, path: str, size) -> None:
+        half = np.asarray(size, float) / 2000
         pts = []
         for axis in range(3):
             for a in (-1, 1):
@@ -249,28 +246,28 @@ class Scene:
         UsdPhysics.CollisionAPI.Apply(col.GetPrim())
         self._bind_friction(col.GetPrim())
 
-    def _tiles(self, path: str, name: str, z_mm: float, thickness: float) -> None:
+    def _tiles(self, path: str, name: str, z_mm: float, thickness: float, size) -> None:
         """충돌 모양을 여러 칸의 직육면체로 나눈다.
 
         PhysX는 접촉면 하나의 마찰을 뭉뚱그려 계산한다. 직육면체 하나로 두면 속 물건이 쏠려도
         밀 때 박스가 돌지 않아서, 칸마다 자기가 받는 무게만큼 마찰을 받게 한다.
         """
-        length, width, _ = self.cfg["box"]["size"]
-        nx, ny = COLLIDER_GRID
+        length, width, _ = size
+        nx, ny = max(2, round(COLLIDER_GRID[0] * length / 80)), COLLIDER_GRID[1]
         for i in range(nx):
             for j in range(ny):
                 center = (length * ((i + 0.5) / nx - 0.5), width * ((j + 0.5) / ny - 0.5), z_mm)
                 self._collider(f"{path}/{name}_{i}_{j}", center, (length / nx, width / ny, thickness))
 
-    def _solid_colliders(self, path: str) -> None:
-        self._tiles(path, "collider", 0.0, self.cfg["box"]["size"][2])
+    def _solid_colliders(self, path: str, size) -> None:
+        self._tiles(path, "collider", 0.0, size[2], size)
 
-    def _shell_colliders(self, path: str) -> None:
+    def _shell_colliders(self, path: str, size) -> None:
         """속이 빈 껍데기. 위아래 면은 칸으로 나누고 옆면 넷은 한 장씩 둔다."""
-        (length, width, height), wall = self.cfg["box"]["size"], self.cfg["box"]["wall"]
+        (length, width, height), wall = size, self.cfg["box"]["wall"]
         z = (height - wall) / 2
-        self._tiles(path, "bottom", -z, wall)
-        self._tiles(path, "top", z, wall)
+        self._tiles(path, "bottom", -z, wall, size)
+        self._tiles(path, "top", z, wall, size)
         for k, sign in enumerate((-1, 1)):
             self._collider(f"{path}/end{k}", (sign * (length - wall) / 2, 0, 0), (wall, width, height - 2 * wall))
             self._collider(f"{path}/side{k}", (0, sign * (width - wall) / 2, 0), (length - 2 * wall, wall, height - 2 * wall))
@@ -299,8 +296,9 @@ class Scene:
         mat.CreateSurfaceOutput().ConnectToSource(surf.CreateOutput("surface", Sdf.ValueTypeNames.Token))
         return mat
 
-    def camera(self, name: str, eye_mm, target_mm, hfov: float, res, up=(0, 0, 1)) -> str:
-        path = f"/World/Cameras/{name}"
+    def camera(self, name: str, eye_mm, target_mm, hfov: float, res, up=(0, 0, 1), parent: str = "/World/Cameras") -> str:
+        """eye와 target은 parent 좌표 (mm). parent가 팔의 링크면 카메라가 그 링크를 따라 움직인다."""
+        path = f"{parent}/{name}"
         cam = UsdGeom.Camera.Define(self.stage, path)
         aperture = 20.955
         cam.CreateHorizontalApertureAttr(aperture)
@@ -312,25 +310,36 @@ class Scene:
         return path
 
 
+def surface_area(size) -> float:
+    x, y, z = size
+    return 2 * (x * y + x * z + y * z)
+
+
+def box_size(cfg: dict, entry: dict) -> list[float]:
+    """더미 항목의 박스 크기. type이 있으면 box_types에서, 없으면 box.size."""
+    return list(cfg["box_types"][entry["type"]]) if entry.get("type") else list(cfg["box"]["size"])
+
+
 def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[str]]:
+    arm_usd = {name: ensure_usd(OUT, name) for name in ("arm1", "arm2")}  # 변환기가 장면을 바꾸므로 먼저 끝낸다
     s = Scene(cfg)
     z0, box_h = cfg["plane_height"], cfg["box"]["size"][2]
     gray, dark, blue = (0.75, 0.75, 0.73), (0.12, 0.12, 0.13), (0.25, 0.4, 0.6)
     s.block("/World/Desk", (120, 0, -10), (1200, 900, 20), gray)
 
-    tw, td = cfg["tray"]["size"]
-    wh, wt = cfg["tray"]["wall_height"], cfg["tray"]["wall_thickness"]
-    s.block("/World/Tray/floor", (0, 0, z0 / 2), (tw + 2 * wt, td + 2 * wt, z0), (0.88, 0.88, 0.86))
-    for i, (x, y, sx, sy) in enumerate(
-        [(0, td / 2 + wt / 2, tw + 2 * wt, wt), (0, -td / 2 - wt / 2, tw + 2 * wt, wt),
-         (tw / 2 + wt / 2, 0, wt, td), (-tw / 2 - wt / 2, 0, wt, td)]
-    ):
-        s.block(f"/World/Tray/wall{i}", (x, y, z0 + wh / 2), (sx, sy, wh), blue)
+    if cfg.get("tray"):
+        tw, td = cfg["tray"]["size"]
+        wh, wt = cfg["tray"]["wall_height"], cfg["tray"]["wall_thickness"]
+        s.block("/World/Tray/floor", (0, 0, z0 / 2), (tw + 2 * wt, td + 2 * wt, z0), (0.88, 0.88, 0.86))
+        for i, (x, y, sx, sy) in enumerate(
+            [(0, td / 2 + wt / 2, tw + 2 * wt, wt), (0, -td / 2 - wt / 2, tw + 2 * wt, wt),
+             (tw / 2 + wt / 2, 0, wt, td), (-tw / 2 - wt / 2, 0, wt, td)]
+        ):
+            s.block(f"/World/Tray/wall{i}", (x, y, z0 + wh / 2), (sx, sy, wh), blue)
 
     belt = cfg["belt"]
-    cube = s.block(
-        "/World/Belt", (belt["start_x"] + belt["length"] / 2, 0, z0 / 2), (belt["length"], belt["width"], z0), dark
-    )
+    belt_x = belt.get("center_x", belt.get("start_x", 0) + belt["length"] / 2)
+    cube = s.block("/World/Belt", (belt_x, 0, z0 / 2), (belt["length"], belt["width"], z0), dark)
     rb = UsdPhysics.RigidBodyAPI.Apply(cube.GetPrim())
     rb.CreateKinematicEnabledAttr(True)
     vel = PhysxSchema.PhysxSurfaceVelocityAPI.Apply(cube.GetPrim())
@@ -341,12 +350,17 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
     for tray in iso["trays"]:
         s.block(f"/World/Isolation/{tray['name']}", (*tray["xy"], z0 / 2), (*iso["size"], z0), (0.8, 0.55, 0.5))
 
-    for name, color in (("arm1", (0.95, 0.75, 0.1)), ("arm2", (0.9, 0.35, 0.2))):
-        ax, ay = cfg[name]["axis_xy"]
-        s.block(f"/World/{name}/riser", (ax, ay, z0 / 2), (90, 90, z0), gray)
-        s.cylinder(f"/World/{name}/base", (ax, ay, z0 + 58), 28, 116, color)  # 어깨 높이 약 116mm
-        s.ring(f"/World/{name}/near", (ax, ay, z0 + 2), REACH_VERTICAL[0], color)
-        s.ring(f"/World/{name}/far", (ax, ay, z0 + 2), REACH_VERTICAL[1], color)
+    links = {}
+    for name, usd in arm_usd.items():
+        arm = So101(cfg[name]["axis_xy"], cfg[name]["facing"], z0 + cfg["arm_riser"])
+        back = arm.base[:3, :3] @ np.array([21.0, 0, 0]) + arm.base[:3, 3]  # 바닥판의 가운데
+        height = z0 + cfg["arm_riser"]
+        s.block(f"/World/Riser/{name}", (back[0], back[1], height / 2), (112, 90, height), gray)
+        links[name] = add_arm(s.stage, usd, f"/World/{name}", arm, s.friction, s.pad_friction, cfg[name]["park_pan"],
+                              cfg[name].get("pusher"), cfg["grasp"].get("jaw_wedge"))
+    if cfg.get("flip_plate"):  # 뒤집기 받침: 벨트와 같은 높이의 고정 판
+        fp = cfg["flip_plate"]
+        s.block("/World/FlipPlate", (*fp["center_xy"], z0 / 2), (*fp["size"], z0), (0.55, 0.57, 0.6))
 
     tt = cfg["turntable"]
     tx, ty = tt["center_xy"]
@@ -358,20 +372,24 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
     if motion not in ("fixed", "loose"):
         raise ValueError(f"content.motion은 fixed 또는 loose여야 한다: {motion}")
     rng = np.random.default_rng(cfg["content"]["seed"])
-    sb, tb = cfg["slot_box"], cfg["table_box"]
+    sb, tb = cfg.get("slot_box"), cfg.get("table_box")
     sx, sy = cfg["scan_slot_xy"]
+    px, py = cfg.get("pile_zone_xy", (0, 0))  # 더미 배치의 기준점. 트레이 배치에서는 트레이 중심
     z_rest = z0 + box_h / 2 + 1
-    placed = [(f"pile{i}", b, (*b["xy"], z_rest + b["layer"] * box_h)) for i, b in enumerate(cfg["pile"])]
-    placed += [("slot", sb, (sx, sy, z_rest)), ("table", tb, (tx, ty, z_rest))]
+    placed = [(f"pile{i}", b, (b["xy"][0] + px, b["xy"][1] + py, z_rest + b["layer"] * box_h)) for i, b in enumerate(cfg["pile"])]
+    placed += [(name, b, (*xy, z_rest)) for name, b, xy in (("slot", sb, (sx, sy)), ("table", tb, (tx, ty))) if b]
     boxes = []
     for name, b, center in placed:
-        content = sample_content(rng, cfg["box"], cfg["content"])
-        boxes.append(s.box(f"/World/Boxes/{name}", b["product"], center, b["yaw"], b["barcode"], content, motion == "loose", args.xray))
+        size = box_size(cfg, b)
+        content = sample_content(rng, dict(cfg["box"], size=size), cfg["content"])
+        boxes.append(s.box(f"/World/Boxes/{name}", b["product"], center, b["yaw"], b["barcode"], content, motion == "loose", args.xray, size))
         shape = "공" if content.shape == "ball" else "네모"
         size = "x".join(f"{v:.0f}" for v in content.size_mm[: 1 if content.shape == "ball" else 3])
         print(f"[내용물] {name}: {shape} {size}mm {content.mass_g:.0f}g ({motion})", flush=True)
 
     c = cfg["cameras"]
+    if "eye" in c["top"]:
+        return s, line_cameras(s, cfg, links), boxes
     cams = {}
     top, side, scan, ins = c["top"], c["side"], c["scan"], c["inspect"]
     cams["top"] = (s.camera("top", (0, 0, z0 + top["distance"]), (0, 0, z0), top["hfov"], top["resolution"], (0, 1, 0)), top["resolution"])
@@ -396,18 +414,84 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
     return s, cams, boxes
 
 
+def line_cameras(s: Scene, cfg: dict, links: dict) -> dict[str, tuple[str, list]]:
+    """eye와 target을 직접 적은 카메라. 거치대(기둥과 팔)와 카메라 몸체도 그린다. 높이는 벨트 윗면 기준.
+    mount가 있는 카메라는 그 팔의 gripper_link에 붙이고 eye와 target을 링크 좌표로 읽는다."""
+    z0 = cfg["plane_height"]
+    cams = {}
+    for name, c in cfg["cameras"].items():
+        if "mount" in c:
+            link = links[c["mount"]]["gripper_link"]
+            cams[name] = (s.camera(name, c["eye"], c["target"], c["hfov"], c["resolution"], tuple(c["up"]), parent=link), c["resolution"])
+            wrist_body(s, link, np.array(c["eye"], float), np.array(c["target"], float))
+            continue
+        eye = np.array(c["eye"], float) + [0, 0, z0]
+        target = np.array(c["target"], float) + [0, 0, z0]
+        cams[name] = (s.camera(name, eye, target, c["hfov"], c["resolution"], tuple(c.get("up", (0, 0, 1)))), c["resolution"])
+        if "mount_xy" in c:
+            camera_mount(s, name, eye, (target - eye) / np.linalg.norm(target - eye), c["mount_xy"])
+    v = cfg["view"]
+    eye, target = np.array(v["eye"], float) + [0, 0, z0], np.array(v["target"], float) + [0, 0, z0]
+    cams["overview"] = (s.camera("overview", eye, target, 50, (1280, 720)), [1280, 720])
+    for name, m in cfg.get("movie_views", {}).items():
+        eye, target = np.array(m["eye"], float) + [0, 0, z0], np.array(m["target"], float) + [0, 0, z0]
+        cams[f"movie_{name}"] = (s.camera(f"movie_{name}", eye, target, m["hfov"], (1280, 720)), [1280, 720])
+    return cams
+
+
+def wrist_body(s: Scene, link: str, eye: np.ndarray, target: np.ndarray) -> None:
+    """손목 카메라 모듈과 받침을 그린다 (화면에만 보임, 링크 좌표 mm). 렌즈가 몸체 앞면에 오게 뒤로 뺀다.
+    받침은 SO-101 공식 부품 메시를 쓰고, 모델 폴더에 없으면 판으로 대신한다."""
+    look = (target - eye) / np.linalg.norm(target - eye)
+    body = eye - look * 9
+    tilt = math.degrees(math.atan2(look[1], -look[2]))  # 링크 x축 둘레로 기운 각
+    cube = s.block(f"{link}/wrist_cam_body", body, (32, 32, 16), (0.08, 0.08, 0.09), collide=False)
+    UsdGeom.XformCommonAPI(cube).SetRotate((tilt, 0, 0))
+    mount = wrist_camera_mount()
+    if mount is None:
+        s.block(f"{link}/wrist_cam_bracket", (body[0], (body[1] + 22) / 2, body[2] - 10), (24, max(4.0, body[1] - 22), 4),
+                (0.95, 0.35, 0.1), collide=False)
+        return
+    mesh = UsdGeom.Mesh.Define(s.stage, f"{link}/wrist_cam_mount")
+    pts = mount.reshape(-1, 3) / 1000
+    mesh.CreatePointsAttr([Gf.Vec3f(*map(float, p)) for p in pts])
+    mesh.CreateFaceVertexCountsAttr([3] * len(mount))
+    mesh.CreateFaceVertexIndicesAttr(list(range(len(pts))))
+    mesh.CreateSubdivisionSchemeAttr("none")
+    mesh.CreateDisplayColorAttr([Gf.Vec3f(0.95, 0.35, 0.1)])
+
+
+def camera_mount(s: Scene, name: str, eye: np.ndarray, look: np.ndarray, mount_xy) -> None:
+    """화면에만 보이는 거치대. 책상에서 올라온 20mm 각 프로파일 기둥과, 기둥 꼭대기에서 카메라까지 뻗은 팔."""
+    alu, black = (0.72, 0.73, 0.75), (0.08, 0.08, 0.09)
+    size = (165, 40, 30) if name == "top" else (32, 32, 28)  # Astra S는 가로로 긴 몸체
+    body = eye - look * (size[2] / 2 + 12)  # 렌즈가 몸체 앞면에 오게, 카메라가 몸체 안에 갇히지 않게 뒤로 뺀다
+    yaw = 0.0 if name == "top" else math.degrees(math.atan2(look[1], look[0])) + 90
+    s.block(f"/World/Mounts/{name}_body", body, size, black, yaw=yaw, collide=False)
+    mx, my = mount_xy
+    top = body[2] + 25
+    s.block(f"/World/Mounts/{name}_post", (mx, my, top / 2), (20, 20, top), alu, collide=False)
+    reach = np.array([body[0] - mx, body[1] - my])
+    length = float(np.linalg.norm(reach))
+    if length > 1:
+        mid = (mx + reach[0] / 2, my + reach[1] / 2, top - 10)
+        s.block(f"/World/Mounts/{name}_arm", mid, (length + 20, 20, 20), alu, yaw=math.degrees(math.atan2(reach[1], reach[0])), collide=False)
+
+
 def print_reach(cfg: dict) -> None:
-    """작업 위치가 로봇이 닿는 거리 안인지 표로 출력. 표준 SO-101 계산값 기준, 충돌은 보지 않는다."""
-    common = {"트레이 중심": (0, 0), "스캔 슬롯": cfg["scan_slot_xy"], "턴테이블": cfg["turntable"]["center_xy"]}
+    """작업 위치에 박스를 수직으로 놓고 얼마나 들어 올릴 수 있는지 출력한다. 충돌은 보지 않는다."""
+    pile = "트레이 중심" if cfg.get("tray") else "더미 자리"
+    common = {pile: cfg.get("pile_zone_xy", (0, 0)), "스캔 슬롯": cfg["scan_slot_xy"], "턴테이블": cfg["turntable"]["center_xy"]}
     isolation = {f"격리 {t['name']}": t["xy"] for t in cfg["isolation"]["trays"]}
-    lo, hi = REACH_VERTICAL
-    for arm, targets in (("arm1", common), ("arm2", common | isolation)):
-        ax, ay = cfg[arm]["axis_xy"]
-        for name, (x, y) in targets.items():
-            d = math.hypot(x - ax, y - ay)
-            pan = (math.degrees(math.atan2(y - ay, x - ax)) - cfg[arm]["facing"] + 180) % 360 - 180
-            ok = lo <= d <= hi and abs(pan) <= PAN_LIMIT
-            print(f"[도달] {arm} → {name}: {d:.0f}mm (범위 {lo}~{hi}), 어깨 {pan:+.0f}도 (±{PAN_LIMIT}) {'OK' if ok else '벗어남'}", flush=True)
+    _, width, height = cfg["box"]["size"]
+    low = cfg["plane_height"] + height - cfg["grasp"]["depth"] + GRIP_DEPTH  # 바닥에 놓인 박스를 잡는 높이
+    for name, targets in (("arm1", common if cfg.get("tray") else common | isolation), ("arm2", common | isolation)):
+        arm = So101(cfg[name]["axis_xy"], cfg[name]["facing"], cfg["plane_height"] + cfg["arm_riser"])
+        for place, (x, y) in targets.items():
+            lifts = [up for up in range(0, 200, 2)
+                     if any(arm.solve_down((x, y, low + up), yaw, width) is not None for yaw in (0, math.pi / 2, math.pi, -math.pi / 2))]
+            text = f"{lifts[0]}~{lifts[-1]}mm 들 수 있음" if lifts else "닿지 않음"
+            print(f"[도달] {name} → {place}: {math.hypot(x - arm.axis[0], y - arm.axis[1]):.0f}mm, {text}", flush=True)
 
 
 def step(n: int) -> None:
@@ -415,9 +499,9 @@ def step(n: int) -> None:
         simulation_app.update()
 
 
-def capture(cams: dict[str, tuple[str, list]]) -> None:
+def capture(cams: dict[str, tuple[str, list]], out: Path = OUT) -> None:
     """VRAM을 아끼려고 카메라를 한 대씩 켜서 저장한다."""
-    OUT.mkdir(parents=True, exist_ok=True)
+    out.mkdir(parents=True, exist_ok=True)
     for name, (path, res) in cams.items():
         rp = rep.create.render_product(path, tuple(res))
         rgb = rep.AnnotatorRegistry.get_annotator("rgb")
@@ -430,13 +514,13 @@ def capture(cams: dict[str, tuple[str, list]]) -> None:
         data = np.asarray(rgb.get_data())
         if data.size == 0:
             raise RuntimeError(f"{name} 카메라 영상이 비어 있다")
-        Image.fromarray(data[..., :3]).save(OUT / f"{name}.png")
+        Image.fromarray(data[..., :3]).save(out / f"{name}.png")
         if depth is not None:
             d = np.asarray(depth.get_data(), dtype=np.float32)  # m, 잡음 없는 이상적인 깊이
-            np.save(OUT / "top_depth_m.npy", d)
+            np.save(out / "top_depth_m.npy", d)
             valid = d[np.isfinite(d)]
             lo, hi = np.percentile(valid, [0.5, 99.5])
-            Image.fromarray((255 * (1 - np.clip((d - lo) / max(hi - lo, 1e-6), 0, 1))).astype(np.uint8)).save(OUT / "top_depth.png")
+            Image.fromarray((255 * (1 - np.clip((d - lo) / max(hi - lo, 1e-6), 0, 1))).astype(np.uint8)).save(out / "top_depth.png")
             depth.detach()
         rgb.detach()
         rp.destroy()
@@ -451,7 +535,7 @@ def look_through(camera_path: str) -> None:
 
 
 def main() -> None:
-    cfg = yaml.safe_load((HERE / "workcell.yaml").read_text(encoding="utf-8"))
+    cfg = load_config(args.config)
     _, cams, boxes = build_workcell(cfg)
     print_reach(cfg)
     app_utils.play()
@@ -460,7 +544,7 @@ def main() -> None:
     for path, p in zip(boxes, pos):
         print(f"[박스] {path.split('/')[-1]}: x{p[0]:.0f} y{p[1]:.0f} 바닥에서 중심 높이 {p[2] - cfg['plane_height']:.0f}mm", flush=True)
     if args.capture:
-        capture(cams)
+        capture(cams, OUT if args.config == "workcell.yaml" else OUT / Path(args.config).stem)
     if not args.headless:
         look_through(cams["overview"][0])
         while simulation_app.is_running():

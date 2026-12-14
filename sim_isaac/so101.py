@@ -1,0 +1,325 @@
+"""SO-101 기구학과 단순 충돌 모양. Isaac Sim 없이 쓸 수 있는 순수 계산 모듈 (numpy만 사용).
+
+길이는 mm, 각도는 rad. 좌표는 작업 셀 좌표(workcell.yaml)를 그대로 쓴다.
+
+역기구학은 반복 계산 없이 식으로 푼다. SO-101은 어깨 들기, 팔꿈치, 손목 굽히기의 세 축이 평행하고
+손목 회전축이 팔의 평면에서 0.2mm밖에 벗어나지 않아서, 아래 순서로 정확히 풀린다.
+  1) 손끝이 팔 평면에서 옆으로 벗어난 만큼을 빼고 어깨 회전각을 구한다
+  2) 손목 굽힘축의 위치를 구한다
+  3) 두 마디 삼각형으로 어깨와 팔꿈치를 구한다
+치수는 공식 URDF에서 읽으므로 숫자를 옮겨 적다가 틀릴 일이 없다.
+
+자세를 나타내는 말
+  pitch: 그리퍼가 수평에서 아래로 숙인 각. 90도면 수직으로 아래를 본다
+  spin : 그리퍼 축 둘레의 회전. 수직 자세에서 0이면 고정 손가락에서 움직이는 손가락으로 가는 방향이 팔 바깥쪽이다
+  잡는 점: 두 손가락 사이의 가운데. 손가락 끝에서 깊이 GRIP_DEPTH만큼 안쪽
+"""
+
+from __future__ import annotations
+
+import math
+import os
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")
+GRIPPER = "gripper"
+CHAIN = ("shoulder_link", "upper_arm_link", "lower_arm_link", "wrist_link", "gripper_link")
+BASE_BOTTOM = 2.4  # base_link 원점에서 바닥판 아랫면까지 (메시에서 잼)
+FIXED_FINGER_X = -7.9  # gripper_link에서 고정 손가락 안쪽 면의 x (메시에서 잼)
+FINGER_TIP_Z = -104.4  # gripper_link에서 고정 손가락 끝의 z (메시에서 잼)
+GRIP_DEPTH = 14.3  # 손가락 끝에서 잡는 점까지. 40mm 박스를 잡을 때 턱 안쪽 면이 닿는 높이에 맞췄다
+
+# 그리퍼 관절각에 따른 두 손가락 사이 간격 (mm). 메시에서 잰 값으로, 끝에서 24mm 깊이까지 중 가장 좁은 곳이다
+JAW_ANGLE_DEG = (-10, 0, 10, 20, 30, 40)
+JAW_CLEAR_MM = (1.9, 15.8, 28.5, 37.8, 47.8, 59.8)
+
+
+def model_dir() -> Path:
+    """공식 SO-101 URDF와 메시가 있는 폴더. 환경 변수 SO101_DIR, 없으면 sim/setup_assets.py가 받는 자리."""
+    candidates = [HERE.parent / "sim" / "third_party" / "so_arm100" / "Simulation" / "SO101"]
+    if os.environ.get("SO101_DIR"):
+        candidates.insert(0, Path(os.environ["SO101_DIR"]).expanduser())
+    for path in candidates:
+        if (path / "so101_new_calib.urdf").exists():
+            return path
+    raise FileNotFoundError(
+        "SO-101 모델이 없다. 레포 루트에서 `python sim/setup_assets.py`로 받거나, "
+        "이미 받은 폴더를 환경 변수 SO101_DIR로 알려 준다"
+    )
+
+
+def rot_z(a: float) -> np.ndarray:
+    c, s = math.cos(a), math.sin(a)
+    return np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.0]])
+
+
+def rpy_matrix(roll: float, pitch: float, yaw: float) -> np.ndarray:
+    cr, sr, cp, sp = math.cos(roll), math.sin(roll), math.cos(pitch), math.sin(pitch)
+    return rot_z(yaw) @ np.array([[cp, 0, sp], [0, 1, 0], [-sp, 0, cp]]) @ np.array([[1, 0, 0], [0, cr, -sr], [0, sr, cr]])
+
+
+def wrap(a: float) -> float:
+    """각도를 (-pi, pi]로 접는다."""
+    return math.pi - (math.pi - a) % (2 * math.pi)
+
+
+def jaw_angle(gap: float) -> float:
+    """두 손가락 사이 간격(mm)이 되는 그리퍼 관절각(rad)."""
+    if not JAW_CLEAR_MM[0] <= gap <= JAW_CLEAR_MM[-1]:
+        raise ValueError(f"그리퍼로 만들 수 없는 간격: {gap}mm")
+    return math.radians(float(np.interp(gap, JAW_CLEAR_MM, JAW_ANGLE_DEG)))
+
+
+@dataclass(frozen=True)
+class UrdfJoint:
+    name: str
+    parent: str
+    origin: np.ndarray  # (4, 4), 길이 mm
+    lower: float
+    upper: float
+
+
+def load_joints(urdf: Path) -> dict[str, UrdfJoint]:
+    """자식 링크 이름 -> 관절. 회전 관절의 축은 이 URDF에서 모두 z다."""
+    out = {}
+    for j in ET.parse(urdf).getroot().findall("joint"):  # transmission 안의 joint는 걸리지 않는다
+        o, limit = j.find("origin"), j.find("limit")
+        t = np.eye(4)
+        t[:3, :3] = rpy_matrix(*map(float, o.get("rpy").split()))
+        t[:3, 3] = np.array(list(map(float, o.get("xyz").split()))) * 1000
+        if j.get("type") == "revolute" and j.find("axis").get("xyz") != "0 0 1":
+            raise ValueError(f"{j.get('name')}: 축이 z가 아니다")
+        lo, hi = (float(limit.get("lower")), float(limit.get("upper"))) if limit is not None else (0.0, 0.0)
+        out[j.find("child").get("link")] = UrdfJoint(j.get("name"), j.find("parent").get("link"), t, lo, hi)
+    return out
+
+
+class So101:
+    """작업 셀에 놓인 팔 한 대. axis_xy는 어깨 회전축의 위치, base_z는 받침 윗면의 높이."""
+
+    def __init__(self, axis_xy, facing_deg: float, base_z: float, urdf: Path | None = None) -> None:
+        self.joints = load_joints(urdf or model_dir() / "so101_new_calib.urdf")
+        self.facing = math.radians(facing_deg)
+        self.axis = np.array([*axis_xy, base_z + BASE_BOTTOM], float)
+        self.lower = np.array([self.joints[link].lower for link in CHAIN])
+        self.upper = np.array([self.joints[link].upper for link in CHAIN])
+        pan = self.joints["shoulder_link"].origin[:3, 3]
+        self.base = np.eye(4)  # 작업 셀에서 본 base_link의 자세
+        self.base[:3, :3] = rot_z(self.facing)
+        self.base[:3, 3] = self.axis - rot_z(self.facing) @ np.array([pan[0], pan[1], 0])
+        self._measure()
+
+    def _measure(self) -> None:
+        """관절각이 모두 0인 자세에서 식에 쓸 치수를 잰다. 이때 팔은 x 방향으로 뻗고 그리퍼는 수평이다."""
+        t = self._links(np.zeros(5))
+        pan = t["shoulder_link"][:3, 3]
+        s, e, w, g = (t[n][:3, 3] - [pan[0], pan[1], 0] for n in CHAIN[1:])
+        self.shoulder = np.array([s[0], s[2]])  # 어깨 들기 축의 (반지름, 높이), base_link 기준
+        upper, fore = (e - s)[[0, 2]], (w - e)[[0, 2]]
+        self.l1, self.l2 = float(np.hypot(*upper)), float(np.hypot(*fore))
+        self.a1, self.a2 = math.atan2(upper[1], upper[0]), math.atan2(fore[1], fore[0])
+        self.wrist_to_gripper = float((g - w)[0])
+        self.lateral = float(g[1])  # 손목 회전축이 팔 평면에서 옆으로 벗어난 양
+        finger = t["gripper_link"][:3, 0]  # 고정 손가락 -> 움직이는 손가락
+        self.roll0 = -math.atan2(finger[1], finger[2])  # 이 손목 회전각에서 움직이는 손가락이 바로 위로 온다
+
+    def _links(self, q) -> dict[str, np.ndarray]:
+        poses = {"base_link": np.eye(4)}
+        for link, angle in zip(CHAIN, q):
+            j = self.joints[link]
+            motion = np.eye(4)
+            motion[:3, :3] = rot_z(float(angle))
+            poses[link] = poses[j.parent] @ j.origin @ motion
+        return poses
+
+    # ---- 순기구학 ----
+    def links(self, q) -> dict[str, np.ndarray]:
+        """링크 이름 -> 작업 셀에서 본 자세 (4, 4)."""
+        return {name: self.base @ t for name, t in self._links(q).items()}
+
+    def grip(self, q, tcp) -> np.ndarray:
+        """그리퍼 위 한 점의 자세 (4, 4). tcp는 gripper_link에서 본 점이거나, 숫자면 그 폭의 물건을 잡는 점이다.
+
+        x축: 고정 손가락 -> 움직이는 손가락, z축: 그리퍼가 뻗은 방향의 반대 (수직 자세에서 위)
+        """
+        t = self.links(q)["gripper_link"].copy()
+        t[:3, 3] += t[:3, :3] @ as_tcp(tcp)
+        return t
+
+    def within_limits(self, q, margin: float = 0.0) -> bool:
+        return bool(np.all(q >= self.lower + margin) and np.all(q <= self.upper - margin))
+
+    # ---- 역기구학 ----
+    def solve(self, point, pitch: float, spin: float, tcp) -> np.ndarray | None:
+        """tcp(grip과 같은 뜻)를 point에, 그리퍼를 pitch, spin으로 두는 관절각. 닿지 않거나 관절 한계를 넘으면 None."""
+        ox, oy, oz = as_tcp(tcp)
+        tool = np.array([math.cos(pitch), 0.0, -math.sin(pitch)])
+        normal = np.array([math.sin(pitch), 0.0, math.cos(pitch)])
+        finger = math.cos(spin) * normal + math.sin(spin) * np.array([0, 1.0, 0])
+        offset = ox * finger + oy * np.cross(-tool, finger) + (self.wrist_to_gripper - oz) * tool
+        rel = np.asarray(point, float) - self.axis
+        lateral = self.lateral + offset[1]
+        reach2 = rel[0] ** 2 + rel[1] ** 2 - lateral**2
+        if reach2 <= 0:
+            return None
+        radius = math.sqrt(reach2)
+        pan = wrap(math.atan2(rel[1], rel[0]) - math.atan2(lateral, radius) - self.facing)
+        return self._planar(pan, radius - offset[0], rel[2] - offset[2], pitch, spin)
+
+    def solve_down(self, point, finger_yaw: float, tcp) -> np.ndarray | None:
+        """수직으로 내려다보며 손가락을 잇는 방향(고정 -> 움직이는 손가락)을 작업 셀의 finger_yaw로 맞춘다."""
+        offset = rot_z(finger_yaw) @ (as_tcp(tcp) * [1, 1, 0])
+        rel = np.asarray(point, float) - self.axis - offset  # 손목 회전축이 지나는 곳
+        reach2 = rel[0] ** 2 + rel[1] ** 2 - self.lateral**2
+        if reach2 <= 0:
+            return None
+        pan = wrap(math.atan2(rel[1], rel[0]) - math.atan2(self.lateral, math.sqrt(reach2)) - self.facing)
+        return self.solve(point, math.pi / 2, wrap(finger_yaw - self.facing - pan), tcp)
+
+    def _planar(self, pan: float, r: float, z: float, pitch: float, spin: float) -> np.ndarray | None:
+        dr, dz = r - self.shoulder[0], z - self.shoulder[1]
+        dist = math.hypot(dr, dz)
+        if not abs(self.l1 - self.l2) < dist < self.l1 + self.l2:
+            return None
+        bend = math.acos((self.l1**2 + dist**2 - self.l2**2) / (2 * self.l1 * dist))
+        t1 = math.atan2(dz, dr) + bend  # 팔꿈치가 위로 오는 해
+        t2 = math.atan2(dz - self.l1 * math.sin(t1), dr - self.l1 * math.cos(t1))
+        lift, fore = self.a1 - t1, self.a2 - t2
+        # 어깨 회전축은 아래를 보므로 부호가 반대다
+        roll = spin + self.roll0
+        for turn in (0, 2 * math.pi, -2 * math.pi):
+            if self.lower[4] <= roll + turn <= self.upper[4]:
+                roll += turn
+                break
+        q = np.array([-pan, lift, wrap(fore - lift), wrap(pitch - fore), roll])
+        return q if self.within_limits(q) else None
+
+
+def grip_offset(width: float, depth: float = GRIP_DEPTH) -> np.ndarray:
+    """gripper_link에서 본 잡는 점: 폭 width인 물건을 고정 손가락에 붙여 잡았을 때 물건의 가운데."""
+    return np.array([FIXED_FINGER_X + width / 2, -0.2, FINGER_TIP_Z + depth])
+
+
+def as_tcp(tcp) -> np.ndarray:
+    return grip_offset(float(tcp)) if np.isscalar(tcp) else np.asarray(tcp, float)
+
+
+# ---- 단순 충돌 모양 ----
+# 링크 -> [(이름, 중심, 크기, 패드인가)], 링크 좌표, mm. 메시의 꼭짓점 범위를 재서 정했다.
+# 손가락은 메시의 볼록 껍질을 쓰면 두 손가락 사이가 메워져 물건이 들어가지 않으므로 나눠서 만든다.
+COLLISION_BOXES: dict[str, list[tuple[str, tuple, tuple, bool]]] = {
+    "base_link": [("base", (21, 0, 33.6), (87, 111, 72), False)],
+    "shoulder_link": [("shoulder", (-20, 0, -10), (62, 46, 108), False)],
+    "upper_arm_link": [("upper", (-59, 0, 20), (142, 25, 66), False)],
+    "lower_arm_link": [("fore", (-67, 2, 20), (156, 28, 62), False)],
+    "wrist_link": [("wrist", (-2, -27, 22), (36, 78, 62), False)],
+    "gripper_link": [
+        ("palm", (-2.5, 0, -24), (65, 48, 48), False),
+        ("finger_root", (-24, 0, -52), (21, 26, 12), False),
+        ("finger", (-18, 0, -74), (13, 17, 34), False),
+        ("pad", (-11.4, 0, -96.2), (7, 13, 16.4), True),
+    ],
+    "moving_jaw_so101_v1_link": [
+        ("jaw_root", (0, -10, 19), (19, 40, 46), False),
+        ("jaw", (-1, -48, 19), (14.6, 36, 17), False),
+        ("jaw_pad", (-8.3, -74, 19), (8, 16, 13), True),
+    ],
+}
+
+
+def wedge_pad(width: float, thick: float = 8.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """폭 width인 물건을 잡았을 때 움직이는 턱의 패드 면이 고정 손가락과 나란해지게 붙이는 쐐기 (턱 링크 좌표, mm).
+
+    기본 턱은 40mm를 잡으면 약 20도 기울어 패드 모서리만 닿고, 박스가 그 모서리를 축으로 쉽게 돈다.
+    쐐기는 그 각도에서 박스 면에 닿는 판으로, 3D 프린팅으로 덧붙일 수 있는 부품을 가정한다. 반환: 가운데, 회전, 크기
+    """
+    joint = load_joints(model_dir() / "so101_new_calib.urdf")["moving_jaw_so101_v1_link"]
+    turn = np.eye(4)
+    turn[:3, :3] = rot_z(jaw_angle(width))
+    jaw = joint.origin @ turn  # 그리퍼 링크에서 본 턱 링크
+    _, center, size, _ = next(b for b in COLLISION_BOXES["moving_jaw_so101_v1_link"] if b[0] == "jaw_pad")
+    corners = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]) * np.asarray(size) / 2 + center
+    g = corners @ jaw[:3, :3].T + jaw[:3, 3]
+    lo, hi = g.min(axis=0), g.max(axis=0)
+    mid = np.array([FIXED_FINGER_X + width + thick / 2, (lo[1] + hi[1]) / 2, (lo[2] + hi[2]) / 2])
+    inv = np.linalg.inv(jaw)
+    return inv[:3, :3] @ mid + inv[:3, 3], inv[:3, :3], np.array([thick, hi[1] - lo[1], hi[2] - lo[2]])
+
+
+def load_stl(path: Path) -> np.ndarray:
+    """이진 STL의 삼각형 (n, 3, 3). 단위는 파일 그대로."""
+    data = path.read_bytes()
+    n = int.from_bytes(data[80:84], "little")
+    return np.frombuffer(data[84:84 + 50 * n], np.dtype([("n", "<f4", 3), ("v", "<f4", (3, 3)), ("a", "<u2")]))["v"].astype(float)
+
+
+def wrist_camera_mount() -> np.ndarray | None:
+    """공식 손목 카메라 받침(32x32mm UVC 모듈용, 3D 프린팅)의 삼각형 (n, 3, 3), gripper_link 좌표 mm. 모델 폴더에 없으면 None."""
+    urdf, stl = model_dir() / "so101_new_calib_camera.urdf", model_dir() / "assets" / "wrist_camera_mount_so101_v1.stl"
+    if not (urdf.exists() and stl.exists()):
+        return None
+    t = load_joints(urdf)["wrist_camera_mount_link"].origin
+    return load_stl(stl) @ t[:3, :3].T + t[:3, 3]  # 이 파일은 단위가 mm다 (URDF에서 0.001배로 쓴다)
+
+
+def write_simple_urdf(path: Path, name: str, color=None) -> Path:
+    """공식 URDF에서 충돌 모양만 빼고 메시를 절대 경로로 바꾼 사본을 쓴다. 충돌 상자는 USD에서 붙인다.
+
+    color를 주면 3D 프린팅 부품의 색을 바꿔 두 팔을 구분하기 쉽게 한다.
+    """
+    src = model_dir()
+    tree = ET.parse(src / "so101_new_calib.urdf")
+    root = tree.getroot()
+    root.set("name", name)
+    for link in root.findall("link"):
+        for col in link.findall("collision"):
+            link.remove(col)
+    for material in root.findall("material"):
+        if color and material.get("name") == "3d_printed":
+            material.find("color").set("rgba", " ".join(map(str, (*color, 1.0))))
+    for mesh in root.iter("mesh"):
+        mesh.set("filename", (src / mesh.get("filename")).resolve().as_posix())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tree.write(path, encoding="utf-8", xml_declaration=True)
+    return path
+
+
+def self_test() -> None:
+    """식으로 푼 관절각을 순기구학에 다시 넣어 원래 위치와 방향이 나오는지 확인한다."""
+    arm = So101((0, 160), -90, 60)
+    rng = np.random.default_rng(0)
+    solved, worst_mm, worst_deg = 0, 0.0, 0.0
+    for _ in range(20000):
+        q = rng.uniform(arm.lower, arm.upper)
+        target = arm.grip(q, 40)
+        # 목표 자세에서 pitch와 spin을 뽑아 다시 푼다
+        tool = -target[:3, 2]
+        pitch = float(q[1] + q[2] + q[3])
+        spin = float(q[4]) - arm.roll0
+        got = arm.solve(target[:3, 3], pitch, spin, 40)
+        ahead = rot_z(arm.facing - float(q[0])) @ np.array([1.0, 0, 0])
+        if got is None or (target[:3, 3] - arm.axis) @ ahead < 20:
+            continue  # 손끝이 어깨축 뒤로 넘어간 자세는 어깨를 반대로 돌린 다른 해가 나오므로 비교하지 않는다
+        back = arm.grip(got, 40)
+        solved += 1
+        worst_mm = max(worst_mm, float(np.linalg.norm(back[:3, 3] - target[:3, 3])))
+        worst_deg = max(worst_deg, math.degrees(math.acos(np.clip(-back[:3, 2] @ tool, -1, 1))))
+    for yaw in np.linspace(-math.pi, math.pi, 25):
+        q = arm.solve_down((20, 10, 80), yaw, 40)
+        if q is None:
+            continue
+        t = arm.grip(q, 40)
+        worst_mm = max(worst_mm, float(np.linalg.norm(t[:3, 3] - [20, 10, 80])))
+        assert abs(wrap(math.atan2(t[1, 0], t[0, 0]) - yaw)) < 1e-4 and t[2, 2] > 1 - 1e-6
+    # URDF의 숫자가 반올림돼 있어 축이 완전히 평행하지는 않다. 그래서 0이 되지는 않는다
+    print(f"역기구학: 무작위 자세 20000개 중 {solved}개를 풀었고 되돌린 오차는 최대 {worst_mm:.1e}mm, {worst_deg:.1e}도")
+    assert solved > 3000 and worst_mm < 0.01 and worst_deg < 0.01
+
+
+if __name__ == "__main__":
+    self_test()
