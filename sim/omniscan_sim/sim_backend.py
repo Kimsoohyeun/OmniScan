@@ -15,7 +15,7 @@ from .ik import ARM_JOINTS, GRIPPER_JOINT
 from .ik import angle_diff
 from .interfaces import Camera, CameraFrame, Clock, GraspMonitor, IsolationStation, PlacementJudgement, RobotArm, ScanStation
 from .scene import BARCODE_AXES
-from .scene import LAYOUT_TRAY, PARKING_X, BoxSpec, SceneInfo, arm_names, build_model, generate_pile, layout_of
+from .scene import BELT_JOINT, BELT_MARKS, LAYOUT_CONVEYOR, LAYOUT_TRAY, PARKING_X, BoxSpec, SceneInfo, arm_names, build_model, generate_pile, layout_of
 
 
 _SOLO_GROUP = 5  # 박스 하나만 그릴 때 잠깐 쓰는 geom 그룹
@@ -223,6 +223,18 @@ class SimWorld:
             self.play_areas.insert(0, (tuple(cfg.work_zone.x_range), tuple(cfg.work_zone.y_range)))
         for arm in self.arms.values():
             arm.reset_to(arm.home, arm.home_gripper)
+        # 움직이는 벨트: 관절 속도를 매 걸음 정해 주고 위치는 제자리로 되돌린다. 벨트 윗면이 고르므로
+        # 위치를 되돌려도 접촉은 그대로이고, 박스는 벨트 속도로 끌려간다.
+        self.belt_speed = 0.0
+        self._belt: tuple[int, int] | None = None
+        if layout_of(cfg) == LAYOUT_CONVEYOR:
+            joint = model.joint(BELT_JOINT)
+            self._belt = (int(joint.qposadr[0]), int(joint.dofadr[0]))
+            self._marks = int(model.body(BELT_MARKS).mocapid[0])
+            self._mark_pitch = float(cfg.conveyor.stripe_pitch)
+            self._mark_phase = 0.0  # 줄무늬가 간 거리. 벨트 속도가 바뀌어도 이어지게 쌓아 둔다
+            self.belt_speed = float(cfg.conveyor.speed)
+            self._drive_belt()
         mujoco.mj_forward(self.model, self.data)
         self.clock = SimClock(self)
         self.camera = SimCamera(self)
@@ -240,8 +252,17 @@ class SimWorld:
     def step(self, count: int = 1) -> None:
         for _ in range(count):
             mujoco.mj_step(self.model, self.data)
+            if self._belt is not None:
+                self._drive_belt()
             for hook in self.step_hooks:
                 hook(self)
+
+    def _drive_belt(self) -> None:
+        qadr, dadr = self._belt
+        self.data.qpos[qadr] = 0.0
+        self.data.qvel[dadr] = self.belt_speed
+        self._mark_phase = (self._mark_phase + self.belt_speed * self.model.opt.timestep) % self._mark_pitch
+        self.data.mocap_pos[self._marks, 0] = self._mark_phase
 
     def settle(self) -> float:
         """박스가 멈출 때까지 물리를 돌린다. 걸린 시뮬레이션 시간을 돌려준다(멈추지 않으면 -1).
@@ -309,6 +330,15 @@ class SimWorld:
             if a >= 0 and b >= 0 and a != b:
                 pairs.add((min(a, b), max(a, b)))
         return pairs
+
+    def put_box(self, box_id: int, pos, quat, velocity=(0.0, 0.0, 0.0)) -> None:
+        """치워 둔 박스를 정한 자세와 속도로 내놓는다(상류에서 박스가 들어오는 것에 해당)."""
+        adr, dadr = self.box_qadr[box_id], self.box_dadr[box_id]
+        self.data.qpos[adr : adr + 3] = pos
+        self.data.qpos[adr + 3 : adr + 7] = quat
+        self.data.qvel[dadr : dadr + 6] = [*velocity, 0.0, 0.0, 0.0]
+        self.removed.discard(box_id)
+        mujoco.mj_forward(self.model, self.data)
 
     def remove_box(self, box_id: int) -> None:
         """박스를 시야 밖으로 옮긴다(배출·수거에 해당)."""
