@@ -28,6 +28,7 @@ from omniscan_sim.task import (
     ISOLATED_TRAY,
     MODE_DIRECT,
     MODE_PUSH,
+    MODE_STRICT,
     SCANNED,
     TaskParams,
     passive_check,
@@ -248,6 +249,33 @@ def test_step_limit_stops_endless_retries(params):
     result = process_pile(cell.workcell(), None, limited, MODE_DIRECT)
     assert result.stop_reason == "step_limit" and result.items[0].outcome == ISOLATED_MANUAL
     assert result.items[0].pick_attempts == 2
+
+
+def test_strict_mode_stops_when_nothing_is_graspable(params):
+    """판정대로만 집기: 집을 수 있다고 본 박스만 집고, 남은 것은 밀지도 억지로 집지도 않는다."""
+    cell = FakeCell([fake_box(0, -0.05, 0.0, graspable=True), fake_box(1, 0.02, 0.0), fake_box(2, 0.02, 0.045)])
+    result = process_pile(cell.workcell(), None, params, MODE_STRICT)
+    assert outcomes(result) == {0: SCANNED, 1: ISOLATED_MANUAL, 2: ISOLATED_MANUAL}
+    assert result.stop_reason == "nothing_graspable" and cell.pushes == 0
+    assert [box_id for box_id, _ in cell.picks] == [0] and sorted(cell.handed) == [1, 2]
+
+
+def test_without_isolation_tray_every_box_goes_to_the_drop_spot(params):
+    """격리 트레이가 없는 구성(고정 트레이 + 한 팔): 바코드가 옆이어도, 놓기가 틀려도 격리 트레이로 보내지 않는다."""
+    side = dataclasses.replace(fake_box(0, 0.0, 0.0, graspable=True), barcode_face=BarcodeFace.SIDE)
+    cell = FakeCell([side, fake_box(1, 0.06, 0.0, graspable=True)], judge_ok=lambda box_id: box_id == 0)
+    workcell = dataclasses.replace(cell.workcell(), tray_target=None)
+    result = process_pile(workcell, None, params, MODE_DIRECT)
+    assert all(where == "scan" for _, where in cell.picks)
+    assert outcomes(result)[0] == SCANNED and outcomes(result)[1] != ISOLATED_TRAY
+
+
+def test_push_round_records_pickable_boxes_after_pushing(params):
+    cell = FakeCell([fake_box(0, 0.0, 0.0), fake_box(1, 0.0, 0.045)])
+    result = process_pile(cell.workcell(), PushFirstBlocked(), params, MODE_PUSH)
+    rounds = [e for e in result.events if e["kind"] == "push_round"]
+    assert rounds and rounds[0]["boxes_before"] == 2 and rounds[0]["boxes_after"] == 2
+    assert 1 <= rounds[0]["pickable_after"] <= 2
 
 
 def test_unknown_mode_is_rejected(params):

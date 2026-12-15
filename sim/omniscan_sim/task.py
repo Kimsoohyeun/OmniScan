@@ -164,8 +164,9 @@ ISOLATED_TRAY = "isolated_tray"  # 로봇이 격리 트레이로 옮겼다
 ISOLATED_MANUAL = "isolated_manual"  # 로봇이 처리하지 못해 사람이 벨트에서 치웠다
 FELL = "fell"  # 작업면 밖으로 떨어졌다(사람이 주워야 한다)
 
-MODE_DIRECT = "direct"  # (나) 밀지 않고 바로 집기
+MODE_DIRECT = "direct"  # (나) 밀지 않고 바로 집기. 집을 수 있다는 판정이 없으면 그대로 집어 본다
 MODE_PUSH = "push"  # (다) 밀어서 드러낸 뒤 집기
+MODE_STRICT = "strict"  # 밀지 않고, 집을 수 있다고 판정된 박스만 집는다. 없으면 멈춘다(v2 7.3의 ②)
 
 
 @dataclass(frozen=True)
@@ -290,7 +291,7 @@ def process_pile(workcell: Workcell, policy: PushPolicy | None, params: TaskPara
     박스 하나에 `max_attempts`번 실패하면 격리 트레이로 옮기고, 그것도 안 되면 사람에게 넘긴다.
     바코드가 옆이나 아래를 향한 박스는 뒤집는 동작이 없으므로 격리 트레이로 보낸다.
     """
-    if mode not in (MODE_DIRECT, MODE_PUSH):
+    if mode not in (MODE_DIRECT, MODE_PUSH, MODE_STRICT):
         raise ValueError(f"알 수 없는 처리 방식: {mode}")
     picker, station, isolation = workcell.picker, workcell.scan_station, workcell.isolation
     clock = workcell.clock
@@ -347,7 +348,7 @@ def process_pile(workcell: Workcell, policy: PushPolicy | None, params: TaskPara
 
     def isolate(box: BoxObservation, reason: str, try_robot: bool) -> None:
         """격리 트레이로 옮긴다. 로봇이 못 하면 사람이 가져간다."""
-        if try_robot and picker.can_pick(box, workcell.tray_target):
+        if try_robot and workcell.tray_target is not None and picker.can_pick(box, workcell.tray_target):
             outcome = attempt(box, workcell.tray_target, not box.graspable, "tray")
             if outcome.status == "placed" and isolation.contains(box.id):
                 isolation.hand_over(box.id)  # 트레이는 사람이 바로 비운다고 본다
@@ -357,6 +358,8 @@ def process_pile(workcell: Workcell, policy: PushPolicy | None, params: TaskPara
         finish(box.id, ISOLATED_MANUAL, reason)
 
     def target_for(box: BoxObservation) -> PlaceTarget:
+        if workcell.tray_target is None:  # 격리 트레이가 없는 구성: 바코드 면을 가리지 않고 모두 놓을 자리로 보낸다
+            return workcell.scan_target
         upright = box.barcode_face in (BarcodeFace.TOP, BarcodeFace.OCCLUDED)
         return workcell.scan_target if upright else workcell.tray_target
 
@@ -400,6 +403,8 @@ def process_pile(workcell: Workcell, policy: PushPolicy | None, params: TaskPara
                     last_action[box.id] = "push"
             log(
                 "push_round", pushes=reveal.push_count, stop=reveal.stop_reason,
+                boxes_before=len(remaining), boxes_after=sum(b.id in pending for b in reveal.observation.boxes),
+                pickable_after=len(ready(reveal.observation)),
                 detail=[
                     {
                         "target": p.target_id, "start": [round(v, 3) for v in p.start], "direction": [round(v, 2) for v in p.direction],
@@ -421,6 +426,12 @@ def process_pile(workcell: Workcell, policy: PushPolicy | None, params: TaskPara
                 result.stop_reason = "push_failed"
                 break
             continue
+        if not candidates and mode == MODE_STRICT:
+            for box in remaining:
+                isolation.hand_over(box.id)
+                finish(box.id, ISOLATED_MANUAL, f"not_graspable:{box.reason or 'unreachable'}")
+            result.stop_reason = "nothing_graspable"
+            break
         if not candidates:
             # (나) 밀지 않는다. 인지가 파지 불가로 본 박스를 그대로 집어 본다.
             candidates = [b for b in remaining if picker.can_pick(b, target_for(b))]

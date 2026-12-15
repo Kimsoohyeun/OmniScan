@@ -1,4 +1,8 @@
-"""설정 파일 읽기. 숫자는 코드에 박지 않고 `configs/default.yaml`에 둔다."""
+"""설정 파일 읽기. 숫자는 코드에 박지 않고 `configs/` 아래의 파일에 둔다.
+
+설정 파일 맨 위에 `base: default.yaml`처럼 적으면 그 파일을 먼저 읽고 그 위에 덮어쓴다.
+값을 `null`로 덮어쓰면 그 항목을 쓰지 않는다는 뜻이다(예: `arms: {arm2: null}`).
+"""
 
 from __future__ import annotations
 
@@ -8,7 +12,7 @@ from typing import Any
 
 import yaml
 
-from .paths import DEFAULT_CONFIG
+from .paths import CONFIG_DIR, DEFAULT_CONFIG
 
 
 class Config(dict):
@@ -42,10 +46,30 @@ def _merge(base: dict, override: dict) -> dict:
     return base
 
 
+def config_path(name: str | Path | None) -> Path:
+    """`tray` 같은 이름이나 경로를 설정 파일 경로로 바꾼다. 없으면 기본 설정이다."""
+    if name is None:
+        return DEFAULT_CONFIG
+    path = Path(name)
+    if path.suffix:
+        return path
+    return CONFIG_DIR / f"{name}.yaml"
+
+
+def _read(path: Path, depth: int = 0) -> dict:
+    if depth > 5:
+        raise ValueError(f"설정 파일의 base가 서로를 가리킨다: {path}")
+    with open(path, encoding="utf-8") as handle:
+        raw = yaml.safe_load(handle) or {}
+    base = raw.pop("base", None)
+    if base:
+        raw = _merge(_read(Path(path).parent / str(base), depth + 1), raw)
+    return raw
+
+
 def load_config(path: str | Path | None = None, overrides: dict | None = None) -> Config:
     """설정을 읽는다. `overrides`는 같은 구조의 dict로 일부 값만 바꾼다."""
-    with open(path or DEFAULT_CONFIG, encoding="utf-8") as handle:
-        raw = yaml.safe_load(handle)
+    raw = _read(config_path(path))
     if overrides:
         _merge(raw, copy.deepcopy(overrides))
     return _wrap(raw)

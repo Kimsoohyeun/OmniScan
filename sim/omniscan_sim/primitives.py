@@ -199,6 +199,13 @@ class IKPusher(Pusher):
         self.closed = math.radians(float(cfg.push.gripper_closed))
         self.retreat = float(cfg.push.retreat)
         self.stall_error = float(cfg.push.stall_error)
+        # 납작 푸셔(고정 손가락 바깥면의 판)를 붙였으면 그 면으로 민다. 판은 한쪽에만 있어 방향이 하나로 정해진다.
+        pusher = cfg.get("pusher")
+        self.plate = bool(pusher) and float(pusher.plate_width) > 0.0
+        # PushAction의 시작점은 "미는 면이 tool_half_depth만큼 앞에 있는 기준점"이다. 그리퍼 끝을 그에 맞춰 옮긴다.
+        self.tip_ahead = (
+            float(pusher.tool_half_depth) - float(pusher.finger_back) - float(pusher.plate_thickness) if self.plate else 0.0
+        )
         self._plan_cache: tuple[PushAction, dict] | None = None
 
     def _plan(self, action: PushAction) -> dict | None:
@@ -206,16 +213,21 @@ class IKPusher(Pusher):
             return self._plan_cache[1]
         driver = self.driver
         top = driver.params.approach_height
-        start = np.array([*action.start, action.height])
-        end = np.array([*action.end, action.height])
-        # 닫은 그리퍼의 넓은 면이 미는 방향을 보게 한다(집는 방향이 미는 방향과 직각).
-        yaw = math.atan2(action.direction[1], action.direction[0]) + math.pi / 2.0
+        ahead = np.array([*action.direction, 0.0]) * self.tip_ahead
+        start = np.array([*action.start, action.height]) + ahead
+        end = np.array([*action.end, action.height]) + ahead
+        if self.plate:
+            # 판의 바깥 법선(집는 방향의 반대)이 미는 방향을 보게 한다.
+            yaw, either = math.atan2(-action.direction[1], -action.direction[0]), False
+        else:
+            # 닫은 그리퍼의 넓은 면이 미는 방향을 보게 한다(집는 방향이 미는 방향과 직각).
+            yaw, either = math.atan2(action.direction[1], action.direction[0]) + math.pi / 2.0, True
         plan = None
-        above = driver.solve([start[0], start[1], top], yaw)
-        down = above is not None and driver.plan_line([start[0], start[1], top], start, yaw, above)
-        push = down and driver.plan_line(start, end, yaw, down[-1])
+        above = driver.solve([start[0], start[1], top], yaw, yaw_symmetric=either)
+        down = above is not None and driver.plan_line([start[0], start[1], top], start, yaw, above, either)
+        push = down and driver.plan_line(start, end, yaw, down[-1], either)
         if push:
-            plan = {"above": above, "down": down, "push": push, "yaw": yaw}
+            plan = {"above": above, "down": down, "push": push, "yaw": yaw, "either": either}
         self._plan_cache = (action, plan)
         return plan
 
@@ -232,7 +244,7 @@ class IKPusher(Pusher):
         driver.leave_home(plan["above"])
         driver.follow(plan["down"])
         driver.settle()
-        yaw = plan["yaw"]
+        yaw, either = plan["yaw"], plan["either"]
         if driver.tracking_error() > self.stall_error:
             status = "blocked"  # 내려가는 길에 무언가에 걸렸다. 밀지 않고 돌아간다
         else:
@@ -246,9 +258,9 @@ class IKPusher(Pusher):
             # 박스 옆면에서 조금 물러난 뒤 올린다. 바로 올리면 패드 마찰로 박스가 딸려 올라간다.
             tip = driver.tip()
             back = tip - np.array([*action.direction, 0.0]) * self.retreat
-            driver.follow(driver.plan_line(tip, back, yaw, driver.q) or [], self.speed)
+            driver.follow(driver.plan_line(tip, back, yaw, driver.q, either) or [], self.speed)
         tip = driver.tip()
-        up = driver.plan_line(tip, [tip[0], tip[1], driver.params.approach_height], yaw, driver.q)
+        up = driver.plan_line(tip, [tip[0], tip[1], driver.params.approach_height], yaw, driver.q, either)
         driver.follow(up or [])
         driver.go_home()
         driver.settle()
@@ -328,7 +340,9 @@ class IKPicker(Picker):
             return None  # 그리퍼가 이 폭을 감싸지 못한다
         center = np.array(box.position[:2])
         best, best_cost = None, math.inf
-        for pick_yaw in (grasp.yaw, wrap_angle(grasp.yaw + math.pi)):
+        # 두 손가락의 자리가 달라 인지가 한 방향만 된다고 본 박스는 그 방향으로만 잡는다.
+        one_way = box.grasp_yaw is not None and not box.grasp_reversible
+        for pick_yaw in (grasp.yaw,) if one_way else (grasp.yaw, wrap_angle(grasp.yaw + math.pi)):
             n = np.array([math.cos(pick_yaw), math.sin(pick_yaw)])
             approach = center - n * (grasp.width / 2.0 + clearance)  # 고정 손가락이 박스 옆면에서 떨어진 자리
             touch = center - n * (grasp.width / 2.0 - float(self.pick.press))  # 고정 손가락이 박스 옆면을 살짝 누르는 자리

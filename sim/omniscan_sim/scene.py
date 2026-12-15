@@ -2,11 +2,15 @@
 
 설정 파일을 읽어 작업면, Arm 1(푸셔), Arm 2(집기), 상단 카메라, 스캔 슬롯, 격리 트레이,
 박스 더미를 한 MuJoCo 모델로 만든다. 더미는 시드와 밀집도 수준으로 재현된다.
+
+설정의 `layout`이 `tray`면 벨트 위 작업 구역 대신 낮은 벽이 있는 고정 트레이를 만들고,
+설정에 있는 팔만 둔다(`configs/tray.yaml`은 Arm 1 하나).
 """
 
 from __future__ import annotations
 
 import math
+import zlib
 from dataclasses import dataclass, field
 
 import mujoco
@@ -18,6 +22,16 @@ from .paths import require_so101
 
 DENSITY_LEVELS = ("low", "medium", "high")
 ARM_NAMES = ("arm1", "arm2")
+LAYOUT_BELT, LAYOUT_TRAY = "belt", "tray"
+
+
+def layout_of(cfg: Config) -> str:
+    return str(cfg.get("layout") or LAYOUT_BELT)
+
+
+def arm_names(cfg: Config) -> tuple[str, ...]:
+    """설정에 있는 팔. `null`로 지운 팔은 장면에 두지 않는다."""
+    return tuple(name for name in ARM_NAMES if cfg.arms.get(name))
 BARCODE_AXES = {  # 바코드 판이 붙는 면의 법선 (박스 좌표계)
     "top": (0.0, 0.0, 1.0),
     "bottom": (0.0, 0.0, -1.0),
@@ -41,6 +55,10 @@ _GRIPPER_PADS = (
     ("jaw_finger", _JAW_BODY, (-0.030, 0.0, 0.025), (0.015, None, 0.005), True),
     ("jaw_base", _JAW_BODY, (-0.065, 0.0, 0.028), (0.020, 0.024, 0.010), False),
 )
+_FINGER_TIP_X = 0.004  # 고정 손가락이 gripperframe 원점보다 더 내려온 길이 (fixed_pad의 끝)
+# 손가락의 안쪽 면(박스를 잡는 면)이 향하는 방향. gripperframe의 z 부호다.
+_INNER_SIDE = {"fixed_pad": 1.0, "jaw_pad": -1.0, "jaw_finger": -1.0}
+_SKIN_THICKNESS, _SKIN_PROUD, _SKIN_INSET = 0.0015, 0.0003, 0.001
 
 
 @dataclass(frozen=True)
@@ -76,9 +94,13 @@ class SceneInfo:
 
 
 def _random_box(rng: np.random.Generator, cfg: Config) -> tuple[tuple[float, float, float], float, tuple]:
-    nominal = np.array(cfg.boxes.nominal_size, dtype=float)
-    jitter = float(cfg.boxes.size_jitter)
-    size = nominal * rng.uniform(1.0 - jitter, 1.0 + jitter, size=3)
+    ranges = cfg.boxes.get("size_range")
+    if ranges:  # 변마다 범위를 따로 준 경우
+        size = np.array([rng.uniform(*ranges.length), rng.uniform(*ranges.width), rng.uniform(*ranges.height)])
+    else:
+        nominal = np.array(cfg.boxes.nominal_size, dtype=float)
+        jitter = float(cfg.boxes.size_jitter)
+        size = nominal * rng.uniform(1.0 - jitter, 1.0 + jitter, size=3)
     mass = float(rng.uniform(*cfg.boxes.mass_range))
     # 골판지 색 근처에서 조금씩 다르게
     shade = rng.uniform(0.85, 1.15)
@@ -114,7 +136,7 @@ def _separated_layout(rng, cfg, sizes, level) -> list[tuple[float, float, float]
     raise RuntimeError("떨어진 배치를 만들지 못했다. 작업 구역이 좁거나 박스가 너무 많다.")
 
 
-def _packed_layout(rng, cfg, sizes, gap: float) -> list[tuple[float, float, float]]:
+def _packed_layout(rng, cfg, sizes, gap: float, margin: float = 0.003) -> list[tuple[float, float, float]]:
     """서로 밀착한 배치. 박스를 하나씩 기존 박스의 옆면에 붙여 덩어리를 만든다."""
     zone_x, zone_y = cfg.work_zone.x_range, cfg.work_zone.y_range
     for _ in range(300):
@@ -163,7 +185,7 @@ def _packed_layout(rng, cfg, sizes, gap: float) -> list[tuple[float, float, floa
         for center, size, turned in zip(centers_arr, sizes, quarter):
             yaw = cluster_yaw + (math.pi / 2.0 if turned else 0.0)
             world = center + shift
-            if not rect_inside_range(world, np.array(size[:2]) / 2.0, yaw, zone_x, zone_y, margin=0.003):
+            if not rect_inside_range(world, np.array(size[:2]) / 2.0, yaw, zone_x, zone_y, margin=margin):
                 inside = False
                 break
             layout.append((float(world[0]), float(world[1]), float(yaw)))
@@ -172,13 +194,82 @@ def _packed_layout(rng, cfg, sizes, gap: float) -> list[tuple[float, float, floa
     raise RuntimeError("밀착 배치를 만들지 못했다. 작업 구역이 좁거나 박스가 너무 많다.")
 
 
+def _start_margin(cfg: Config) -> float:
+    """더미를 처음 놓을 때 작업 구역 가장자리에서 띄우는 거리."""
+    tray = cfg.get("tray")
+    return float(tray.start_margin) if tray and layout_of(cfg) == LAYOUT_TRAY else 0.003
+
+
+def _side_by_side_layout(rng, cfg, sizes, level) -> list[tuple[float, float, float]]:
+    """긴 옆면을 맞대고 나란히 붙은 배치(v2의 "붙음"). 길이 방향으로 조금씩 어긋나 있다.
+
+    잡는 방향(폭 방향)의 양옆이 서로 막혀 있어 어느 박스에도 손가락이 들어갈 틈이 없다.
+    """
+    zone_x, zone_y = cfg.work_zone.x_range, cfg.work_zone.y_range
+    zone_center = np.array([sum(zone_x) / 2.0, sum(zone_y) / 2.0])
+    gap, shift, margin = float(level.gap), float(level.max_shift), _start_margin(cfg)
+    for _ in range(300):
+        yaw = float(rng.uniform(-math.pi, math.pi))
+        centers, across = [], 0.0
+        for index, size in enumerate(sizes):
+            if index:
+                across += sizes[index - 1][1] / 2.0 + gap + size[1] / 2.0
+            centers.append([float(rng.uniform(-shift, shift)), across])
+        centers = np.array(centers)
+        halves = np.array([[size[0], size[1]] for size in sizes]) / 2.0
+        lo, hi = (centers - halves).min(0), (centers + halves).max(0)
+        world = (centers - (lo + hi) / 2.0) @ rot2(yaw).T + zone_center + rng.uniform(-0.015, 0.015, size=2)
+        if all(rect_inside_range(c, h, yaw, zone_x, zone_y, margin=margin) for c, h in zip(world, halves)):
+            return [(float(c[0]), float(c[1]), yaw) for c in world]
+    raise RuntimeError("나란히 붙은 배치를 만들지 못했다. 작업 구역이 좁거나 박스가 너무 많다.")
+
+
+def _place_upper(rng, level, base, base_sizes, upper_sizes) -> list[tuple[tuple[float, float, float], float]]:
+    """아래층 박스 위에 박스를 얹는다. ((x, y, z), yaw) 목록.
+
+    `cover`는 얹는 박스의 중심이 아래 박스의 중심에서 벗어난 정도다. 0이면 한가운데, 1이면 아래 박스의
+    가장자리 위다. 1에 가까우면 걸쳐 놓이고, 넘으면 기울어 한쪽이 바닥에 닿는다.
+    """
+    cover_lo, cover_hi = (float(v) for v in level.cover)
+    rects = [(np.array(p[:2]), np.array(s[:2]) / 2.0, p[2], s[2]) for p, s in zip(base, base_sizes)]
+    anchors = [int(v) for v in rng.permutation(len(base))]
+    upper: list[tuple[np.ndarray, np.ndarray, float, float]] = []  # 중심, 반치수, 회전각, 윗면 높이
+    poses = []
+    for index, size in enumerate(upper_sizes):
+        half = np.array(size[:2]) / 2.0
+        anchor_center, anchor_half, anchor_yaw, _ = rects[anchors[index % len(anchors)]]
+        center, yaw = anchor_center.copy(), anchor_yaw
+        for _ in range(20):
+            reach = float(rng.uniform(cover_lo, cover_hi))
+            angle = float(rng.uniform(-math.pi, math.pi))
+            offset = reach * np.array([math.cos(angle), math.sin(angle)]) * anchor_half
+            trial = anchor_center + offset @ rot2(anchor_yaw).T
+            trial_yaw = anchor_yaw + math.pi / 2.0 * float(rng.integers(0, 2)) + float(rng.uniform(-0.45, 0.45))
+            if not any(rects_overlap(trial, half, trial_yaw, c, h, y, margin=0.003) for c, h, y, _ in upper):
+                center, yaw = trial, trial_yaw
+                break
+        below = [h for c, hf, y, h in rects if rects_overlap(center, half, yaw, c, hf, y)]
+        below += [top for c, hf, y, top in upper if rects_overlap(center, half, yaw, c, hf, y)]
+        z = max(below, default=0.0) + float(level.drop_height) + size[2] / 2.0
+        upper.append((center, half, yaw, z + size[2] / 2.0))
+        poses.append(((float(center[0]), float(center[1]), z), float(yaw)))
+    return poses
+
+
 def generate_pile(cfg: Config, density: str, seed: int) -> list[BoxSpec]:
     """밀집도 수준과 시드로 박스 더미를 만든다. 같은 입력이면 같은 더미가 나온다."""
-    if density not in DENSITY_LEVELS:
-        raise ValueError(f"밀집도는 {DENSITY_LEVELS} 중 하나다: {density}")
-    level = cfg.density[density]
-    rng = np.random.default_rng([DENSITY_LEVELS.index(density), int(seed)])
-    count = int(level.count)
+    level = cfg.density.get(density)
+    if level is None:
+        raise ValueError(f"밀집도(더미 난이도)는 {tuple(cfg.density)} 중 하나다: {density}")
+    if density in DENSITY_LEVELS:
+        stream = DENSITY_LEVELS.index(density)
+    else:  # 새로 더한 수준은 이름에서 정한 번호를 쓴다. 설정 파일의 순서가 바뀌어도 같은 더미가 나온다
+        stream = 1000 + zlib.crc32(str(density).encode("utf-8")) % 1_000_000
+    rng = np.random.default_rng([stream, int(seed)])
+    if isinstance(level.count, (list, tuple)):
+        count = int(rng.integers(int(level.count[0]), int(level.count[1]) + 1))
+    else:
+        count = int(level.count)
     drawn = [_random_box(rng, cfg) for _ in range(count)]
     sizes = [d[0] for d in drawn]
     face = str(cfg.boxes.barcode_face)
@@ -226,6 +317,19 @@ def generate_pile(cfg: Config, density: str, seed: int) -> list[BoxSpec]:
             z = max(below) + float(level.drop_height) + size[2] / 2.0
             upper.append((center, half, yaw, z + size[2] / 2.0))
             poses.append(((float(center[0]), float(center[1]), z), float(yaw)))
+    elif level.layout == "side_by_side":
+        for (x, y, yaw), size in zip(_side_by_side_layout(rng, cfg, sizes, level), sizes):
+            poses.append(((x, y, size[2] / 2.0 + 0.001), yaw))
+    elif level.layout in ("overlap", "two_layer"):
+        if level.layout == "overlap":  # 아래에 1~2개를 나란히 두고 마지막 하나를 걸쳐 얹는다
+            base_count = count - 1
+            base = _side_by_side_layout(rng, cfg, sizes[:base_count], level)
+        else:  # 아래층 2~3개(밀착, 방향은 제각각), 나머지는 위층
+            base_count = {3: 2, 5: 3}.get(count) or int(rng.integers(2, min(3, count - 1) + 1))
+            base = _packed_layout(rng, cfg, sizes[:base_count], float(level.gap), _start_margin(cfg))
+        for (x, y, yaw), size in zip(base, sizes[:base_count]):
+            poses.append(((x, y, size[2] / 2.0 + 0.001), yaw))
+        poses.extend(_place_upper(rng, level, base, sizes[:base_count], sizes[base_count:]))
     else:
         raise ValueError(f"알 수 없는 배치 방식: {level.layout}")
 
@@ -294,11 +398,55 @@ def _prepare_arm(cfg: Config, arm: str, frames) -> mujoco.MjSpec:
             mass=0.0,
             rgba=[0.2, 0.6, 0.9, 0.4],
         )
-        if is_pad:
+        body_friction = cfg.gripper.get("body_friction")
+        if is_pad and body_friction is None:
             geom.condim = 4
             geom.friction = [float(cfg.gripper.pad_friction), float(cfg.gripper.pad_torsional_friction), 0.0001]
             geom.priority = 1  # 패드와 박스의 접촉은 패드의 마찰 계수와 접촉 강성을 쓴다
             geom.solref = [float(v) for v in cfg.gripper.pad_solref]
+        elif is_pad:
+            # 손가락 몸통은 플라스틱 마찰을 쓰고, 안쪽 면에만 얇은 패드를 따로 붙인다.
+            # 닫은 그리퍼로 밀 때 박스에 닿는 것은 손가락의 옆면이지 패드가 아니기 때문이다.
+            # 패드는 옆으로 조금 들어가 있어 옆면으로 밀 때는 닿지 않고, 안쪽으로 조금 나와 있어 잡을 때 먼저 닿는다.
+            geom.friction = [float(body_friction), 0.005, 0.0001]
+            inner = _INNER_SIDE[name]
+            skin_center = np.array(center) + np.array([0.0, 0.0, inner * (half[2] - _SKIN_THICKNESS / 2.0 + _SKIN_PROUD)])
+            skin = spec.body(body_name).add_geom(
+                name=f"{name}_skin",
+                type=mujoco.mjtGeom.mjGEOM_BOX,
+                pos=rot @ skin_center + shift,
+                quat=quat,
+                size=[half[0] - _SKIN_INSET, size[1] - _SKIN_INSET, _SKIN_THICKNESS / 2.0],
+                contype=bit,
+                conaffinity=affinity,
+                group=3,
+                mass=0.0,
+                rgba=[0.9, 0.3, 0.3, 0.5],
+            )
+            skin.condim = 4
+            skin.friction = [float(cfg.gripper.pad_friction), float(cfg.gripper.pad_torsional_friction), 0.0001]
+            skin.priority = 1
+            skin.solref = [float(v) for v in cfg.gripper.pad_solref]
+    pusher = cfg.get("pusher")
+    if arm == "arm1" and pusher and float(pusher.plate_width) > 0.0:
+        # 납작 푸셔: 고정 손가락의 바깥면에 붙인 판. 아래 끝은 손가락 끝과 같은 높이다.
+        rot, shift = frames[_FIXED_BODY]
+        thickness, height = float(pusher.plate_thickness), float(pusher.plate_height)
+        center = (_FINGER_TIP_X - height / 2.0, 0.0, -float(pusher.finger_back) - thickness / 2.0)
+        quat = np.zeros(4)
+        mujoco.mju_mat2Quat(quat, rot.flatten())
+        spec.body(_FIXED_BODY).add_geom(
+            name="pusher_plate",
+            type=mujoco.mjtGeom.mjGEOM_BOX,
+            pos=rot @ np.array(center) + shift,
+            quat=quat,
+            size=[height / 2.0, float(pusher.plate_width) / 2.0, thickness / 2.0],
+            contype=bit,
+            conaffinity=affinity,
+            mass=0.0,
+            friction=[float(pusher.plate_friction), 0.005, 0.0001],
+            rgba=[0.9, 0.5, 0.1, 1.0],
+        )
     torque = float(cfg.gripper.max_torque)
     for actuator in spec.actuators:
         if actuator.name == "gripper":
@@ -348,34 +496,37 @@ def build_model(cfg: Config, boxes: list[BoxSpec]) -> tuple[mujoco.MjModel, Scen
         )
 
     marker("work_zone", cfg.work_zone.x_range, cfg.work_zone.y_range, [0.25, 0.27, 0.32, 1])
+    if layout_of(cfg) == LAYOUT_TRAY:
+        _add_pile_tray(cfg, body, table_z, friction)
     slot = cfg.scan_slot
     slot_x = [slot.center[0] - slot.size[0] / 2.0, slot.center[0] + slot.size[0] / 2.0]
     slot_y = [slot.center[1] - slot.size[1] / 2.0, slot.center[1] + slot.size[1] / 2.0]
     marker("scan_slot", slot_x, slot_y, [0.1, 0.45, 0.25, 1])
 
     # 격리 트레이: 탁자 위에 받침을 두어 작업면과 같은 높이로 맞춘다. 낮은 벽이 있다.
-    tray = cfg.isolation_tray
-    tx, ty = float(tray.center[0]), float(tray.center[1])
-    thx, thy = float(tray.size[0]) / 2.0, float(tray.size[1]) / 2.0
-    body.add_geom(
-        name="tray_floor",
-        type=box_type,
-        pos=[tx, ty, table_z / 2.0],
-        size=[thx, thy, -table_z / 2.0],
-        friction=[friction, 0.005, 0.0001],
-        rgba=[0.5, 0.2, 0.2, 1],
-    )
-    wall_h, wall_t = float(tray.wall_height) / 2.0, 0.003
-    for index, (dx, dy, hx, hy) in enumerate(
-        ((thx + wall_t, 0, wall_t, thy), (-thx - wall_t, 0, wall_t, thy), (0, thy + wall_t, thx, wall_t), (0, -thy - wall_t, thx, wall_t))
-    ):
+    tray = cfg.get("isolation_tray")
+    if tray:
+        tx, ty = float(tray.center[0]), float(tray.center[1])
+        thx, thy = float(tray.size[0]) / 2.0, float(tray.size[1]) / 2.0
         body.add_geom(
-            name=f"tray_wall{index}",
+            name="tray_floor",
             type=box_type,
-            pos=[tx + dx, ty + dy, wall_h],
-            size=[hx, hy, wall_h],
-            rgba=[0.6, 0.25, 0.25, 1],
+            pos=[tx, ty, table_z / 2.0],
+            size=[thx, thy, -table_z / 2.0],
+            friction=[friction, 0.005, 0.0001],
+            rgba=[0.5, 0.2, 0.2, 1],
         )
+        wall_h, wall_t = float(tray.wall_height) / 2.0, 0.003
+        for index, (dx, dy, hx, hy) in enumerate(
+            ((thx + wall_t, 0, wall_t, thy), (-thx - wall_t, 0, wall_t, thy), (0, thy + wall_t, thx, wall_t), (0, -thy - wall_t, thx, wall_t))
+        ):
+            body.add_geom(
+                name=f"tray_wall{index}",
+                type=box_type,
+                pos=[tx + dx, ty + dy, wall_h],
+                size=[hx, hy, wall_h],
+                rgba=[0.6, 0.25, 0.25, 1],
+            )
 
     # 상단 카메라. 기본 방향이 아래(-z)이고 영상의 오른쪽이 +x, 위쪽이 +y다.
     cam = cfg.camera
@@ -386,7 +537,7 @@ def build_model(cfg: Config, boxes: list[BoxSpec]) -> tuple[mujoco.MjModel, Scen
     # 두 팔과 받침
     frames = _site_to_body_frames()
     info = SceneInfo(boxes=list(boxes), camera=str(cam.name))
-    for arm in ARM_NAMES:
+    for arm in arm_names(cfg):
         arm_cfg = cfg.arms[arm]
         pos = [float(v) for v in arm_cfg.base_pos]
         prefix = f"{arm}_"
@@ -434,6 +585,41 @@ def build_model(cfg: Config, boxes: list[BoxSpec]) -> tuple[mujoco.MjModel, Scen
 
     model = world.compile()
     return model, info
+
+
+def _add_pile_tray(cfg: Config, body, table_z: float, friction: float) -> None:
+    """더미를 담는 고정 트레이. 안쪽 바닥이 z=0이고 사방에 낮은 벽이 있다."""
+    tray = cfg.tray
+    zone_x, zone_y = cfg.work_zone.x_range, cfg.work_zone.y_range
+    half_x, half_y = float(tray.size[0]) / 2.0, float(tray.size[1]) / 2.0
+    cx, cy = sum(zone_x) / 2.0, sum(zone_y) / 2.0
+    if not (math.isclose(zone_x[1] - zone_x[0], 2 * half_x) and math.isclose(zone_y[1] - zone_y[0], 2 * half_y)):
+        raise ValueError("tray.size와 work_zone의 크기가 다르다. 두 값을 같게 맞춘다.")
+    wall, height = float(tray.wall_thickness), float(tray.wall_height)
+    box_type = mujoco.mjtGeom.mjGEOM_BOX
+    body.add_geom(
+        name="pile_tray_floor",
+        type=box_type,
+        pos=[cx, cy, table_z / 2.0],
+        size=[half_x + wall, half_y + wall, -table_z / 2.0],
+        friction=[friction, 0.005, 0.0001],
+        rgba=[0.22, 0.24, 0.28, 1],
+    )
+    sides = (
+        (half_x + wall / 2.0, 0.0, wall / 2.0, half_y + wall),
+        (-half_x - wall / 2.0, 0.0, wall / 2.0, half_y + wall),
+        (0.0, half_y + wall / 2.0, half_x, wall / 2.0),
+        (0.0, -half_y - wall / 2.0, half_x, wall / 2.0),
+    )
+    for index, (dx, dy, hx, hy) in enumerate(sides):
+        body.add_geom(
+            name=f"pile_tray_wall{index}",
+            type=box_type,
+            pos=[cx + dx, cy + dy, height / 2.0],
+            size=[hx, hy, height / 2.0],
+            friction=[float(tray.wall_friction), 0.005, 0.0001],
+            rgba=[0.45, 0.47, 0.52, 1],
+        )
 
 
 def box_at(
