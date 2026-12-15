@@ -845,17 +845,23 @@ class LineFlow(flow.Flow):
             turns = [k * math.pi / 2 for k in range(4)] if b.dims[0] - b.dims[1] < 1 else [0.0, math.pi]
         else:
             turns = [0.0]
-        tcp = self.grip_offset(b.dims[1])
         # 뒤집기 받침(12도 경사)에서 넘어가지 못하고 돌아온 박스와 경사에 걸쳐 넘어간 박스는 12~14도 기운다. 받침 근처에서는 20도까지 집는다.
         # Arm 1이 맞추지 못해 더미에서 바로 집어 올 때는 기운 위층 박스(PILE_MAX_TILT)도 받아들인다 (seed 1 pile3)
-        tilt_ok = PILE_MAX_TILT if phase == "Arm 1이 맞추지 못해" else (PLATE_MAX_TILT if b.center[1] < -self.cfg["belt"]["width"] / 2 + 20 else MAX_TILT)
-        span_limit = self.open_gap(b.dims[1]) - 6.0 if b.tilt > MAX_TILT and phase == "Arm 1이 맞추지 못해" else None
-        options = [g for g in self.reachable("arm2", b, self.cell.pile(), tilt_ok)
-                   if (span_limit is None or self._span_along(b, g.finger_yaw) <= span_limit)
-                   and any(arm.kin.solve_down([*xy, self.z0 + self.held_dims(name)[1] + 1], g.finger_yaw + yaw - b.yaw + t, tcp) is not None
-                           for t in turns)]
-        box_in_grip = self.grasp_box(arm, name, options, record=False)
+        def recenter_options(cur: Box) -> list:
+            t_ok = PILE_MAX_TILT if phase == "Arm 1이 맞추지 못해" else (PLATE_MAX_TILT if cur.center[1] < -self.cfg["belt"]["width"] / 2 + 20 else MAX_TILT)
+            s_lim = self.open_gap(cur.dims[1]) - 6.0 if cur.tilt > MAX_TILT and phase == "Arm 1이 맞추지 못해" else None
+            c_tcp = self.grip_offset(cur.dims[1])
+            return [g for g in self.reachable("arm2", cur, self.cell.pile(), t_ok)
+                    if (s_lim is None or self._span_along(cur, g.finger_yaw) <= s_lim)
+                    and any(arm.kin.solve_down([*xy, self.z0 + self.held_dims(name)[1] + 1], g.finger_yaw + yaw - cur.yaw + t, c_tcp) is not None
+                            for t in turns)]
+
+        options = recenter_options(b)
+        box_in_grip = self.grasp_box(arm, name, options, record=False, refresh=lambda: recenter_options(self.cell.box(name)))
         if box_in_grip is None:
+            b = self.cell.box(name)
+            tilt_ok = PILE_MAX_TILT if phase == "Arm 1이 맞추지 못해" else (PLATE_MAX_TILT if b.center[1] < -self.cfg["belt"]["width"] / 2 + 20 else MAX_TILT)
+            options = recenter_options(b)
             every = grasps(b, self.cell.pile(), self.tray, self.depth, GRIP_DEPTH, tilt_ok)
             reach = self.reachable("arm2", b, self.cell.pile(), tilt_ok)
             log("집기", f"{name} 다시 놓기 집기 후보: 전부 {len(every)}개 (손가락 {sorted({round(math.degrees(g.finger_yaw)) for g in every})}), "

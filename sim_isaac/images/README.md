@@ -1,0 +1,16 @@
+# Isaac Sim 포트폴리오 그림 목록
+
+> 모두 Isaac Sim 시뮬레이션 렌더 영상이며 실제 장비 영상이 아니다.
+
+| 파일 | 설명 | 출처 | 커밋 | 날짜 | 크기 |
+| --- | --- | --- | --- | --- | --- |
+| [flip_inside.png](flip_inside.png) | 박스를 앞뒤로 넘길 때 속 물건(공과 네모)이 쏠리는 모습 | box_motion_test.py --flip | 1fd12bf | 2026-12-11 | 464KB |
+| [line_flow.png](line_flow.png) | 일렬 배치 흐름: 더미 도착, Arm 1 줄 세우기, 손목 카메라 바코드 탐색, 굴려 뒤집기, 신상품 턴테이블 촬영, 끝 | flow_line.py | 1b3a976 | 2026-12-14 | 764KB |
+| [line_layout.png](line_layout.png) | 일렬 배치와 카메라 화면: 전체, 상부 카메라, 보조 카메라, Arm 2 손목 카메라 (턴테이블 카메라를 넣기 전) | workcell_scene.py --config workcell_line.yaml | 1b3a976 | 2026-12-14 | 727KB |
+| [overview.png](overview.png) | 작업 셀 전체 모습 (트레이 배치) | workcell_scene.py | 1b3a976 | 2026-12-14 | 373KB |
+| [stage2_bottom.png](stage2_bottom.png) | Stage 2: 든 박스의 바닥면을 검사 카메라에 보이고(왼쪽) 면을 펴서 읽음(오른쪽) | flow.py | 1b3a976 | 2026-12-14 | 462KB |
+| [line_cell_overview.jpg](line_cell_overview.jpg) | 일렬 배치 셀 전체: Arm 1(노랑), Arm 2(주황), 턴테이블, 12° 경사 뒤집기 받침, 검사 카메라 받침, 짧은 손가락 | flow_line.py 기본 더미, 턱 충돌 상자 수정 코드(8cebc2c) | 84f7481+수정 | 2026-12-15 | 49KB |
+| [line_lined_up_top.jpg](line_lined_up_top.jpg) | Arm 1이 더미를 벨트 위에 한 줄로 늘어놓은 뒤 위에서 본 모습 | flow_line.py 기본 더미, 8cebc2c | 84f7481+수정 | 2026-12-15 | 40KB |
+| [inspect_wet_stain_found.jpg](inspect_wet_stain_found.jpg) | 검사 카메라로 본 끝면에서 얼룩 파손을 찾은 결과. 빨간 곳이 등록 사진과 다른 자리(32.4%) | trials seed 8 pile1, 8cebc2c | 84f7481+수정 | 2026-12-15 | 11KB |
+| [trials_success_rate.png](trials_success_rate.png) | 무작위 더미 20개(박스 98개)에서 기대한 곳으로 간 비율: 64% → 80% → 95% → 98% (시뮬레이션) | trials.py report, PR #21의 세 코드와 8cebc2c | 4300d95+수정 | 2026-12-15 | 65KB |
+| [wet_stain_under_label.jpg](wet_stain_under_label.jpg) | 40×25mm 바코드 면에서 얼룩의 85%가 라벨 밑에 그려져 보이지 않던 문제 (A안으로 고치기 전 시험 박스) | box_model.py 텍스처, seed 10 pile2와 같은 상품·면 | 84f7481+수정 | 2026-12-15 | 82KB |
