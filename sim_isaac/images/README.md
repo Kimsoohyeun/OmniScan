@@ -12,5 +12,5 @@
 | [line_cell_overview.jpg](line_cell_overview.jpg) | 일렬 배치 셀 전체: Arm 1(노랑), Arm 2(주황), 턴테이블, 12° 경사 뒤집기 받침, 검사 카메라 받침, 짧은 손가락 | flow_line.py 기본 더미, 턱 충돌 상자 수정 코드(8cebc2c) | 84f7481+수정 | 2026-12-15 | 49KB |
 | [line_lined_up_top.jpg](line_lined_up_top.jpg) | Arm 1이 더미를 벨트 위에 한 줄로 늘어놓은 뒤 위에서 본 모습 | flow_line.py 기본 더미, 8cebc2c | 84f7481+수정 | 2026-12-15 | 40KB |
 | [inspect_wet_stain_found.jpg](inspect_wet_stain_found.jpg) | 검사 카메라로 본 끝면에서 얼룩 파손을 찾은 결과. 빨간 곳이 등록 사진과 다른 자리(32.4%) | trials seed 8 pile1, 8cebc2c | 84f7481+수정 | 2026-12-15 | 11KB |
-| [trials_success_rate.png](trials_success_rate.png) | 무작위 더미 20개(박스 98개)에서 기대한 곳으로 간 비율: 64% → 80% → 95% (시뮬레이션) | trials.py report, PR #21의 세 코드 | 84f7481+수정 | 2026-12-15 | 55KB |
+| [trials_success_rate.png](trials_success_rate.png) | 무작위 더미 20개(박스 98개)에서 기대한 곳으로 간 비율: 64% → 80% → 95% → 98% (시뮬레이션) | trials.py report, PR #21의 세 코드와 8cebc2c | 4300d95+수정 | 2026-12-15 | 65KB |
 | [wet_stain_under_label.jpg](wet_stain_under_label.jpg) | 40×25mm 바코드 면에서 얼룩의 85%가 라벨 밑에 그려져 보이지 않던 문제 (A안으로 고치기 전 시험 박스) | box_model.py 텍스처, seed 10 pile2와 같은 상품·면 | 84f7481+수정 | 2026-12-15 | 82KB |
