@@ -36,6 +36,18 @@ TILT_MIN = 5.0  # 윗면 평면이 이보다 더 기울면 기운 박스로 계�
 TILTED_MORE = 1.3  # 기운 평면에 놓인 점이 수평 띠(TOP_BAND)의 점보다 이 배수 넘게 많아야 기운 박스로 본다
 MIN_FACE = 22.0  # 기운 윗면의 짧은 변이 이보다 짧으면 (가장 작은 면 25mm) 옆면 조각으로 보고 쓰지 않는다
 
+# 놓을 자리 빈자리 확인(깊이) 문턱값 근거:
+# 상부 카메라는 벨트 위 600mm(z0=60, eye_z=660)에 있고 640x480(hfov 60도)에서 벨트면 픽셀 크기는 약 1.08mm/px다.
+# Astra S 잡음 모델은 거리 600mm에서 σ = 1.5 × (600/500)² = 2.16mm(1mm 양자화), 모서리 근처 빈 값 20%다.
+# 빈 벨트에서 벨트면보다 5mm 넘게 높은 점(양자화 후 5.5mm = 2.55σ)은 픽셀당 약 0.54~0.58% 발생한다.
+# 가장 큰 박스 발자국(long 150x40 + 사방 5mm 여유 → 약 6,800px)에서 빈 벨트 잡음 점은 평균 39개(최대 약 65개, ~1%)다.
+# 반면 분할이 못 찾은 가장 작은 박스(tiny 40x30x25 → 약 1,024px, 모서리 20%가 비어도 800px 이상)는 발자국에 15~25%만
+# 걸쳐도 150~800개 이상이 z0+5mm를 넘는다. 따라서 유효 깊이 픽셀의 3%(최소 80개) 이상이면 미검출 박스가 있는 것으로 본다.
+SLOT_DEPTH_HEIGHT = 5.0  # 벨트면보다 이만큼(mm) 넘게 높으면 물체 점으로 본다
+SLOT_DEPTH_MIN_PTS = 80  # 최소 점 개수 (작은 박스 발자국에서 잡음 오검출 차단)
+SLOT_DEPTH_FRAC = 0.03   # 발자국 유효 깊이 픽셀 대비 비율 문턱 (빈 벨트 잡음 ~0.58%의 약 5배)
+SLOT_DEPTH_MARGIN = 5.0  # 놓을 박스 발자국 사방에 더하는 여유 (mm, LINE_GAP_TIGHT=10mm의 절반)
+
 
 def camera(cfg: dict, name: str = "top") -> dict:
     """설정의 고정 카메라 (workcell_scene.line_cameras와 같은 식). 화면 가로가 hfov."""
@@ -196,6 +208,41 @@ def perceive_belt(cfg: dict, depth: np.ndarray, masks: list[np.ndarray], margin:
             found.append(r)
     classify(found, cfg)
     return found
+
+
+def slot_occupied(cam: dict, depth: np.ndarray, z0: float, center_xy, size_xy,
+                  margin: float = SLOT_DEPTH_MARGIN, exclude_mask: np.ndarray | None = None) -> tuple[bool, int, int]:
+    """놓을 자리 발자국(size_xy + 사방 margin) 안에 벨트면(z0)보다 SLOT_DEPTH_HEIGHT 넘게 높은 깊이 점이
+    문턱값 이상 있는지 확인한다 (분할이 못 찾은 박스 검출). 반환: (차지함 여부, 높은 점 수, 발자국 유효 점 수)."""
+    cx, cy = float(center_xy[0]), float(center_xy[1])
+    hx, hy = float(size_xy[0]) / 2 + margin, float(size_xy[1]) / 2 + margin
+    # 시차(parallax)를 고려해 바닥(z0)과 최대 높이(z0+80)의 8개 꼭짓점을 투영해 픽셀 ROI를 잡는다
+    corners = np.array([[cx + sx * hx, cy + sy * hy, z]
+                        for sx in (-1.0, 1.0) for sy in (-1.0, 1.0) for z in (z0, z0 + 80.0)])
+    px = project(cam, corners)
+    h, w = depth.shape[:2]
+    u0 = max(0, int(math.floor(float(px[:, 0].min()))) - 2)
+    u1 = min(w, int(math.ceil(float(px[:, 0].max()))) + 2)
+    v0 = max(0, int(math.floor(float(px[:, 1].min()))) - 2)
+    v1 = min(h, int(math.ceil(float(px[:, 1].max()))) + 2)
+    if u0 >= u1 or v0 >= v1:
+        return False, 0, 0
+    roi = np.zeros((h, w), bool)
+    roi[v0:v1, u0:u1] = True
+    if exclude_mask is not None:
+        # 옮기려는 박스 자신의 마스크와 경계(3px)는 제외한다
+        excl = cv2.dilate(exclude_mask.astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool)
+        roi &= ~excl
+    pts = to_world(cam, depth, roi)
+    if len(pts) == 0:
+        return False, 0, 0
+    in_fp = (np.abs(pts[:, 0] - cx) <= hx) & (np.abs(pts[:, 1] - cy) <= hy)
+    n_valid = int(in_fp.sum())
+    if n_valid == 0:
+        return False, 0, 0
+    n_high = int((pts[in_fp, 2] > z0 + SLOT_DEPTH_HEIGHT).sum())
+    thr = max(SLOT_DEPTH_MIN_PTS, int(SLOT_DEPTH_FRAC * n_valid))
+    return n_high >= thr, n_high, n_valid
 
 
 def perceived_box(f: dict, name: str, cfg: dict, z0: float):
