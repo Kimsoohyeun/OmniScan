@@ -182,12 +182,136 @@ def perceive(cfg: dict, depth: np.ndarray, masks: list[np.ndarray]) -> list[dict
     return found
 
 
-def yaw_error(est: float, rot: np.ndarray, top_dims) -> float:
+def perceive_belt(cfg: dict, depth: np.ndarray, masks: list[np.ndarray], margin: float = 20.0) -> list[dict]:
+    """상부 카메라에서 벨트 구역 안의 박스만 측정하고 종류·층을 분류한다 (턴테이블·트레이 위 박스는 제외)."""
+    cam = camera(cfg)
+    z0 = cfg["plane_height"]
+    belt = cfg["belt"]
+    cx, half_l, half_w = float(belt["center_x"]), belt["length"] / 2 + margin, belt["width"] / 2 + margin
+    found = []
+    for i, m in enumerate(masks):
+        r = measure(cam, depth, m, z0)
+        if r is not None and abs(float(r["xy"][0]) - cx) <= half_l and abs(float(r["xy"][1])) <= half_w:
+            r["mask_index"] = i
+            found.append(r)
+    classify(found, cfg)
+    return found
+
+
+def perceived_box(f: dict, name: str, cfg: dict, z0: float):
+    """perceive 결과 하나를 cell_logic.Box로 바꾼다 (계획에는 이 인지 값만 쓴다)."""
+    from cell_logic import Box
+
+    size = tuple(float(v) for v in cfg["box_types"][f["type"]])
+    up_idx = min((2, 1, 0), key=lambda i: abs(size[i] - float(f["height"])))
+    rem = [i for i in range(3) if i != up_idx]
+    a_idx, b_idx = (rem[0], rem[1]) if size[rem[0]] >= size[rem[1]] else (rem[1], rem[0])
+    z_dir = np.asarray(f["normal"], float)
+    z_dir = z_dir / max(float(np.linalg.norm(z_dir)), 1e-9)
+    if z_dir[2] < 0:
+        z_dir = -z_dir
+    cy, sy = math.cos(float(f["yaw"])), math.sin(float(f["yaw"]))
+    vz = -(z_dir[0] * cy + z_dir[1] * sy) / max(float(z_dir[2]), 1e-6)
+    x_dir = np.array([cy, sy, vz], float)
+    x_dir /= np.linalg.norm(x_dir)
+    y_dir = np.cross(z_dir, x_dir)
+    y_dir /= np.linalg.norm(y_dir)
+    rot = np.zeros((3, 3), float)
+    rot[:, a_idx] = x_dir
+    rot[:, b_idx] = y_dir
+    rot[:, up_idx] = z_dir
+    if np.linalg.det(rot) < 0:
+        rot[:, b_idx] = -rot[:, b_idx]
+    center = np.array([float(f["center"][0]), float(f["center"][1]), float(z0 + f["center"][2])], float)
+    return Box(name, -1, center, rot, size, "")
+
+
+def match_detections(found: list[dict], pred_masks: list[np.ndarray], gt_boxes: list, gt_masks: list[np.ndarray],
+                     iou_thr: float = 0.3, dist_thr: float = 30.0) -> tuple[list[tuple[int, int, str, float]], list[int]]:
+    """인지 결과를 정답 박스와 1:1 짝짓는다 (기록용 이름 붙이기). IoU >= iou_thr 우선, 나머지는 가운데 거리 <= dist_thr(mm).
+    반환: ([(found_idx, gt_idx, 방식, 점수)], [짝이 없는 유령 found_idx])."""
+    iou_pairs = []
+    for fi, f in enumerate(found):
+        pm = pred_masks[f["mask_index"]]
+        for gi, gm in enumerate(gt_masks):
+            inter = int(np.logical_and(pm, gm).sum())
+            if inter:
+                iou = inter / int(np.logical_or(pm, gm).sum())
+                if iou >= iou_thr:
+                    iou_pairs.append((iou, fi, gi))
+    used_f, used_g, matched = set(), set(), []
+    for iou, fi, gi in sorted(iou_pairs, reverse=True):
+        if fi not in used_f and gi not in used_g:
+            used_f.add(fi)
+            used_g.add(gi)
+            matched.append((fi, gi, "iou", float(iou)))
+    dist_pairs = []
+    for fi, f in enumerate(found):
+        if fi in used_f:
+            continue
+        xy = np.asarray(f["center"][:2], float)
+        for gi, gb in enumerate(gt_boxes):
+            if gi in used_g:
+                continue
+            d = float(np.linalg.norm(xy - np.asarray(gb.center[:2], float)))
+            if d <= dist_thr:
+                dist_pairs.append((d, fi, gi))
+    for d, fi, gi in sorted(dist_pairs):
+        if fi not in used_f and gi not in used_g:
+            used_f.add(fi)
+            used_g.add(gi)
+            matched.append((fi, gi, "dist", float(d)))
+    ghosts = [fi for fi in range(len(found)) if fi not in used_f]
+    return matched, ghosts
+
+
+def _box_top_corners(b) -> np.ndarray:
+    a, c_ax, up = b.lying
+    u = b.rot[:, a] * (b.dims[0] / 2)
+    v = b.rot[:, c_ax] * (b.dims[1] / 2)
+    n = b.rot[:, up] * (1.0 if b.rot[2, up] >= 0 else -1.0) * (b.dims[2] / 2)
+    top_c = b.center + n
+    return np.array([top_c - u - v, top_c + u - v, top_c + u + v, top_c - u + v])
+
+
+def draw_overlay(rgb: np.ndarray, cam: dict, found: list[dict], masks: list[np.ndarray], cfg: dict, z0: float,
+                 gt_boxes: list | None = None, matched_names: dict[int, str] | None = None) -> np.ndarray:
+    """상부 RGB 영상 위에 분할 마스크, 인지한 박스 윗면 사각형·종류·층을 겹쳐 그린다 (gt_boxes가 있으면 정답 사각형도 초록색으로 표시)."""
+    palette = [(255, 90, 90), (80, 180, 255), (255, 190, 50), (190, 110, 255), (70, 225, 190), (255, 130, 190)]
+    out = rgb.copy()
+    for fi, f in enumerate(found):
+        col = np.array(palette[fi % len(palette)], float)
+        m = masks[f["mask_index"]]
+        out[m] = np.clip(0.62 * out[m] + 0.38 * col, 0, 255).astype(np.uint8)
+    if gt_boxes is not None:
+        for gb in gt_boxes:
+            pts = np.round(project(cam, _box_top_corners(gb))).astype(np.int32)
+            cv2.polylines(out, [pts], True, (60, 235, 90), 1, cv2.LINE_AA)
+    for fi, f in enumerate(found):
+        col = palette[fi % len(palette)]
+        name = (matched_names or {}).get(fi, "ghost")
+        est_b = perceived_box(f, name, cfg, z0)
+        pts = np.round(project(cam, _box_top_corners(est_b))).astype(np.int32)
+        cv2.polylines(out, [pts], True, col, 2, cv2.LINE_AA)
+        c_px = np.round(project(cam, np.array([[*f["xy"], z0 + f["top_h"]]]))[0]).astype(int)
+        tag = f"{f['type']} L{f['layer']}" if name != "ghost" else f"ghost:{f['type']}"
+        tx, ty = int(np.clip(c_px[0] - 32, 4, out.shape[1] - 90)), int(np.clip(c_px[1] - 4, 14, out.shape[0] - 6))
+        cv2.putText(out, tag, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 3, cv2.LINE_AA)
+        cv2.putText(out, tag, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.42, col, 1, cv2.LINE_AA)
+    return out
+
+
+def yaw_error(est: float, rot: np.ndarray, top_dims, size=None) -> float:
     """윗면의 긴 쪽 방향 차이 (도, 180도 대칭. 정사각형 윗면은 90도 대칭)."""
     R = np.asarray(rot)
-    axes = [R[:, i] for i in range(3)]
-    horiz = [a for a in axes if abs(a[2]) < 0.7]
-    long_axis = max(horiz, key=lambda a: np.hypot(a[0], a[1])) if horiz else axes[0]
+    if size is not None:
+        up = int(np.argmax(np.abs(R[2, :])))
+        a, b = (i for i in range(3) if i != up)
+        long_axis = R[:, a] if size[a] >= size[b] else R[:, b]
+    else:
+        axes = [R[:, i] for i in range(3)]
+        horiz = [a for a in axes if abs(a[2]) < 0.7]
+        long_axis = max(horiz, key=lambda a: np.hypot(a[0], a[1])) if horiz else axes[0]
     gt = math.atan2(long_axis[1], long_axis[0])
     period = math.pi / 2 if abs(top_dims[0] - top_dims[1]) < 3 else math.pi
     d = (est - gt) % period
@@ -241,7 +365,7 @@ def evaluate(cfg: dict, folders: list[Path], model=None, noise: bool = True, lim
             for i, j, _ in pairs:
                 f, b = found[i], scene["boxes"][j]
                 stats["pos"].append(float(np.linalg.norm(f["center"][:2] - np.array(b["center"][:2]))))
-                stats["yaw"].append(yaw_error(f["yaw"], b["rot"], gt_top_dims(b)))
+                stats["yaw"].append(yaw_error(f["yaw"], b["rot"], gt_top_dims(b), b["size"]))
                 gt_layer = int(b["height"] > max(b["size"]) / 2 + 8)
                 stats["layer_ok"] += f["layer"] == gt_layer
                 stats["type_ok"] += f["type"] == b["type"]

@@ -47,9 +47,10 @@ parser = argparse.ArgumentParser()
 parser.add_argument("--boxes", type=int, default=99, help="이 개수만큼 집으면 멈춘다")
 parser.add_argument("--no-record", action="store_true", help="학습 데이터를 저장하지 않는다")
 parser.add_argument("--config", default="workcell.yaml", help="작업 셀 설정. 일렬 배치는 flow_line.py로 실행한다")
+parser.add_argument("--out", default="", help="결과 폴더 (비우면 설정 이름으로 정한다)")
 args, _ = parser.parse_known_args()
 
-OUT = ws.OUT / ("flow" if args.config == "workcell.yaml" else "flow_" + Path(args.config).stem.removeprefix("workcell_"))
+OUT = Path(args.out) if args.out else ws.OUT / ("flow" if args.config == "workcell.yaml" else "flow_" + Path(args.config).stem.removeprefix("workcell_"))
 KNOWN = (0, 1, 2)  # DB에 등록된 상품 (설정에 products 표가 없을 때)
 FIXED_GAP = 6.0  # 내려갈 때 고정 손가락과 박스 면 사이
 OPEN_GAP = 56.0  # 내려갈 때 두 손가락 사이
@@ -439,13 +440,15 @@ class Flow:
         self.holds: list[dict] = []
         self.backgrounds: list[dict] = []
         self.slot_bg: np.ndarray | None = None
+        self._plan_boxes: list[Box] | None = None  # Stage 1 인지 계획 중일 때만 채운다 (gt와 Arm 2/Stage 3에서는 None)
+        self._plan_box: dict[str, Box] = {}
 
     # -- 집기와 놓기 --
     def held_dims(self, name: str) -> tuple[float, float]:
         """든 박스의 (두 손가락 사이 폭, 박스 바닥에서 잡는 점까지). 아직 들지 않았으면 지금 놓인 자세로 계산한다."""
         if name in self.held:
             return self.held[name]
-        b = self.cell.box(name)
+        b = self._plan_box[name] if name in self._plan_box else self.cell.box(name)
         return float(b.dims[1]), float(b.dims[2] - grip_depth(b, self.depth) + GRIP_DEPTH)
 
     def grip_offset(self, width: float, depth: float = GRIP_DEPTH) -> np.ndarray:
@@ -470,11 +473,11 @@ class Flow:
         refresh: 실패한 뒤 박스 자세를 다시 보고 집기 후보를 새로 내는 함수. 내려가다 막히면 닫지 않고 다음 후보로 간다.
         """
         self.let_go(name)
-        width = self.held_dims(name)[0]  # 지금 놓인 자세에서 수평으로 짧은 쪽 (박스의 폭 축이 아닐 수 있다)
-        tcp_open, tcp_hold = self.grip_offset(width + 2 * FIXED_GAP), self.grip_offset(width)
         tried: set = set()
         options = list(options)
         for attempt in range(4):
+            width = self.held_dims(name)[0]  # 지금 놓인 자세에서 수평으로 짧은 쪽 (박스의 폭 축이 아닐 수 있다)
+            tcp_open, tcp_hold = self.grip_offset(width + 2 * FIXED_GAP), self.grip_offset(width)
             options = [o for o in options if (o.shift, round(o.finger_yaw, 1)) not in tried]
             g = next((o for o in options if all(arm.kin.solve_down(p, o.finger_yaw, tcp) is not None for p, tcp in (
                 (o.point + [0, 0, 60], tcp_open), (o.point, tcp_open), (o.point + [0, 0, 30], tcp_hold)))), None)
@@ -517,8 +520,15 @@ class Flow:
                 self.episodes += 1
             if ok:
                 self.stats["picks"] += 1
-                self.held[name] = (width, float(at[2] - bottom_before))
-                box_in_grip = self.measure_grip(arm, name)
+                if name in self._plan_box:
+                    b_est = self._plan_box[name]
+                    self.held[name] = (width, float(at[2] - b_est.bottom))
+                    q_at = arm.kin.solve_down(at, g.finger_yaw, tcp_hold)
+                    t_box = np.block([[b_est.rot, b_est.center[:, None]], [np.zeros((1, 3)), np.ones((1, 1))]])
+                    box_in_grip = np.linalg.inv(arm.kin.grip(q_at, tcp_hold)) @ t_box
+                else:
+                    self.held[name] = (width, float(at[2] - bottom_before))
+                    box_in_grip = self.measure_grip(arm, name)
                 log("쥠", f"{name}을 잡은 자세: 잡는 점에서 박스 가운데까지 {np.round(box_in_grip[:3, 3], 1).tolist()}mm, "
                          f"박스가 기운 각 {math.degrees(math.acos(np.clip(box_in_grip[2, 2], -1, 1))):.1f}도", box=name)
                 return box_in_grip
@@ -595,7 +605,7 @@ class Flow:
               turns=None) -> None:
         """든 박스를 center_xy에 길이 방향 yaw로 내려놓고 팔을 뺀다. turns: 받아들이는 추가 회전 (기본은 180도, 끝면으로 선 박스는 90도마다)."""
         tcp = self.tcp_of(name)
-        box = self.cell.box(name)
+        box = self._plan_box[name] if name in self._plan_box else self.cell.box(name)
         if turns is None:
             turns = [k * math.pi / 2 for k in range(4)] if box.dims[0] - box.dims[1] < 1 else (0.0, math.pi)
         axis = box.lying[0]  # 지금 자세에서 수평으로 긴 쪽 (끝면으로 선 박스는 박스의 x축이 아니다)
@@ -621,7 +631,7 @@ class Flow:
             try:
                 arm.move(solve(lift), 0.6)
                 arm.through(solve, arc_points(arm.kin, lift, above), 120)
-                if self.check_hold(arm, name, box_in_grip, "놓기 직전") > 2:
+                if name not in self._plan_box and self.check_hold(arm, name, box_in_grip, "놓기 직전") > 2:
                     # 옮기는 동안 손 안에서 밀렸다: 다시 잰 자세로 놓을 자리와 손가락 방향을 고친다
                     now = self.measure_grip(arm, name)
                     held_now = math.atan2(now[1, axis], now[0, axis])
