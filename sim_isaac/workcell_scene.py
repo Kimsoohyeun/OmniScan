@@ -49,7 +49,7 @@ sys.path.insert(0, str(HERE))
 from arms import add_arm, ensure_usd
 from config import load_config
 from box_model import Content, box_mass_properties, box_mesh, content_inertia, make_atlas, sample_content
-from so101 import GRIP_DEPTH, So101, wrist_camera_mount
+from so101 import GRIP_DEPTH, So101, finger_spec, wrist_camera_mount
 
 OUT = HERE / "out"
 PHYSICS_HZ = 480  # 240보다 박스 안에서 속 물건이 떨리는 폭이 대체로 작았다
@@ -129,9 +129,10 @@ class Scene:
             self._bind_friction(c.GetPrim())
 
     def box(self, path: str, product: int, center_mm, yaw: float, barcode: str, content: Content | None,
-            loose: bool = False, xray: bool = False, size=None) -> str:
+            loose: bool = False, xray: bool = False, size=None, damage: str | None = None, damage_face: str | None = None) -> str:
         """박스 하나. loose면 속이 빈 껍데기와 속 물건을 따로 만들어 속에서 실제로 움직이게 한다.
-        size를 주면 설정의 박스 크기 대신 쓰고, 빈 박스 무게는 겉넓이에 비례해 바꾼다."""
+        size를 주면 설정의 박스 크기 대신 쓰고, 빈 박스 무게는 겉넓이에 비례해 바꾼다.
+        damage를 주면 damage_face에 겉면 파손(찢김, 눌림, 얼룩)을 그린다. 모양은 그대로다 (겉면만)."""
         b = self.cfg["box"]
         size = list(size or b["size"])
         shell = b["shell_mass"] * surface_area(size) / surface_area(b["size"])
@@ -142,7 +143,7 @@ class Scene:
         if xray:
             self._box_edges(path, size)
         else:
-            self._box_surface(path, product, barcode, size)
+            self._box_surface(path, product, barcode, size, damage, damage_face)
 
         if loose and content:
             self._shell_colliders(path, size)
@@ -201,9 +202,10 @@ class Scene:
         if content.shape == "ball":
             PhysxSchema.PhysxRigidBodyAPI(prim).CreateAngularDampingAttr(self.cfg["content"]["ball_damping"])
 
-    def _box_surface(self, path: str, product: int, barcode: str, size) -> None:
-        atlas, uv = make_atlas(product, size, barcode)
-        tex = OUT / "textures" / f"product{product}_{barcode}_{size[0]:.0f}x{size[1]:.0f}x{size[2]:.0f}.png"
+    def _box_surface(self, path: str, product: int, barcode: str, size, damage: str | None = None, damage_face: str | None = None) -> None:
+        atlas, uv = make_atlas(product, size, barcode, damage, damage_face)
+        hurt = f"_{damage}_{damage_face}" if damage else ""
+        tex = OUT / "textures" / f"product{product}_{barcode}_{size[0]:.0f}x{size[1]:.0f}x{size[2]:.0f}{hurt}.png"
         tex.parent.mkdir(parents=True, exist_ok=True)
         # 다른 실행이 같은 파일을 읽는 중일 수 있어, 임시 파일에 쓴 뒤 한 번에 바꾼다 (두 흐름을 동시에 돌릴 때 반쯤 쓴 텍스처를 읽었다)
         tmp = tex.with_name(f"{tex.stem}.{os.getpid()}.tmp.png")
@@ -320,8 +322,17 @@ def box_size(cfg: dict, entry: dict) -> list[float]:
     return list(cfg["box_types"][entry["type"]]) if entry.get("type") else list(cfg["box"]["size"])
 
 
+def product_size(cfg: dict, product: int) -> list[float]:
+    """상품의 박스 크기 (상품마다 하나). products 표가 있으면 거기서, 없으면 더미에 나온 크기, 그것도 없으면 box.size."""
+    table = cfg.get("products") or {}
+    if product in table:
+        return list(cfg["box_types"][table[product]["type"]])
+    return next((box_size(cfg, b) for b in cfg.get("pile", []) if b["product"] == product), list(cfg["box"]["size"]))
+
+
 def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[str]]:
-    arm_usd = {name: ensure_usd(OUT, name) for name in ("arm1", "arm2")}  # 변환기가 장면을 바꾸므로 먼저 끝낸다
+    trim, thickness = finger_spec(cfg)
+    arm_usd = {name: ensure_usd(OUT, name, trim=trim, thickness=thickness) for name in ("arm1", "arm2")}  # 변환기가 장면을 바꾸므로 먼저 끝낸다
     s = Scene(cfg)
     z0, box_h = cfg["plane_height"], cfg["box"]["size"][2]
     gray, dark, blue = (0.75, 0.75, 0.73), (0.12, 0.12, 0.13), (0.25, 0.4, 0.6)
@@ -352,21 +363,30 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
 
     links = {}
     for name, usd in arm_usd.items():
-        arm = So101(cfg[name]["axis_xy"], cfg[name]["facing"], z0 + cfg["arm_riser"])
+        arm = So101(cfg[name]["axis_xy"], cfg[name]["facing"], z0 + cfg["arm_riser"], finger_trim=trim)
         back = arm.base[:3, :3] @ np.array([21.0, 0, 0]) + arm.base[:3, 3]  # 바닥판의 가운데
         height = z0 + cfg["arm_riser"]
         s.block(f"/World/Riser/{name}", (back[0], back[1], height / 2), (112, 90, height), gray)
         links[name] = add_arm(s.stage, usd, f"/World/{name}", arm, s.friction, s.pad_friction, cfg[name]["park_pan"],
-                              cfg[name].get("pusher"), cfg["grasp"].get("jaw_wedge"))
+                              cfg[name].get("pusher"), cfg["grasp"].get("jaw_wedge"), trim=trim, thickness=thickness)
     if cfg.get("flip_plate"):  # 뒤집기 받침: 벨트와 같은 높이의 고정 판
         fp = cfg["flip_plate"]
         s.block("/World/FlipPlate", (*fp["center_xy"], z0 / 2), (*fp["size"], z0), (0.55, 0.57, 0.6))
+        if fp.get("incline"):  # 그 위에 얹은 경사판: 벨트 쪽 가장자리는 벨트와 같은 높이, 먼 쪽으로 갈수록 높다
+            beta = math.radians(fp["incline"])
+            edge, far = -cfg["belt"]["width"] / 2, fp["center_xy"][1] - fp["size"][1] / 2
+            run, thick = edge - far, 10.0
+            normal = np.array([0.0, math.sin(beta), math.cos(beta)])
+            top_mid = np.array([fp["center_xy"][0], (edge + far) / 2, z0 + run / 2 * math.tan(beta)])
+            slope = s.block("/World/FlipPlateSlope", tuple(top_mid - normal * thick / 2), (fp["size"][0], run / math.cos(beta), thick),
+                            (0.55, 0.57, 0.6))
+            UsdGeom.XformCommonAPI(slope).SetRotate((-fp["incline"], 0, 0))
 
     tt = cfg["turntable"]
     tx, ty = tt["center_xy"]
     stand = tt["diameter"] + 10
     s.block("/World/TurntableStand", (tx, ty, z0 / 2 - tt["height"] / 2), (stand, stand, z0 - tt["height"]), gray)
-    s.cylinder("/World/Turntable", (tx, ty, z0 - tt["height"] / 2), tt["diameter"] / 2, tt["height"], (0.95, 0.95, 0.95))
+    s.cylinder("/World/Turntable", (tx, ty, z0 - tt["height"] / 2), tt["diameter"] / 2, tt["height"], tuple(tt.get("color", (0.95, 0.95, 0.95))))
 
     motion = cfg["content"]["motion"]
     if motion not in ("fixed", "loose"):
@@ -376,13 +396,17 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
     sx, sy = cfg["scan_slot_xy"]
     px, py = cfg.get("pile_zone_xy", (0, 0))  # 더미 배치의 기준점. 트레이 배치에서는 트레이 중심
     z_rest = z0 + box_h / 2 + 1
-    placed = [(f"pile{i}", b, (b["xy"][0] + px, b["xy"][1] + py, z_rest + b["layer"] * box_h)) for i, b in enumerate(cfg["pile"])]
+    # z가 있으면 그 높이(벨트 윗면에서 박스 아랫면까지)에, 없으면 층 번호에 기본 박스 높이를 곱한 높이에 놓는다
+    placed = [(f"pile{i}", b, (b["xy"][0] + px, b["xy"][1] + py,
+                              z0 + b["z"] + box_size(cfg, b)[2] / 2 + 1 if "z" in b else z_rest + b["layer"] * box_h))
+              for i, b in enumerate(cfg["pile"])]
     placed += [(name, b, (*xy, z_rest)) for name, b, xy in (("slot", sb, (sx, sy)), ("table", tb, (tx, ty))) if b]
     boxes = []
     for name, b, center in placed:
         size = box_size(cfg, b)
         content = sample_content(rng, dict(cfg["box"], size=size), cfg["content"])
-        boxes.append(s.box(f"/World/Boxes/{name}", b["product"], center, b["yaw"], b["barcode"], content, motion == "loose", args.xray, size))
+        boxes.append(s.box(f"/World/Boxes/{name}", b["product"], center, b["yaw"], b["barcode"], content, motion == "loose", args.xray, size,
+                           b.get("damage"), b.get("damage_face")))
         shape = "공" if content.shape == "ball" else "네모"
         size = "x".join(f"{v:.0f}" for v in content.size_mm[: 1 if content.shape == "ball" else 3])
         print(f"[내용물] {name}: {shape} {size}mm {content.mass_g:.0f}g ({motion})", flush=True)
@@ -430,6 +454,8 @@ def line_cameras(s: Scene, cfg: dict, links: dict) -> dict[str, tuple[str, list]
         cams[name] = (s.camera(name, eye, target, c["hfov"], c["resolution"], tuple(c.get("up", (0, 0, 1)))), c["resolution"])
         if "mount_xy" in c:
             camera_mount(s, name, eye, (target - eye) / np.linalg.norm(target - eye), c["mount_xy"])
+        elif "plate_size" in c:
+            inspect_stand(s, name, eye, c, z0)
     v = cfg["view"]
     eye, target = np.array(v["eye"], float) + [0, 0, z0], np.array(v["target"], float) + [0, 0, z0]
     cams["overview"] = (s.camera("overview", eye, target, 50, (1280, 720)), [1280, 720])
@@ -437,6 +463,11 @@ def line_cameras(s: Scene, cfg: dict, links: dict) -> dict[str, tuple[str, list]
         eye, target = np.array(m["eye"], float) + [0, 0, z0], np.array(m["target"], float) + [0, 0, z0]
         cams[f"movie_{name}"] = (s.camera(f"movie_{name}", eye, target, m["hfov"], (1280, 720)), [1280, 720])
     return cams
+
+
+def _no_shadow(prim) -> None:
+    """직사광 그림자가 박스 면에 걸려 파손 검사를 오판하게 만들지 않도록 그림자를 끈다 (팔과 같은 확산 조명 가정)."""
+    UsdGeom.PrimvarsAPI(prim).CreatePrimvar("doNotCastShadows", Sdf.ValueTypeNames.Bool).Set(True)
 
 
 def wrist_body(s: Scene, link: str, eye: np.ndarray, target: np.ndarray) -> None:
@@ -447,10 +478,12 @@ def wrist_body(s: Scene, link: str, eye: np.ndarray, target: np.ndarray) -> None
     tilt = math.degrees(math.atan2(look[1], -look[2]))  # 링크 x축 둘레로 기운 각
     cube = s.block(f"{link}/wrist_cam_body", body, (32, 32, 16), (0.08, 0.08, 0.09), collide=False)
     UsdGeom.XformCommonAPI(cube).SetRotate((tilt, 0, 0))
+    _no_shadow(cube.GetPrim())
     mount = wrist_camera_mount()
     if mount is None:
-        s.block(f"{link}/wrist_cam_bracket", (body[0], (body[1] + 22) / 2, body[2] - 10), (24, max(4.0, body[1] - 22), 4),
-                (0.95, 0.35, 0.1), collide=False)
+        br = s.block(f"{link}/wrist_cam_bracket", (body[0], (body[1] + 22) / 2, body[2] - 10), (24, max(4.0, body[1] - 22), 4),
+                     (0.95, 0.35, 0.1), collide=False)
+        _no_shadow(br.GetPrim())
         return
     mesh = UsdGeom.Mesh.Define(s.stage, f"{link}/wrist_cam_mount")
     pts = mount.reshape(-1, 3) / 1000
@@ -459,6 +492,7 @@ def wrist_body(s: Scene, link: str, eye: np.ndarray, target: np.ndarray) -> None
     mesh.CreateFaceVertexIndicesAttr(list(range(len(pts))))
     mesh.CreateSubdivisionSchemeAttr("none")
     mesh.CreateDisplayColorAttr([Gf.Vec3f(0.95, 0.35, 0.1)])
+    _no_shadow(mesh.GetPrim())
 
 
 def camera_mount(s: Scene, name: str, eye: np.ndarray, look: np.ndarray, mount_xy) -> None:
@@ -467,15 +501,53 @@ def camera_mount(s: Scene, name: str, eye: np.ndarray, look: np.ndarray, mount_x
     size = (165, 40, 30) if name == "top" else (32, 32, 28)  # Astra S는 가로로 긴 몸체
     body = eye - look * (size[2] / 2 + 12)  # 렌즈가 몸체 앞면에 오게, 카메라가 몸체 안에 갇히지 않게 뒤로 뺀다
     yaw = 0.0 if name == "top" else math.degrees(math.atan2(look[1], look[0])) + 90
-    s.block(f"/World/Mounts/{name}_body", body, size, black, yaw=yaw, collide=False)
+    _no_shadow(s.block(f"/World/Mounts/{name}_body", body, size, black, yaw=yaw, collide=False).GetPrim())
     mx, my = mount_xy
     top = body[2] + 25
-    s.block(f"/World/Mounts/{name}_post", (mx, my, top / 2), (20, 20, top), alu, collide=False)
+    _no_shadow(s.block(f"/World/Mounts/{name}_post", (mx, my, top / 2), (20, 20, top), alu, collide=False).GetPrim())
     reach = np.array([body[0] - mx, body[1] - my])
     length = float(np.linalg.norm(reach))
     if length > 1:
         mid = (mx + reach[0] / 2, my + reach[1] / 2, top - 10)
-        s.block(f"/World/Mounts/{name}_arm", mid, (length + 20, 20, 20), alu, yaw=math.degrees(math.atan2(reach[1], reach[0])), collide=False)
+        _no_shadow(s.block(f"/World/Mounts/{name}_arm", mid, (length + 20, 20, 20), alu,
+                           yaw=math.degrees(math.atan2(reach[1], reach[0])), collide=False).GetPrim())
+
+
+def inspect_stand(s: Scene, name: str, eye: np.ndarray, c: dict, z0: float) -> None:
+    """위를 보는 고정 검사 카메라의 3D 프린팅 받침, 투명 아크릴 보호판, 상향 보조 조명."""
+    px, py, pt = map(float, c["plate_size"])
+    plate_top = z0 + float(c.get("plate_z", 0.0))
+    wall, dark = 4.0, (0.2, 0.21, 0.23)
+    # 카메라 몸체 (렌즈가 윗면 eye에 오도록 아래로)
+    body = s.block(f"/World/Mounts/{name}_body", (eye[0], eye[1], max(8.0, eye[2] - 8.0)), (32, 32, 16), (0.08, 0.08, 0.09), collide=False)
+    UsdGeom.PrimvarsAPI(body.GetPrim()).CreatePrimvar("doNotCastShadows", Sdf.ValueTypeNames.Bool).Set(True)
+    # 3D 프린팅 속 빈 받침 (네 벽). 상향 조명에 모서리 그림자가 생기지 않게 그림자는 드리우지 않는다 (실물은 아크릴 테두리 링 조명)
+    wh = max(4.0, plate_top - pt)
+    for k, (dx, dy, sx, sy) in enumerate([
+        (0, py / 2 - wall / 2, px, wall), (0, -py / 2 + wall / 2, px, wall),
+        (px / 2 - wall / 2, 0, wall, py - 2 * wall), (-px / 2 + wall / 2, 0, wall, py - 2 * wall),
+    ]):
+        w = s.block(f"/World/Mounts/{name}_wall{k}", (eye[0] + dx, eye[1] + dy, wh / 2), (sx, sy, wh), dark, collide=True)
+        UsdGeom.PrimvarsAPI(w.GetPrim()).CreatePrimvar("doNotCastShadows", Sdf.ValueTypeNames.Bool).Set(True)
+    # 투명 아크릴 보호판 (저반사 코팅 광학 아크릴 가정: ior 1.0으로 아랫면 거울 반사로 카메라 몸체가 비치는 현상을 막는다)
+    plate = s.block(f"/World/Mounts/{name}_acrylic", (eye[0], eye[1], plate_top - pt / 2), (px, py, pt), (0.85, 0.92, 1.0), collide=True)
+    UsdGeom.PrimvarsAPI(plate.GetPrim()).CreatePrimvar("doNotCastShadows", Sdf.ValueTypeNames.Bool).Set(True)
+    mat_path = f"/World/Materials/{name}_acrylic"
+    mat = UsdShade.Material.Define(s.stage, mat_path)
+    surf = UsdShade.Shader.Define(s.stage, f"{mat_path}/surface")
+    surf.CreateIdAttr("UsdPreviewSurface")
+    surf.CreateInput("diffuseColor", Sdf.ValueTypeNames.Color3f).Set(Gf.Vec3f(0.15, 0.22, 0.3))
+    surf.CreateInput("opacity", Sdf.ValueTypeNames.Float).Set(0.03)
+    surf.CreateInput("roughness", Sdf.ValueTypeNames.Float).Set(0.2)
+    surf.CreateInput("ior", Sdf.ValueTypeNames.Float).Set(1.0)
+    mat.CreateSurfaceOutput().ConnectToSource(surf.CreateOutput("surface", Sdf.ValueTypeNames.Token))
+    UsdShade.MaterialBindingAPI.Apply(plate.GetPrim()).Bind(mat)
+    # 아래를 보는 바닥면·끝면을 고르게 비추는 상향 조명 (렌즈 뒤쪽에 두어 카메라 화면에 직접 비치지 않게)
+    light = UsdLux.DiskLight.Define(s.stage, f"/World/Mounts/{name}_light")
+    light.CreateRadiusAttr(0.08)
+    light.CreateIntensityAttr(1500)
+    UsdGeom.XformCommonAPI(light).SetTranslate(mm(eye[0], eye[1], eye[2] - 2.0))
+    UsdGeom.XformCommonAPI(light).SetRotate((180, 0, 0))  # 기본 DiskLight는 -z를 향하므로 뒤집어 +z(위)를 비춘다
 
 
 def print_reach(cfg: dict) -> None:
@@ -485,8 +557,9 @@ def print_reach(cfg: dict) -> None:
     isolation = {f"격리 {t['name']}": t["xy"] for t in cfg["isolation"]["trays"]}
     _, width, height = cfg["box"]["size"]
     low = cfg["plane_height"] + height - cfg["grasp"]["depth"] + GRIP_DEPTH  # 바닥에 놓인 박스를 잡는 높이
+    trim, _ = finger_spec(cfg)
     for name, targets in (("arm1", common if cfg.get("tray") else common | isolation), ("arm2", common | isolation)):
-        arm = So101(cfg[name]["axis_xy"], cfg[name]["facing"], cfg["plane_height"] + cfg["arm_riser"])
+        arm = So101(cfg[name]["axis_xy"], cfg[name]["facing"], cfg["plane_height"] + cfg["arm_riser"], finger_trim=trim)
         for place, (x, y) in targets.items():
             lifts = [up for up in range(0, 200, 2)
                      if any(arm.solve_down((x, y, low + up), yaw, width) is not None for yaw in (0, math.pi / 2, math.pi, -math.pi / 2))]

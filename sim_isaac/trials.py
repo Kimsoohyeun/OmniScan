@@ -1,0 +1,377 @@
+"""여러 무작위 더미로 일렬 배치 흐름을 되풀이해 성공률을 낸다. Isaac Sim은 실행마다 따로 띄운다 (python 하나에 장면 하나).
+
+실행: python sim_isaac/trials.py make --seeds 0-19         (더미 설정만 만든다: out/trials/workcell_trial_XX.yaml)
+      python sim_isaac/trials.py run --seeds 0-19 --jobs 2  (만들고 돌린다. 한 번에 약 20~40분, 두 개씩 동시에)
+      python sim_isaac/trials.py report --seeds 0-19        (끝난 실행의 결과를 모아 out/trials/report.md와 report.json으로)
+
+더미 만들기
+  - 박스 4~6개. 상품은 products 표에서 고르고 (DB 상품이 많게, 신상품은 실행마다 0~2개), 상품마다 박스 크기는 정해져 있다
+  - 바코드 면은 윗면, 바닥면, 긴 옆면 둘, 끝면 둘 중에서 고르고 (끝면은 드물게), 8%는 바코드를 가린다 (none)
+  - DB 상품의 20%는 겉면 파손(찢김, 눌림, 얼룩)이 있다. 70%는 바코드 면에, 30%는 다른 면에 둔다
+  - 1층은 Arm 1 앞 더미 자리(벨트 시작 쪽)에 겹치지 않게 흩고, 1~2개를 그 위에 얹는다 (2층)
+
+정답 (기대하는 마지막 처리)
+  DB 상품, 파손 없음 → normal (벨트 끝으로)      바코드를 가린 DB 상품 → barcode_damage 트레이
+  DB 상품, 파손 있음 → item_damage 트레이          바코드를 가린 신상품 → hold (판단 보류 트레이)
+  신상품 → 등록한 뒤 다시 올려 normal              끝면 바코드 → 턴테이블에서 읽어 정정한 뒤 다시 올려 normal
+  긴 박스(150mm)가 예외면 → 사람 호출 (턴테이블에 들어가지 않는다)
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+import yaml
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+from box_model import FACES, barcode_scale, face_size_mm  # noqa: E402
+from config import load_config  # noqa: E402
+
+OUT = HERE / "out" / "trials"
+FACE_WEIGHTS = {"top": 0.3, "bottom": 0.16, "side": 0.2, "side2": 0.2, "front": 0.07, "back": 0.07}
+DAMAGES = ("torn", "crushed", "wet")
+
+
+def corners(xy, size, yaw_deg) -> np.ndarray:
+    a = math.radians(yaw_deg)
+    u, v = np.array([math.cos(a), math.sin(a)]), np.array([-math.sin(a), math.cos(a)])
+    return np.array([xy + u * x * size[0] / 2 + v * y * size[1] / 2 for x, y in ((-1, -1), (1, -1), (1, 1), (-1, 1))])
+
+
+def overlap(p: np.ndarray, q: np.ndarray, margin: float = 0.0) -> bool:
+    for poly in (p, q):
+        for i in range(4):
+            e = poly[(i + 1) % 4] - poly[i]
+            n = np.array([-e[1], e[0]]) / np.linalg.norm(e)
+            a, b = p @ n, q @ n
+            if a.max() + margin <= b.min() or b.max() + margin <= a.min():
+                return False
+    return True
+
+
+def make_pile(seed: int, cfg: dict) -> list[dict]:
+    """자리가 모자라면 같은 상품 구성으로 놓는 자리만 다시 뽑는다."""
+    rng = np.random.default_rng(1000 + seed)
+    for _ in range(100):
+        try:
+            return _make_pile(rng, seed, cfg)
+        except RuntimeError:
+            continue
+    raise RuntimeError(f"seed {seed}: 더미를 만들지 못했다")
+
+
+def _make_pile(rng: np.random.Generator, seed: int, cfg: dict) -> list[dict]:
+    products = cfg["products"]
+    known = [p for p, v in products.items() if v["db"]]
+    new = [p for p, v in products.items() if not v["db"]]
+    n = int(rng.integers(4, 7))
+    n_new = int(rng.choice([0, 1, 1, 2]))
+    chosen = list(rng.choice(new, size=min(n_new, len(new)), replace=False)) + list(rng.choice(known, size=n - min(n_new, len(new))))
+    rng.shuffle(chosen)
+    half_w = cfg["belt"]["width"] / 2
+    entries, layer0 = [], []
+    for product in chosen:
+        product = int(product)
+        kind = products[product]["type"]
+        size = cfg["box_types"][kind]
+        faces = [f for f in FACES if barcode_scale(*face_size_mm(f, size)) is not None]
+        w = np.array([FACE_WEIGHTS[f] for f in faces])
+        barcode = "none" if rng.random() < 0.08 else str(rng.choice(faces, p=w / w.sum()))
+        entry = {"type": kind, "product": product, "barcode": barcode}
+        if product in known and barcode != "none" and rng.random() < 0.2:
+            entry["damage"] = str(rng.choice(DAMAGES))
+            entry["damage_face"] = barcode if rng.random() < 0.7 else str(rng.choice([f for f in FACES if f != barcode]))
+        entries.append(entry)
+    # 2층에 올릴 박스: 긴 박스는 빼고 1~2개 (박스가 4개면 1개)
+    upper = [i for i, e in enumerate(entries) if e["type"] != "long"]
+    rng.shuffle(upper)
+    upper = set(upper[: int(rng.integers(1, 3)) if n > 4 else 1])
+    for i, e in enumerate(entries):
+        if i in upper:
+            continue
+        size = cfg["box_types"][e["type"]]
+        for _ in range(500):
+            yaw = float(rng.uniform(-90, 90))
+            xy = np.array([rng.uniform(-70, 80), rng.uniform(-45, 45)])
+            poly = corners(xy, size, yaw)
+            if np.abs(poly[:, 1]).max() > half_w - 8 or poly[:, 0].min() < -95:  # 벨트 폭 안, 벨트 시작(-100)보다 안쪽
+                continue
+            if not any(overlap(poly, q, 2.0) for q, _ in layer0):
+                break
+        else:
+            raise RuntimeError(f"seed {seed}: 1층에 {e}을 놓을 자리가 없다")
+        e.update(xy=[round(float(xy[0]), 1), round(float(xy[1]), 1)], yaw=round(yaw, 1), layer=0, z=0)
+        layer0.append((poly, size[2]))
+    layer1 = []
+    for i in sorted(upper):
+        e = entries[i]
+        size = cfg["box_types"][e["type"]]
+        for _ in range(500):
+            base_poly, _ = layer0[int(rng.integers(len(layer0)))]
+            center = base_poly.mean(axis=0) + rng.uniform(-15, 15, 2)
+            yaw = float(rng.uniform(-90, 90))
+            poly = corners(center, size, yaw)
+            under = [(q, h) for q, h in layer0 if overlap(poly, q)]
+            if np.abs(poly[:, 1]).max() > half_w - 4 or any(overlap(poly, q, 2.0) for q in layer1):
+                continue
+            # 무게중심 아래에 받치는 박스가 있어야 한다 (가운데 점이 받침 다각형 안)
+            if not any(overlap(corners(center, (6, 6), 0), q) for q, _ in under):
+                continue
+            break
+        else:
+            raise RuntimeError(f"seed {seed}: 2층에 {e}을 올릴 자리가 없다")
+        e.update(xy=[round(float(center[0]), 1), round(float(center[1]), 1)], yaw=round(yaw, 1), layer=1,
+                 z=max(h for _, h in under))
+        layer1.append(poly)
+    return entries
+
+
+def write_config(seed: int) -> Path:
+    cfg = load_config("workcell_line.yaml")
+    pile = make_pile(seed, cfg)
+    OUT.mkdir(parents=True, exist_ok=True)
+    path = OUT / f"workcell_trial_{seed:02d}.yaml"
+    body = {"base": "workcell_line.yaml", "pile": pile}
+    path.write_text(f"# trials.py가 만든 무작위 더미 (seed {seed})\n" + yaml.safe_dump(body, allow_unicode=True, sort_keys=False),
+                    encoding="utf-8")
+    return path
+
+
+def seeds_of(text: str) -> list[int]:
+    out = []
+    for part in text.split(","):
+        a, _, b = part.partition("-")
+        out += list(range(int(a), int(b or a) + 1))
+    return out
+
+
+def out_dir(seed: int) -> Path:
+    return HERE / "out" / f"flow_trial_{seed:02d}"
+
+
+def run(seeds: list[int], jobs: int) -> None:
+    python = sys.executable
+    queue = list(seeds)
+    running: dict[int, tuple[subprocess.Popen, float]] = {}
+    while queue or running:
+        while queue and len(running) < jobs:
+            seed = queue.pop(0)
+            cfg = write_config(seed)
+            log = OUT / f"trial_{seed:02d}.log"
+            cmd = [python, str(HERE / "flow_line.py"), "--config", str(cfg.relative_to(HERE)), "--no-movie"]
+            running[seed] = (subprocess.Popen(cmd, stdout=log.open("w"), stderr=subprocess.STDOUT, cwd=OUT), time.time())
+            print(f"[시작] seed {seed}", flush=True)
+            time.sleep(60)  # 두 실행이 한꺼번에 장면을 만들면 시작이 느려진다
+        for seed, (proc, t0) in list(running.items()):
+            if proc.poll() is not None:
+                print(f"[끝] seed {seed}: {(time.time() - t0) / 60:.1f}분, 종료 코드 {proc.returncode}", flush=True)
+                del running[seed]
+        time.sleep(10)
+
+
+def expected(entry: dict, known: set) -> str:
+    """기대하는 마지막 처리."""
+    is_known = entry["product"] in known
+    if entry["barcode"] == "none":
+        final = "barcode_damage" if is_known else "hold"
+    elif entry.get("damage") and is_known:
+        final = "item_damage"
+    else:
+        final = "normal"  # 신상품은 등록한 뒤, 끝면 바코드는 정정한 뒤 다시 올려 normal
+    if entry["type"] == "long" and (final != "normal" or not is_known or entry["barcode"] in ("front", "back")):
+        final = "사람 호출"
+    return final
+
+
+def report(seeds: list[int]) -> None:
+    cfg = load_config("workcell_line.yaml")
+    known = {p for p, v in cfg["products"].items() if v["db"]}
+    rows, totals = [], {"boxes": 0, "ok": 0, "failed": 0, "dropped": 0, "runs": 0, "crashed": 0}
+    by_kind: dict[str, list[int]] = {}
+    by_type: dict[str, list[int]] = {}
+    damage_seen = {"barcode_face": [0, 0], "other_face": [0, 0], "seen_face": [0, 0]}
+    verdict_hits: dict[str, list[int]] = {}
+    table = {"jobs": 0, "seconds": [], "picks_meanwhile": 0, "scanned_meanwhile": 0, "iou": [], "iou_depth": [], "wait": []}
+    damage_scores = {"normal": [], "damaged": []}
+    hidden = {"처음 DB": [0, 0], "끝난 뒤 DB": [0, 0]}
+    minutes = []
+    work = {k: 0 for k in ("rolls", "roll_fails", "unrollable", "end_reads", "wrist_shots", "inspect_boxes", "inspect_shots", "table_jobs", "reinducted")}
+    inspect_s = 0.0
+    sim_minutes = []
+    for seed in seeds:
+        path = OUT / f"workcell_trial_{seed:02d}.yaml"
+        folder = out_dir(seed)
+        summary = folder / "summary.json"
+        if not path.exists():
+            continue
+        totals["runs"] += 1
+        pile = yaml.safe_load(path.read_text(encoding="utf-8"))["pile"]
+        if not summary.exists():
+            totals["crashed"] += 1
+            rows.append({"seed": seed, "crashed": True})
+            continue
+        data = json.loads(summary.read_text(encoding="utf-8"))
+        events = [json.loads(line) for line in (folder / "log.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
+        if events and "wall_s" in events[-1]:
+            minutes.append(events[-1]["wall_s"] / 60)
+        last: dict[str, dict] = {}
+        first_verdict: dict[str, str] = {}
+        first_checked: dict[str, set] = {}  # 첫 판정에서 파손 검사로 본 면
+        for o in data["outcomes"]:
+            last[o["box"]] = o
+        for ev in events:
+            box = ev.get("box")
+            if ev.get("kind") == "판정" and box and "verdict" in ev and box not in first_verdict:
+                first_verdict[box] = ev["verdict"]["result"]
+                first_checked[box] = {f.split("/")[0] for f in ev.get("faces_checked", [])}
+            if ev.get("kind") == "판정" and box and "damage" in ev and box.startswith("pile"):
+                i = int(box[4:])
+                checked = {f.split("/")[0] for f in ev.get("faces_checked", [])}
+                if not pile[i].get("damage"):
+                    damage_scores["normal"].append(ev["damage"])
+                elif pile[i]["damage_face"] in checked:
+                    damage_scores["damaged"].append(ev["damage"])
+            if ev.get("kind") == "Stage 3" and "seconds" in ev:
+                table["jobs"] += 1
+                table["seconds"].append(ev["seconds"])
+                table["picks_meanwhile"] += ev["picks"]
+                table["scanned_meanwhile"] += ev["scanned"]
+                table["iou"] += ev["ious"]
+                table["iou_depth"] += ev["ious_depth"]
+                table["wait"].append(ev["waited"])
+            if ev.get("kind") == "재인식":
+                hidden[ev["stage"]][0] += bool(ev["correct"])
+                hidden[ev["stage"]][1] += 1
+        for k in work:
+            work[k] += data["stats"].get(k, 0)
+        inspect_s += float(data["stats"].get("inspect_s", 0.0))
+        if "sim_s" in data["stats"]:
+            sim_minutes.append(data["stats"]["sim_s"] / 60)
+        totals["failed"] += data["stats"]["failed"]
+        totals["dropped"] += data["stats"]["dropped"]
+        boxes = []
+        for i, e in enumerate(pile):
+            name = f"pile{i}"
+            want = expected(e, known)
+            got = last.get(name, {}).get("result", "처리 안 됨")
+            ok = got == want
+            totals["boxes"] += 1
+            totals["ok"] += ok
+            kind = ("신상품" if e["product"] not in known else "DB 상품") + (", 바코드 가림" if e["barcode"] == "none" else "") + \
+                   (", 파손" if e.get("damage") else "") + (", 끝면 바코드" if e["barcode"] in ("front", "back") else "")
+            by_kind.setdefault(kind, [0, 0])
+            by_kind[kind][0] += ok
+            by_kind[kind][1] += 1
+            by_type.setdefault(e["type"], [0, 0])
+            by_type[e["type"]][0] += ok
+            by_type[e["type"]][1] += 1
+            if e.get("damage") and e["product"] in known:
+                key = "barcode_face" if e["damage_face"] == e["barcode"] else "other_face"
+                damage_seen[key][0] += first_verdict.get(name) == "item_damage"
+                damage_seen[key][1] += 1
+                if e["damage_face"] in first_checked.get(name, ()):
+                    damage_seen["seen_face"][0] += first_verdict.get(name) == "item_damage"
+                    damage_seen["seen_face"][1] += 1
+            fv = first_verdict.get(name)
+            want_first = "new_product" if e["product"] not in known and e["barcode"] != "none" else want
+            if e["barcode"] in ("front", "back"):
+                want_first = None  # 턴테이블에서 정정하거나 스캔 지점에서 끝면을 읽어 첫 판정이 갈린다. 마지막 처리로만 본다
+            if want_first in ("normal", "item_damage", "barcode_damage", "hold", "new_product") and fv is not None:
+                verdict_hits.setdefault(want_first, [0, 0])
+                verdict_hits[want_first][0] += fv == want_first
+                verdict_hits[want_first][1] += 1
+            boxes.append({"box": name, "type": e["type"], "product": e["product"], "barcode": e["barcode"], "damage": e.get("damage"),
+                          "damage_face": e.get("damage_face"), "expected": want, "got": got, "ok": ok, "first_verdict": fv,
+                          "note": last.get(name, {}).get("note", "")})
+        rows.append({"seed": seed, "boxes": boxes, "stats": data["stats"]})
+    result = {"totals": totals, "by_kind": by_kind, "by_type": by_type, "damage_seen": damage_seen, "verdict_hits": verdict_hits,
+              "table": {k: (v if not isinstance(v, list) else [round(float(x), 3) for x in v]) for k, v in table.items()},
+              "damage_scores": damage_scores, "hidden": hidden, "minutes": minutes, "sim_minutes": sim_minutes, "work": work, "rows": rows}
+    name = "report"
+    (OUT / f"{name}.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
+
+    def pct(a, b):
+        return f"{a}/{b} ({a / b:.0%})" if b else "-"
+
+    lines = [f"# 반복 실행 결과 (시뮬레이션, 두 팔 모두 5축 SO-101, seed {seeds[0]}~{seeds[-1]})", "",
+             f"- 실행 {totals['runs']}번 (중간에 멈춘 실행 {totals['crashed']}번), 박스 {totals['boxes']}개",
+             f"- 박스가 기대한 곳으로 간 비율: {pct(totals['ok'], totals['boxes'])}",
+             f"- 처리 실패 {totals['failed']}번, 떨어뜨림 {totals['dropped']}번", ""]
+    if minutes:
+        lines.append(f"- 실행 시간(실제 시계): 중앙값 {np.median(minutes):.0f}분, 최대 {max(minutes):.0f}분")
+    if sim_minutes:
+        lines.append(f"- 셀이 일한 시간(시뮬레이션 시계): 합 {sum(sim_minutes):.0f}분, 실행당 중앙값 {np.median(sim_minutes):.1f}분")
+    ins_text = (f", 검사 카메라 {work['inspect_boxes']}박스/{work['inspect_shots']}장 (박스당 평균 {inspect_s / work['inspect_boxes']:.1f}초)"
+                if work["inspect_boxes"] else "")
+    lines += [f"- Arm 2 동작: 굴리기 {work['rolls']}번 (실패 {work['roll_fails']}번), 굴릴 수 없어 건너뜀 {work['unrollable']}번, "
+              f"끝면에서 바로 읽음 {work['end_reads']}번, 손목 카메라 촬영 {work['wrist_shots']}번{ins_text}, 턴테이블 {work['table_jobs']}번, "
+              f"다시 올림 {work['reinducted']}번", ""]
+    lines += ["## 박스 유형별", "", "| 유형 | 기대한 곳으로 감 |", "|---|---|"]
+    lines += [f"| {k} | {pct(*v)} |" for k, v in sorted(by_kind.items())]
+    lines += ["", "## 박스 크기별", "", "| 크기 | 기대한 곳으로 감 |", "|---|---|"]
+    lines += [f"| {k} {cfg['box_types'][k]} | {pct(*v)} |" for k, v in sorted(by_type.items())]
+    lines += ["", "## 첫 판정 정답률", "", "| 기대한 첫 판정 | 맞음 |", "|---|---|"]
+    lines += [f"| {k} | {pct(*v)} |" for k, v in sorted(verdict_hits.items())]
+    lines += ["", "## 파손 찾기", "",
+              f"- 바코드 면의 파손: {pct(*damage_seen['barcode_face'])}을 첫 판정에서 item_damage로 찾음",
+              f"- 다른 면의 파손: {pct(*damage_seen['other_face'])}",
+              f"- 파손된 면을 카메라로 본 경우: {pct(*damage_seen['seen_face'])}"]
+    if damage_scores["normal"]:
+        lines.append(f"- 바뀐 자리 비율: 파손 없는 박스 최대 {max(damage_scores['normal']):.1%}, "
+                     f"파손된 면을 본 박스 최소 {min(damage_scores['damaged'], default=float('nan')):.1%} (기준 1%)")
+    if table["jobs"]:
+        lines += ["", "## 턴테이블 고정 카메라", "",
+                  f"- 촬영 {table['jobs']}번, 한 번에 중앙값 {np.median(table['seconds']):.0f}초 (시뮬레이션 시간)",
+                  f"- 촬영하는 동안 팔이 한 일: 집기 {table['picks_meanwhile']}번, 판정 {table['scanned_meanwhile']}개",
+                  f"- 팔이 화면을 가려 기다린 시간: 합 {sum(table['wait']):.0f}초",
+                  f"- 자동 라벨 IoU (색 차이): 평균 {np.mean(table['iou']):.3f}, 최소 {min(table['iou']):.3f}. "
+                  f"비교용 깊이 차이 {np.mean(table['iou_depth']):.3f}"]
+    if hidden["처음 DB"][1]:
+        lines += ["", "## 바코드를 가린 박스를 외관만으로 알아보기", "",
+                  f"- 처음 DB: {pct(*hidden['처음 DB'])}, 흐름이 끝난 뒤 DB(신상품 등록 후): {pct(*hidden['끝난 뒤 DB'])}"]
+    lines += ["", "## 기대와 다른 박스", "", "| seed | 박스 | 상품 | 크기 | 바코드 | 파손 | 기대 | 결과 | 첫 판정 | 메모 |", "|---|---|---|---|---|---|---|---|---|---|"]
+    for r in rows:
+        if r.get("crashed"):
+            lines.append(f"| {r['seed']} | - | - | - | - | - | - | 실행이 멈춤 | - | - |")
+            continue
+        for b in r["boxes"]:
+            if not b["ok"]:
+                hurt = f"{b['damage']}({b['damage_face']})" if b["damage"] else "-"
+                lines.append(f"| {r['seed']} | {b['box']} | {b['product']} | {b['type']} | {b['barcode']} | {hurt} | {b['expected']} | "
+                             f"{b['got']} | {b['first_verdict']} | {b['note'][:60]} |")
+    (OUT / f"{name}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    print("\n".join(lines[:12]))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("what", choices=["make", "run", "report"])
+    ap.add_argument("--seeds", default="0-19")
+    ap.add_argument("--jobs", type=int, default=2)
+    a = ap.parse_args()
+    seeds = seeds_of(a.seeds)
+    if a.what == "make":
+        for seed in seeds:
+            path = write_config(seed)
+            pile = yaml.safe_load(path.read_text(encoding="utf-8"))["pile"]
+            print(path.name, [f"{e['type']}/p{e['product']}/{e['barcode']}" + (f"/{e['damage']}@{e['damage_face']}" if e.get("damage") else "")
+                              + f"/L{e['layer']}" for e in pile])
+    elif a.what == "run":
+        run(seeds, a.jobs)
+        report(seeds)
+    else:
+        report(seeds)
+
+
+if __name__ == "__main__":
+    os.environ.setdefault("PYTHONUNBUFFERED", "1")
+    main()

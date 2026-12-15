@@ -1,0 +1,87 @@
+"""겉면 파손 검사. 편 면 영상(flow.flatten_face)을 같은 상품, 같은 면 크기의 등록 사진과 자리별로 비교한다.
+
+외관 특징(ResNet18 + 색 히스토그램) 하나로 비교하면 찢김, 눌림, 얼룩이 면의 20~30%를 덮어도 유사도가 0.90~0.99로
+정상(0.86~0.95)과 겹쳐 파손이 드러나지 않았다 (상품 7종의 텍스처로 잰 값). 면 전체를 한 숫자로 줄이면 국소 변화가 묻힌다.
+그래서 박스 자세를 알고 편 영상끼리 같은 자리를 비교한다. 작은 어긋남(±3px, 약 0.4mm)은 이웃 자리 중 가장 가까운 값을 써서 넘긴다.
+
+Isaac Sim 없이 numpy와 OpenCV만 쓴다. 실제 장비에서는 편 영상의 자세를 위 카메라(깊이)로 잰 박스 자세로 구한다고 본다.
+"""
+
+from __future__ import annotations
+
+import cv2
+import numpy as np
+
+DIFF_LAB = 28.0  # 이웃 자리 중 가장 가까운 값과도 이만큼(Lab 거리) 넘게 다르면 바뀐 자리로 본다
+SHIFT_PX = 3  # 어긋남을 넘겨 주는 범위
+EDGE_PX = 12  # 면 가장자리(모서리 선, 펼 때 어긋나는 곳)는 보지 않는다
+EDGE_PX_SIDE = 32  # 비스듬히(42도) 본 옆면은 가장자리 4mm를 뺀다. 그늘과 펼 때의 어긋남이 가장자리에 몰려 정상 면을 2%로 잰 일이 있었다
+MIN_AREA = 0.01  # 바뀐 자리가 면의 이 비율을 넘으면 파손으로 본다. 작은 면은 바코드가 대부분을 덮어 파손이 보이는 자리가 좁다
+
+
+def _lab(img: np.ndarray) -> np.ndarray:
+    blur = cv2.GaussianBlur(img, (5, 5), 1.5)
+    lab = cv2.cvtColor(blur, cv2.COLOR_RGB2LAB).astype(np.float32)
+    lab[..., 0] *= 100 / 255  # OpenCV는 L을 0~255로 늘려 둔다
+    lab[..., 0] -= lab[..., 0].mean()  # 조명 세기 차이를 지운다
+    return lab
+
+
+def changed_mask(flat: np.ndarray, ref: np.ndarray, edge: int = EDGE_PX) -> np.ndarray:
+    """ref와 비교해 바뀐 자리 (flat 크기의 bool). 두 영상은 같은 면을 같은 방향으로 편 것이어야 한다."""
+    h, w = flat.shape[:2]
+    ref = cv2.resize(ref, (w, h), interpolation=cv2.INTER_AREA) if ref.shape[:2] != (h, w) else ref
+    q, r = _lab(flat), _lab(ref)
+    pad = cv2.copyMakeBorder(r, SHIFT_PX, SHIFT_PX, SHIFT_PX, SHIFT_PX, cv2.BORDER_REPLICATE)
+    best = np.full((h, w), np.inf, np.float32)
+    for dy in range(2 * SHIFT_PX + 1):
+        for dx in range(2 * SHIFT_PX + 1):
+            best = np.minimum(best, np.linalg.norm(q - pad[dy:dy + h, dx:dx + w], axis=2))
+    mask = (best > DIFF_LAB).astype(np.uint8)
+    mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+    mask[:edge], mask[-edge:], mask[:, :edge], mask[:, -edge:] = 0, 0, 0, 0
+    return mask.astype(bool)
+
+
+def damage_score(flat: np.ndarray, refs: list[np.ndarray], edge: int = EDGE_PX) -> tuple[float, np.ndarray | None]:
+    """등록 사진 중 가장 잘 맞는 것(180도 돌린 것 포함, 정사각형 면은 90도도)과 비교해 바뀐 자리의 비율과 그 자리를 돌려준다.
+    등록 사진이 없으면 (0, None)."""
+    best, best_mask = None, None
+    square = abs(flat.shape[0] - flat.shape[1]) <= 2
+    for ref in refs:
+        turns = (ref, ref[::-1, ::-1]) + ((np.rot90(ref), np.rot90(ref, 3)) if square else ())
+        for r in turns:
+            mask = changed_mask(flat, r, edge)
+            score = float(mask.mean())
+            if best is None or score < best:
+                best, best_mask = score, mask
+    return (best, best_mask) if best is not None else (0.0, None)
+
+
+def self_test() -> None:
+    """텍스처에 어긋남, 흐림, 밝기 차이를 넣은 정상 면과 세 가지 파손 면을 비교한다."""
+    from box_model import DAMAGES, _draw_face
+
+    rng = np.random.default_rng(0)
+    worst_normal, least_damage = 0.0, 1.0
+    for product, (w_mm, h_mm) in ((0, (80, 40)), (5, (60, 40)), (7, (40, 30)), (6, (45, 30)), (1, (150, 40))):
+        ref = cv2.resize(np.asarray(_draw_face(product, w_mm, h_mm, True)), (w_mm * 8, h_mm * 8), interpolation=cv2.INTER_AREA)
+
+        def seen(img):  # 다시 찍어 편 것처럼: 1~2px 어긋남, 흐림, 밝기 차이, 잡음
+            img = cv2.resize(np.asarray(img), (w_mm * 8, h_mm * 8), interpolation=cv2.INTER_AREA).astype(np.float32)
+            m = np.float32([[1, 0, rng.uniform(-2, 2)], [0, 1, rng.uniform(-2, 2)]])
+            img = cv2.warpAffine(img, m, (img.shape[1], img.shape[0]), borderMode=cv2.BORDER_REPLICATE)
+            img = cv2.GaussianBlur(img, (3, 3), 0.8) * rng.uniform(0.85, 1.1) + rng.normal(0, 3, img.shape)
+            return np.clip(img, 0, 255).astype(np.uint8)
+
+        normal = damage_score(seen(_draw_face(product, w_mm, h_mm, True)), [ref])[0]
+        worst_normal = max(worst_normal, normal)
+        for kind in DAMAGES:
+            score = damage_score(seen(_draw_face(product, w_mm, h_mm, True, kind, product * 7 + 3)), [ref])[0]
+            least_damage = min(least_damage, score)
+    print(f"파손 검사: 정상 면의 바뀐 자리 최대 {worst_normal:.1%}, 파손 면 최소 {least_damage:.1%} (기준 {MIN_AREA:.0%})")
+    assert worst_normal < MIN_AREA < least_damage
+
+
+if __name__ == "__main__":
+    self_test()

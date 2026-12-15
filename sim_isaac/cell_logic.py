@@ -25,6 +25,7 @@ GRASP_SHIFTS = (0, 5, -5, 10, -10, 15, -15, 20, -20, 25, -25)  # 박스 가운�
 PUSH_DISTANCES = (30.0, 45.0)  # 계획서 6.2의 5번: 3~5cm만 밀고 다시 본다
 PUSH_GAP = 8.0  # 박스 면에서 이만큼 떨어진 곳에 푸셔를 내린다
 WALL_MARGIN = 3.0
+TIP_CLEAR = 5.0  # 낮은 박스를 잡을 때 손끝과 박스 바닥 사이에 남길 높이. 잡는 깊이를 이만큼 얕게 한다
 
 
 @dataclass
@@ -144,13 +145,19 @@ def _blocked(poly: np.ndarray, low: float, boxes: list[Box], skip: str, tray: Tr
     return any(o.id != skip and o.top > low + 1 and _sep_axis_overlap(poly, o.footprint()) for o in boxes)
 
 
-def grasps(box: Box, boxes: list[Box], tray: Tray, depth: float, grip_height: float) -> list[Grasp]:
-    """이 박스를 위에서 집을 수 있는 방법. 좋은 것부터. 집을 수 없으면 빈 목록."""
-    if box.tilt > MAX_TILT or covered(box, boxes):
+def grip_depth(box: Box, depth: float) -> float:
+    """윗면에서 손끝까지 내려갈 깊이. 박스가 낮으면 손끝이 바닥에 닿지 않게 얕게 잡는다."""
+    return min(depth, box.dims[2] - TIP_CLEAR)
+
+
+def grasps(box: Box, boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, max_tilt: float = MAX_TILT) -> list[Grasp]:
+    """이 박스를 위에서 집을 수 있는 방법. 좋은 것부터. 집을 수 없으면 빈 목록.
+    잡는 점은 윗면에서 grip_depth만큼 내려간 손끝보다 tip_to_grip(so101.GRIP_DEPTH) 위다."""
+    if box.tilt > max_tilt or covered(box, boxes):
         return []
     along, across = box.axes()
     length, width, _ = box.dims
-    low = box.top - depth
+    low = box.top - grip_depth(box, depth)
     out = []
     frames = [(along, across)]
     if length - width < 1:  # 끝면으로 선 박스는 위에서 보면 정사각형이라 어느 두 면을 잡아도 같다
@@ -166,7 +173,7 @@ def grasps(box: Box, boxes: list[Box], tray: Tray, depth: float, grip_height: fl
         if _blocked(rect(moving, along, across, FINGER_SPAN / 2, MOVING_CLEAR / 2), low, boxes, box.id, tray):
             continue
         yaw = math.atan2(sign * across[1], sign * across[0])
-        out.append(Grasp(box.id, np.array([*mid, box.top - box.size[2] + grip_height]), yaw, shift))
+        out.append(Grasp(box.id, np.array([*mid, low + tip_to_grip]), yaw, shift))
     return out
 
 
@@ -174,12 +181,16 @@ def moved(box: Box, offset: np.ndarray) -> Box:
     return replace(box, center=box.center + np.array([*offset, 0.0]))
 
 
-def pushes(boxes: list[Box], tray: Tray, depth: float, grip_height: float, blade: tuple[float, float],
-           push_height: float, bounds=None) -> list[Push]:
+def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade: tuple[float, float],
+           push_height: float, bounds=None, graspable=None, distances=PUSH_DISTANCES) -> list[Push]:
     """집을 수 있는 박스를 늘리는 밀기 후보. 좋은 것부터. blade는 푸셔 (폭, 두께).
-    bounds: 민 뒤 박스가 있어야 할 (x 최소, x 최대, y 최소, y 최대). None이면 트레이 안 (가운데 기준 ±half)."""
+    bounds: 민 뒤 박스가 있어야 할 (x 최소, x 최대, y 최소, y 최대). None이면 트레이 안 (가운데 기준 ±half).
+    graspable(box, boxes): 집을 수 있는가. 없으면 grasps가 있는가로 본다 (손가락 바깥에 푸셔 판이 있는 팔은 그 자리도 봐야 한다).
+    distances: 밀 거리 후보."""
     blade_w, blade_t = blade
-    before = sum(bool(grasps(b, boxes, tray, depth, grip_height)) for b in boxes)
+    if graspable is None:
+        graspable = lambda b, layout: bool(grasps(b, layout, tray, depth, tip_to_grip))  # noqa: E731
+    before = sum(graspable(b, boxes) for b in boxes)
     out = []
     for box in boxes:
         if box.tilt > MAX_TILT or covered(box, boxes) or box.bottom > tray.floor + 5:
@@ -196,7 +207,7 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, grip_height: float, blade
                 slack = abs(blade_w - face_len) / 2
                 for slide in sorted({0.0, slack, -slack}, key=abs):
                     behind = face - d * (PUSH_GAP + blade_t / 2) + side * slide
-                    for dist in PUSH_DISTANCES:
+                    for dist in distances:
                         sweep = rect(behind + d * (dist + PUSH_GAP) / 2, d, side, (dist + PUSH_GAP + blade_t) / 2, blade_w / 2)
                         if _blocked(sweep, push_height, boxes, box.id, tray):
                             continue
@@ -210,7 +221,7 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, grip_height: float, blade
                                     for o in boxes):
                             continue
                         layout = [after if b.id == box.id else b for b in boxes]
-                        gain = sum(bool(grasps(b, layout, tray, depth, grip_height)) for b in layout) - before
+                        gain = sum(graspable(b, layout) for b in layout) - before
                         if gain > 0:
                             out.append(Push(box.id, behind + d * blade_t / 2, d, dist, gain))
     return sorted(out, key=lambda p: (-p.gain, p.distance))
@@ -224,15 +235,15 @@ class Decision:
     options: list = field(default_factory=list)
 
 
-def decide(boxes: list[Box], tray: Tray, depth: float, grip_height: float, blade, push_height: float) -> Decision:
+def decide(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade, push_height: float) -> Decision:
     """계획서 6.2의 동작 순서: 집을 수 있는 박스가 있으면 가장 위의 것을, 없으면 밀 곳을 고른다."""
     if not boxes:
         return Decision("empty")
-    pickable = [(b, g) for b in boxes if (g := grasps(b, boxes, tray, depth, grip_height))]
+    pickable = [(b, g) for b in boxes if (g := grasps(b, boxes, tray, depth, tip_to_grip))]
     if pickable:
         box, options = max(pickable, key=lambda x: (round(x[0].top), -abs(x[1][0].shift)))
         return Decision("pick", options[0], options=options)
-    candidates = pushes(boxes, tray, depth, grip_height, blade, push_height)
+    candidates = pushes(boxes, tray, depth, tip_to_grip, blade, push_height)
     if candidates:
         return Decision("push", push=candidates[0], options=candidates)
     return Decision("stuck")
@@ -357,7 +368,7 @@ def _inside_box(points: np.ndarray, center, rot, half) -> np.ndarray:
 
 def view_pose(arm, cam: dict, point, normal, corners, body: dict, keep_out: list, floor: float,
               dists=(140.0, 160.0, 180.0), max_angle: float = 35.0, min_px: float = 3.0, bars_across_tilt: bool = False,
-              aims=((0.5, 0.5),), hidden=None, prefer: float = 0.0, own=None) -> ViewPose | None:
+              aims=((0.5, 0.5),), hidden=None, prefer: float = 0.0, own=None, yaws=(0.0,), step=(5, 15)) -> ViewPose | None:
     """팔에 단 카메라로 point를 보는 팔 자세 중 면을 보는 각이 prefer(도, 0이면 똑바로)에 가장 가까운 것 (같으면 가까운 것).
 
     cam: 링크 좌표의 eye, target, up과 hfov, resolution (설정 파일의 카메라 항목). eye에서 화면의 aim 자리를 지나는 광선 위
@@ -368,6 +379,7 @@ def view_pose(arm, cam: dict, point, normal, corners, body: dict, keep_out: list
     floor: 몸체 점이 이보다 높아야 한다. own: 같은 팔의 몸통 (링크 이름 -> [(가운데, 반쪽 크기)], 링크 좌표). gripper_link의 점만 본다. 손을 어깨 쪽으로 접어
     가까운 면을 볼 때 카메라가 자기 어깨 안으로 들어가는 자세를 뺀다.
     bars_across_tilt: 바코드 막대가 기우는 축과 나란하면(긴 옆면의 세로 막대를 위에서 내려다볼 때) 막대 간격은 줄지 않는다.
+    yaws: 그리퍼를 팔 평면 밖으로 돌리는 각 후보 (rad). 5축은 0만 풀린다. step: pitch, spin을 훑는 간격 (도).
     """
     eye_l, target_l = np.asarray(cam["eye"], float), np.asarray(cam["target"], float)
     look_l = (target_l - eye_l) / np.linalg.norm(target_l - eye_l)
@@ -384,51 +396,54 @@ def view_pose(arm, cam: dict, point, normal, corners, body: dict, keep_out: list
         ray_l /= np.linalg.norm(ray_l)
         for d in dists:
             tcp = eye_l + ray_l * d
-            for pitch in range(-30, 151, 5):
-                for spin in range(-180, 180, 15):
-                    q = arm.solve(point, math.radians(pitch), math.radians(spin), tcp)
-                    if q is None:
-                        continue
-                    links = arm.links(q)
-                    g = links["gripper_link"]
-                    eye, look, ray = g[:3, :3] @ eye_l + g[:3, 3], g[:3, :3] @ look_l, g[:3, :3] @ ray_l
-                    angle = math.degrees(math.acos(np.clip(-ray @ normal, -1, 1)))
-                    if angle > max_angle:
-                        continue
-                    depth = d * float(ray_l @ look_l)  # 카메라 축 방향 거리 (막대 크기는 이것으로 정해진다)
-                    px_bar = focal / depth * 0.33 * (1.0 if bars_across_tilt else math.cos(math.radians(angle)))
-                    if px_bar < min_px:
-                        continue
-                    key = (round(abs(angle - prefer) / 5), d)
-                    if best_key is not None and key >= best_key:
-                        continue
-                    pts = np.vstack([np.asarray(p, float) @ links[name][:3, :3].T + links[name][:3, 3] for name, p in body.items()])
-                    if pts[:, 2].min() < floor or any(_inside_box(pts, *k).any() for k in keep_out):
-                        continue
-                    frames = {"base_link": arm.base, **links}
-                    hand = np.asarray(body["gripper_link"], float) @ g[:3, :3].T + g[:3, 3]
-                    if any((np.abs((hand - frames[n][:3, 3]) @ frames[n][:3, :3] - c) < half).all(axis=1).any()
-                           for n, parts in (own or {}).items() for c, half in parts):
-                        continue
-                    px = project(eye, look, g[:3, :3] @ up_l, corners, cam["hfov"], cam["resolution"])
-                    if px.min() < 0.04 * w or px[:, 0].max() > 0.96 * w or px[:, 1].max() > h - 0.04 * w:
-                        continue
-                    if hidden is not None and hidden[(px[:, 1] / h * hidden.shape[0]).astype(int), (px[:, 0] / w * hidden.shape[1]).astype(int)].any():
-                        continue
-                    best, best_key = ViewPose(q, eye, ray, angle, d, px_bar), key
+            for pitch in range(-30, 151, step[0]):
+                for spin in range(-180, 180, step[1]):
+                    for yaw in yaws:
+                        q = arm.solve(point, math.radians(pitch), math.radians(spin), tcp, yaw)
+                        if q is None:
+                            continue
+                        links = arm.links(q)
+                        g = links["gripper_link"]
+                        eye, look, ray = g[:3, :3] @ eye_l + g[:3, 3], g[:3, :3] @ look_l, g[:3, :3] @ ray_l
+                        angle = math.degrees(math.acos(np.clip(-ray @ normal, -1, 1)))
+                        if angle > max_angle:
+                            continue
+                        depth = d * float(ray_l @ look_l)  # 카메라 축 방향 거리 (막대 크기는 이것으로 정해진다)
+                        px_bar = focal / depth * 0.33 * (1.0 if bars_across_tilt else math.cos(math.radians(angle)))
+                        if px_bar < min_px:
+                            continue
+                        key = (round(abs(angle - prefer) / 5), d)
+                        if best_key is not None and key >= best_key:
+                            continue
+                        pts = np.vstack([np.asarray(p, float) @ links[name][:3, :3].T + links[name][:3, 3] for name, p in body.items()])
+                        if pts[:, 2].min() < floor or any(_inside_box(pts, *k).any() for k in keep_out):
+                            continue
+                        frames = {"base_link": arm.base, **links}
+                        hand = np.asarray(body["gripper_link"], float) @ g[:3, :3].T + g[:3, 3]
+                        if any((np.abs((hand - frames[n][:3, 3]) @ frames[n][:3, :3] - c) < half).all(axis=1).any()
+                               for n, parts in (own or {}).items() for c, half in parts):
+                            continue
+                        px = project(eye, look, g[:3, :3] @ up_l, corners, cam["hfov"], cam["resolution"])
+                        if px.min() < 0.04 * w or px[:, 0].max() > 0.96 * w or px[:, 1].max() > h - 0.04 * w:
+                            continue
+                        if hidden is not None and hidden[(px[:, 1] / h * hidden.shape[0]).astype(int), (px[:, 0] / w * hidden.shape[1]).astype(int)].any():
+                            continue
+                        best, best_key = ViewPose(q, eye, ray, angle, d, px_bar), key
     return best
 
 
 # ---- 판정 (계획서 3.1) ----
-def judge(code: str | None, db: dict[str, int], appearance: tuple[int | None, float], normal_threshold: float) -> dict:
+def judge(code: str | None, db: dict[str, int], appearance: tuple[int | None, float], normal_threshold: float,
+          damaged: bool = False) -> dict:
     """바코드 결과와 외관 비교로 판정한다.
 
     appearance: (외관이 가장 비슷한 등록 상품, 유사도). 유사도가 normal_threshold 이상이면 '비슷함'으로 본다.
+    damaged: 바코드 면을 등록 사진과 자리별로 비교해 파손 자국을 찾았는가 (surface_check). 전체 유사도로는 파손이 드러나지 않는다.
     """
     similar, score = appearance
     if code is not None and code in db:
         product = db[code]
-        if similar == product and score >= normal_threshold:
+        if similar == product and score >= normal_threshold and not damaged:
             return {"result": "normal", "product": product}
         return {"result": "item_damage", "product": product}
     if code is not None:
@@ -438,28 +453,38 @@ def judge(code: str | None, db: dict[str, int], appearance: tuple[int | None, fl
     return {"result": "hold", "product": None}
 
 
+SIZE_TOL = 5.0  # 크기가 이만큼 안이면 같은 상품 후보로 본다 (mm, 세 변 각각)
+
+
 class Gallery:
-    """외관 등록 목록. 특징 벡터를 상품 번호와 함께 모아 두고 가장 비슷한 것을 찾는다."""
+    """외관 등록 목록. 특징 벡터를 상품 번호, 박스 크기와 함께 모아 두고 가장 비슷한 것을 찾는다.
+
+    상품이 10종으로 늘자 다른 상품끼리도 유사도가 0.75까지 나왔다. 위 카메라(깊이)로 잰 박스 크기가 맞는 상품만 후보로 둔다."""
 
     def __init__(self) -> None:
         self.features: list[np.ndarray] = []
         self.labels: list[int] = []
+        self.sizes: list[tuple | None] = []
 
-    def add(self, feature: np.ndarray, label: int) -> None:
+    def add(self, feature: np.ndarray, label: int, size=None) -> None:
         self.features.append(feature / np.linalg.norm(feature))
         self.labels.append(label)
+        self.sizes.append(tuple(sorted(size)) if size is not None else None)
 
     def copy(self) -> Gallery:
         g = Gallery()
-        g.features, g.labels = list(self.features), list(self.labels)
+        g.features, g.labels, g.sizes = list(self.features), list(self.labels), list(self.sizes)
         return g
 
-    def nearest(self, feature: np.ndarray) -> tuple[int | None, float]:
-        if not self.features:
+    def nearest(self, feature: np.ndarray, size=None) -> tuple[int | None, float]:
+        """size를 주면 크기가 SIZE_TOL 안에서 맞는 등록만 본다."""
+        keep = [k for k, s in enumerate(self.sizes)
+                if size is None or s is None or np.all(np.abs(np.array(s) - sorted(size)) <= SIZE_TOL)]
+        if not keep:
             return None, 0.0
-        sims = np.stack(self.features) @ (feature / np.linalg.norm(feature))
+        sims = np.stack([self.features[k] for k in keep]) @ (feature / np.linalg.norm(feature))
         k = int(np.argmax(sims))
-        return self.labels[k], float(sims[k])
+        return self.labels[keep[k]], float(sims[k])
 
 
 def self_test() -> None:
@@ -471,11 +496,14 @@ def self_test() -> None:
         return Box(str(i), i, np.array([x, y, z]), np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]]), (80, 40, 40))
 
     tray = Tray(100, 60, 80)
-    kw = dict(depth=22, grip_height=32.3, blade=(60, 6), push_height=70)
+    kw = dict(depth=22, tip_to_grip=14.3, blade=(60, 6), push_height=70)
     alone = [box(0, 0, 0, 80, 0)]
     assert decide(alone, tray, **kw).kind == "pick"
     pair = [box(0, -25, -22, 80, 0), box(1, -25, 18, 80, 0)]  # 긴 면끼리 붙음
-    assert not grasps(pair[0], pair, tray, 22, 32.3) and not grasps(pair[1], pair, tray, 22, 32.3)
+    assert not grasps(pair[0], pair, tray, 22, 14.3) and not grasps(pair[1], pair, tray, 22, 14.3)
+    low = Box("9", 9, np.array([0, 0, 72.5]), eye, (60, 40, 25))  # 바닥 60, 높이 25인 납작한 박스
+    g = grasps(low, [low], tray, 22, 14.3)[0]
+    assert abs(g.point[2] - (85 - 20 + 14.3)) < 1e-6  # 손끝이 바닥에서 5mm 위에 오게 20mm만 내려간다
     d = decide(pair, tray, **kw)
     assert d.kind == "push", d.kind
     stacked = pair + [box(2, -10, 0, 120, 25)]
@@ -486,6 +514,11 @@ def self_test() -> None:
     assert judge("9", {"1": 1}, (1, 0.9), 0.8)["result"] == "new_product"
     assert judge(None, {"1": 1}, (1, 0.9), 0.8)["result"] == "barcode_damage"
     assert judge(None, {"1": 1}, (None, 0.0), 0.8)["result"] == "hold"
+    assert judge("1", {"1": 1}, (1, 0.9), 0.8, damaged=True)["result"] == "item_damage"
+    gal = Gallery()
+    gal.add(np.array([1.0, 0]), 1, (80, 40, 40))
+    gal.add(np.array([0.9, 0.1]), 2, (60, 40, 25))
+    assert gal.nearest(np.array([0.9, 0.1]), (40, 80, 40))[0] == 1 and gal.nearest(np.array([1.0, 0]), (40, 25, 60))[0] == 2
     del eye
     print("통과: 혼자 있는 박스는 집고, 붙은 두 박스는 밀고, 위에 얹힌 박스를 먼저 집는다. 판정표 5가지 확인")
 
