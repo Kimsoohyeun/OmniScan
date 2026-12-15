@@ -137,6 +137,8 @@ python sim_isaac/workcell_scene.py --headless --capture --config workcell_line.y
 python sim_isaac/workcell_scene.py --headless --capture            # 카메라 영상 저장 (아래 Windows 명령과 같음)
 python sim_isaac/scan_test.py
 python sim_isaac/box_motion_test.py --check --push --flip          # 약 9분
+python sim_isaac/portfolio.py candidates                           # out/ 안의 포트폴리오 저장 후보 목록 (Pillow, numpy만 필요)
+python sim_isaac/portfolio.py add <파일 또는 프레임 폴더> --name <이름> --caption "<설명>"   # 그림·GIF를 images/, gifs/에 저장하고 목록 갱신
 ```
 
 Windows에서 `C:\isaacsim`에 설치한 경우 (레포 루트에서):
@@ -181,6 +183,7 @@ C:\isaacsim\python.bat sim_isaac\box_motion_test.py --check --push --flip
 | `perception_data.py` | 무작위 더미를 상부 카메라(RGB-D)와 보조 카메라(RGB)로 찍어 박스별 정답 마스크와 함께 저장 (분할 학습 데이터) |
 | `seg_train.py` | Mask R-CNN(COCO 사전 학습)을 박스 한 클래스로 미세 조정. Isaac Sim 없이 torch, torchvision, OpenCV만 씀 |
 | `perception.py` | 분할 마스크와 깊이로 박스마다 위치, 방향, 크기, 층, 종류를 구하고 정답과 비교. numpy, OpenCV만 씀(모델을 쓰면 torch) |
+| `portfolio.py` | `out/`의 그림·GIF·영상 프레임 폴더를 크기 제한에 맞춰 `images/`, `gifs/`로 옮기고 목록 문서를 갱신. Pillow, numpy만 씀 |
 
 ## 결과
 

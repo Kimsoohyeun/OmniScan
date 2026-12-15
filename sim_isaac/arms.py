@@ -60,26 +60,38 @@ def add_arm(stage: Usd.Stage, usd: Path, path: str, arm: So101, surface, pad, pa
         for p in instanced:
             p.SetInstanceable(False)
     links = {p.GetName(): str(p.GetPath()) for p in Usd.PrimRange(prim) if p.HasAPI(UsdPhysics.RigidBodyAPI)}
+    # URDFImporter가 단일 메시의 visual origin을 링크 좌표에 합치면(moving_jaw: z +18.9mm)
+    # 관절의 localPos1에 그 반대 이동(-18.9mm)이 남는다. so101.py의 충돌 상자는 URDF 링크 기준이므로 localPos1을 더해 맞춘다
+    link_offset: dict[str, np.ndarray] = {}
+    for p in Usd.PrimRange(prim):
+        if p.IsA(UsdPhysics.RevoluteJoint):
+            j = UsdPhysics.RevoluteJoint(p)
+            targets = j.GetBody1Rel().GetTargets()
+            pos1 = j.GetLocalPos1Attr().Get()
+            if targets and pos1 is not None:
+                link_offset[targets[0].name] = np.array(pos1, float) * 1000.0
     for link, boxes in collision_boxes(trim, thickness).items():
+        off = link_offset.get(link, np.zeros(3))
         for name, center, size, is_pad in boxes:
             cube = UsdGeom.Cube.Define(stage, f"{links[link]}/col_{name}")
             cube.CreateSizeAttr(1.0)
             cube.CreatePurposeAttr("guide")
             shape = UsdGeom.XformCommonAPI(cube)
-            shape.SetTranslate(Gf.Vec3d(*(c / 1000 for c in center)))
+            shape.SetTranslate(Gf.Vec3d(*((np.asarray(center, float) + off) / 1000)))
             shape.SetScale(Gf.Vec3f(*(s / 1000 for s in size)))
             UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
             UsdShade.MaterialBindingAPI.Apply(cube.GetPrim()).Bind(
                 pad if is_pad else surface, UsdShade.Tokens.weakerThanDescendants, "physics")
     if wedge:  # 움직이는 턱의 쐐기 패드 (so101.wedge_pad)
         center, rot, size = wedge_pad(float(wedge), trim=trim)
+        off = link_offset.get("moving_jaw_so101_v1_link", np.zeros(3))
         cube = UsdGeom.Cube.Define(stage, f"{links['moving_jaw_so101_v1_link']}/col_wedge")
         cube.CreateSizeAttr(1.0)
         cube.CreateDisplayColorAttr([Gf.Vec3f(0.15, 0.15, 0.15)])
         x, y, z, w = Rotation.from_matrix(rot).as_quat()
         xf = UsdGeom.Xformable(cube)
         xf.ClearXformOpOrder()
-        xf.AddTranslateOp().Set(Gf.Vec3d(*(center / 1000)))
+        xf.AddTranslateOp().Set(Gf.Vec3d(*((np.asarray(center, float) + off) / 1000)))
         xf.AddOrientOp().Set(Gf.Quatf(float(w), float(x), float(y), float(z)))
         xf.AddScaleOp().Set(Gf.Vec3f(*(size / 1000)))
         UsdPhysics.CollisionAPI.Apply(cube.GetPrim())
