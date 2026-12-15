@@ -165,6 +165,18 @@ class ArmDriver:
         self.move_to(turned)
         self._glide(q_target)
 
+    def leave_home_time(self, q_target: np.ndarray) -> float:
+        """대기 자세에서 `q_target`까지 `leave_home`으로 가는 데 걸리는 시간(초). 움직이지 않고 계산만 한다."""
+        turned = self.transit.copy()
+        turned[0] = q_target[0]
+        steps = [self.home, self.transit, turned]
+        line = self.plan_line(
+            self.mount.to_world(self.kin.fk(turned)[0]), self.mount.to_world(self.kin.fk(q_target)[0]), None, turned
+        )
+        steps += (line[1:] if line else []) + [np.asarray(q_target, dtype=float)]
+        speed = self.params.free_speed
+        return sum(self._duration(a, b, speed) for a, b in zip(steps[:-1], steps[1:]) if np.abs(b - a).max() > 1e-6)
+
     def go_home(self) -> None:
         """대기 자세로 돌아간다. 높이를 지키며 팔을 당기고, 방향을 돌린 뒤, 내려 접는다."""
         turned = self.transit.copy()
@@ -199,6 +211,13 @@ class IKPusher(Pusher):
         self.closed = math.radians(float(cfg.push.gripper_closed))
         self.retreat = float(cfg.push.retreat)
         self.stall_error = float(cfg.push.stall_error)
+        # 납작 푸셔(고정 손가락 바깥면의 판)를 붙였으면 그 면으로 민다. 판은 한쪽에만 있어 방향이 하나로 정해진다.
+        pusher = cfg.get("pusher")
+        self.plate = bool(pusher) and float(pusher.plate_width) > 0.0
+        # PushAction의 시작점은 "미는 면이 tool_half_depth만큼 앞에 있는 기준점"이다. 그리퍼 끝을 그에 맞춰 옮긴다.
+        self.tip_ahead = (
+            float(pusher.tool_half_depth) - float(pusher.finger_back) - float(pusher.plate_thickness) if self.plate else 0.0
+        )
         self._plan_cache: tuple[PushAction, dict] | None = None
 
     def _plan(self, action: PushAction) -> dict | None:
@@ -206,16 +225,21 @@ class IKPusher(Pusher):
             return self._plan_cache[1]
         driver = self.driver
         top = driver.params.approach_height
-        start = np.array([*action.start, action.height])
-        end = np.array([*action.end, action.height])
-        # 닫은 그리퍼의 넓은 면이 미는 방향을 보게 한다(집는 방향이 미는 방향과 직각).
-        yaw = math.atan2(action.direction[1], action.direction[0]) + math.pi / 2.0
+        ahead = np.array([*action.direction, 0.0]) * self.tip_ahead
+        start = np.array([*action.start, action.height]) + ahead
+        end = np.array([*action.end, action.height]) + ahead
+        if self.plate:
+            # 판의 바깥 법선(집는 방향의 반대)이 미는 방향을 보게 한다.
+            yaw, either = math.atan2(-action.direction[1], -action.direction[0]), False
+        else:
+            # 닫은 그리퍼의 넓은 면이 미는 방향을 보게 한다(집는 방향이 미는 방향과 직각).
+            yaw, either = math.atan2(action.direction[1], action.direction[0]) + math.pi / 2.0, True
         plan = None
-        above = driver.solve([start[0], start[1], top], yaw)
-        down = above is not None and driver.plan_line([start[0], start[1], top], start, yaw, above)
-        push = down and driver.plan_line(start, end, yaw, down[-1])
+        above = driver.solve([start[0], start[1], top], yaw, yaw_symmetric=either)
+        down = above is not None and driver.plan_line([start[0], start[1], top], start, yaw, above, either)
+        push = down and driver.plan_line(start, end, yaw, down[-1], either)
         if push:
-            plan = {"above": above, "down": down, "push": push, "yaw": yaw}
+            plan = {"above": above, "down": down, "push": push, "yaw": yaw, "either": either}
         self._plan_cache = (action, plan)
         return plan
 
@@ -232,7 +256,7 @@ class IKPusher(Pusher):
         driver.leave_home(plan["above"])
         driver.follow(plan["down"])
         driver.settle()
-        yaw = plan["yaw"]
+        yaw, either = plan["yaw"], plan["either"]
         if driver.tracking_error() > self.stall_error:
             status = "blocked"  # 내려가는 길에 무언가에 걸렸다. 밀지 않고 돌아간다
         else:
@@ -246,9 +270,9 @@ class IKPusher(Pusher):
             # 박스 옆면에서 조금 물러난 뒤 올린다. 바로 올리면 패드 마찰로 박스가 딸려 올라간다.
             tip = driver.tip()
             back = tip - np.array([*action.direction, 0.0]) * self.retreat
-            driver.follow(driver.plan_line(tip, back, yaw, driver.q) or [], self.speed)
+            driver.follow(driver.plan_line(tip, back, yaw, driver.q, either) or [], self.speed)
         tip = driver.tip()
-        up = driver.plan_line(tip, [tip[0], tip[1], driver.params.approach_height], yaw, driver.q)
+        up = driver.plan_line(tip, [tip[0], tip[1], driver.params.approach_height], yaw, driver.q, either)
         driver.follow(up or [])
         driver.go_home()
         driver.settle()
@@ -328,7 +352,9 @@ class IKPicker(Picker):
             return None  # 그리퍼가 이 폭을 감싸지 못한다
         center = np.array(box.position[:2])
         best, best_cost = None, math.inf
-        for pick_yaw in (grasp.yaw, wrap_angle(grasp.yaw + math.pi)):
+        # 두 손가락의 자리가 달라 인지가 한 방향만 된다고 본 박스는 그 방향으로만 잡는다.
+        one_way = box.grasp_yaw is not None and not box.grasp_reversible
+        for pick_yaw in (grasp.yaw,) if one_way else (grasp.yaw, wrap_angle(grasp.yaw + math.pi)):
             n = np.array([math.cos(pick_yaw), math.sin(pick_yaw)])
             approach = center - n * (grasp.width / 2.0 + clearance)  # 고정 손가락이 박스 옆면에서 떨어진 자리
             touch = center - n * (grasp.width / 2.0 - float(self.pick.press))  # 고정 손가락이 박스 옆면을 살짝 누르는 자리
@@ -343,22 +369,33 @@ class IKPicker(Picker):
             pick = {"above": above, "down": down, "slide": slide, "lift": lift, "yaw": pick_yaw, "width": grasp.width, "open": open_angle}
             if target is None:
                 return pick
-            for place_yaw in (wrap_angle(target.yaw + grasp.offset), wrap_angle(target.yaw + grasp.offset + math.pi)):
-                m = np.array([math.cos(place_yaw), math.sin(place_yaw)])
-                spot = np.array(target.center) - m * (grasp.width / 2.0 - float(self.pick.press))
-                release_z = target.surface_height + float(self.pick.release_height) + below
-                carry = driver.plan_arc([*touch, top], [*spot, top], pick_yaw, place_yaw, lift[-1])
-                lower = carry and driver.plan_line([*spot, top], [*spot, release_z], place_yaw, carry[-1], False)
-                away = spot - m * float(self.pick.release_backoff)
-                back = lower and driver.plan_line([*spot, release_z], [*away, release_z], place_yaw, lower[-1], False)
-                rise = back and driver.plan_line([*away, release_z], [*away, top], place_yaw, back[-1], False)
-                if not rise:
-                    continue
-                cost = sum(float(np.abs(b - a).sum()) for a, b in zip(carry[:-1], carry[1:]))
-                if cost < best_cost:
-                    best_cost = cost
-                    best = {**pick, "carry": carry, "lower": lower, "back": back, "rise": rise}
+            place = self._place_paths(touch, pick_yaw, grasp, below, target, lift[-1])
+            if place is not None and place[0] < best_cost:
+                best_cost = place[0]
+                best = {**pick, **place[1]}
         return best
+
+    def _place_paths(self, touch, pick_yaw: float, grasp: GraspChoice, below: float, target: PlaceTarget, q_start) -> tuple[float, dict] | None:
+        """들어 올린 자리(`touch` 위)에서 놓을 자리까지 옮겨 놓는 경로. (관절 이동량, 경로들)을 돌려준다."""
+        driver = self.driver
+        top = driver.params.approach_height
+        best, best_cost = None, math.inf
+        for place_yaw in (wrap_angle(target.yaw + grasp.offset), wrap_angle(target.yaw + grasp.offset + math.pi)):
+            m = np.array([math.cos(place_yaw), math.sin(place_yaw)])
+            spot = np.array(target.center) - m * (grasp.width / 2.0 - float(self.pick.press))
+            release_z = target.surface_height + float(self.pick.release_height) + below
+            carry = driver.plan_arc([*touch, top], [*spot, top], pick_yaw, place_yaw, q_start)
+            lower = carry and driver.plan_line([*spot, top], [*spot, release_z], place_yaw, carry[-1], False)
+            away = spot - m * float(self.pick.release_backoff)
+            back = lower and driver.plan_line([*spot, release_z], [*away, release_z], place_yaw, lower[-1], False)
+            rise = back and driver.plan_line([*away, release_z], [*away, top], place_yaw, back[-1], False)
+            if not rise:
+                continue
+            cost = sum(float(np.abs(b - a).sum()) for a, b in zip(carry[:-1], carry[1:]))
+            if cost < best_cost:
+                best_cost = cost
+                best = {"carry": carry, "lower": lower, "back": back, "rise": rise}
+        return None if best is None else (best_cost, best)
 
     def can_pick(self, box: BoxObservation, target: PlaceTarget | None = None) -> bool:
         return self._plan(box, target) is not None

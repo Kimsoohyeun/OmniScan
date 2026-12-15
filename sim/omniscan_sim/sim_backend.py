@@ -15,7 +15,7 @@ from .ik import ARM_JOINTS, GRIPPER_JOINT
 from .ik import angle_diff
 from .interfaces import Camera, CameraFrame, Clock, GraspMonitor, IsolationStation, PlacementJudgement, RobotArm, ScanStation
 from .scene import BARCODE_AXES
-from .scene import ARM_NAMES, PARKING_X, BoxSpec, SceneInfo, build_model, generate_pile
+from .scene import BELT_JOINT, BELT_MARKS, LAYOUT_CONVEYOR, LAYOUT_TRAY, PARKING_X, BoxSpec, SceneInfo, arm_names, build_model, generate_pile, layout_of
 
 
 _SOLO_GROUP = 5  # 박스 하나만 그릴 때 잠깐 쓰는 geom 그룹
@@ -181,12 +181,12 @@ class SimIsolationStation(IsolationStation):
 
     def __init__(self, world: "SimWorld"):
         self.world = world
-        tray = world.cfg.isolation_tray
-        self.center = np.array(tray.center, dtype=float)
-        self.half = np.array(tray.size, dtype=float) / 2.0
+        tray = world.cfg.get("isolation_tray")  # 없으면 사람에게 넘기기만 한다
+        self.center = None if not tray else np.array(tray.center, dtype=float)
+        self.half = None if not tray else np.array(tray.size, dtype=float) / 2.0
 
     def contains(self, box_id: int) -> bool:
-        if box_id in self.world.removed:
+        if self.center is None or box_id in self.world.removed:
             return False
         pos = self.world.box_pos(box_id)
         return bool(np.all(np.abs(pos[:2] - self.center) <= self.half) and pos[2] > -0.005)
@@ -216,9 +216,25 @@ class SimWorld:
             self.geom_to_box[self.box_geom[box_id]] = box_id
             self.geom_to_box[self.barcode_geom[box_id]] = box_id
         self.removed: set[int] = set()
-        self.arms = {name: SimArm(self, name) for name in ARM_NAMES}
+        self.arms = {name: SimArm(self, name) for name in arm_names(cfg)}
+        # 박스가 "아직 처리 대상"인 곳. 벨트 구조는 벨트 윗면, 트레이 구조는 트레이 안쪽과 벨트 윗면이다.
+        self.play_areas = [(tuple(cfg.surface.x_range), tuple(cfg.surface.y_range))]
+        if layout_of(cfg) == LAYOUT_TRAY:
+            self.play_areas.insert(0, (tuple(cfg.work_zone.x_range), tuple(cfg.work_zone.y_range)))
         for arm in self.arms.values():
             arm.reset_to(arm.home, arm.home_gripper)
+        # 움직이는 벨트: 관절 속도를 매 걸음 정해 주고 위치는 제자리로 되돌린다. 벨트 윗면이 고르므로
+        # 위치를 되돌려도 접촉은 그대로이고, 박스는 벨트 속도로 끌려간다.
+        self.belt_speed = 0.0
+        self._belt: tuple[int, int] | None = None
+        if layout_of(cfg) == LAYOUT_CONVEYOR:
+            joint = model.joint(BELT_JOINT)
+            self._belt = (int(joint.qposadr[0]), int(joint.dofadr[0]))
+            self._marks = int(model.body(BELT_MARKS).mocapid[0])
+            self._mark_pitch = float(cfg.conveyor.stripe_pitch)
+            self._mark_phase = 0.0  # 줄무늬가 간 거리. 벨트 속도가 바뀌어도 이어지게 쌓아 둔다
+            self.belt_speed = float(cfg.conveyor.speed)
+            self._drive_belt()
         mujoco.mj_forward(self.model, self.data)
         self.clock = SimClock(self)
         self.camera = SimCamera(self)
@@ -236,8 +252,17 @@ class SimWorld:
     def step(self, count: int = 1) -> None:
         for _ in range(count):
             mujoco.mj_step(self.model, self.data)
+            if self._belt is not None:
+                self._drive_belt()
             for hook in self.step_hooks:
                 hook(self)
+
+    def _drive_belt(self) -> None:
+        qadr, dadr = self._belt
+        self.data.qpos[qadr] = 0.0
+        self.data.qvel[dadr] = self.belt_speed
+        self._mark_phase = (self._mark_phase + self.belt_speed * self.model.opt.timestep) % self._mark_pitch
+        self.data.mocap_pos[self._marks, 0] = self._mark_phase
 
     def settle(self) -> float:
         """박스가 멈출 때까지 물리를 돌린다. 걸린 시뮬레이션 시간을 돌려준다(멈추지 않으면 -1).
@@ -282,10 +307,17 @@ class SimWorld:
         return np.array([self.box_qpos(i) for i in self.box_ids])
 
     def on_surface(self, box_id: int) -> bool:
-        """박스 중심이 작업면 위에 있는가."""
+        """박스 중심이 작업면(트레이 구조에서는 트레이 안쪽이나 벨트) 위에 있는가."""
         pos = self.box_pos(box_id)
-        sx, sy = self.cfg.surface.x_range, self.cfg.surface.y_range
-        return bool(sx[0] <= pos[0] <= sx[1] and sy[0] <= pos[1] <= sy[1] and pos[2] > -0.005)
+        if pos[2] <= -0.005:
+            return False
+        return any(sx[0] <= pos[0] <= sx[1] and sy[0] <= pos[1] <= sy[1] for sx, sy in self.play_areas)
+
+    def view_bounds(self, margin: float = 0.05) -> tuple[float, float, float, float]:
+        """처리 대상이 있을 수 있는 범위 (x 최소, x 최대, y 최소, y 최대). 높이 지도를 이 범위로 자른다."""
+        xs = [v for sx, _ in self.play_areas for v in sx]
+        ys = [v for _, sy in self.play_areas for v in sy]
+        return min(xs) - margin, max(xs) + margin, min(ys) - margin, max(ys) + margin
 
     def boxes_off_surface(self) -> list[int]:
         return [i for i in self.active_boxes() if not self.on_surface(i)]
@@ -298,6 +330,15 @@ class SimWorld:
             if a >= 0 and b >= 0 and a != b:
                 pairs.add((min(a, b), max(a, b)))
         return pairs
+
+    def put_box(self, box_id: int, pos, quat, velocity=(0.0, 0.0, 0.0)) -> None:
+        """치워 둔 박스를 정한 자세와 속도로 내놓는다(상류에서 박스가 들어오는 것에 해당)."""
+        adr, dadr = self.box_qadr[box_id], self.box_dadr[box_id]
+        self.data.qpos[adr : adr + 3] = pos
+        self.data.qpos[adr + 3 : adr + 7] = quat
+        self.data.qvel[dadr : dadr + 6] = [*velocity, 0.0, 0.0, 0.0]
+        self.removed.discard(box_id)
+        mujoco.mj_forward(self.model, self.data)
 
     def remove_box(self, box_id: int) -> None:
         """박스를 시야 밖으로 옮긴다(배출·수거에 해당)."""
