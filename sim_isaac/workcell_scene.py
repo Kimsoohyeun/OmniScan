@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import argparse
+import io
 import math
 import os
 import sys
@@ -207,10 +208,21 @@ class Scene:
         hurt = f"_{damage}_{damage_face}" if damage else ""
         tex = OUT / "textures" / f"product{product}_{barcode}_{size[0]:.0f}x{size[1]:.0f}x{size[2]:.0f}{hurt}.png"
         tex.parent.mkdir(parents=True, exist_ok=True)
-        # 다른 실행이 같은 파일을 읽는 중일 수 있어, 임시 파일에 쓴 뒤 한 번에 바꾼다 (두 흐름을 동시에 돌릴 때 반쯤 쓴 텍스처를 읽었다)
-        tmp = tex.with_name(f"{tex.stem}.{os.getpid()}.tmp.png")
-        atlas.save(tmp)
-        os.replace(tmp, tex)
+        # 같은 PNG면 덮어쓰지 않는다. 병렬 실행(--jobs 3)에서 os.replace로 기존 텍스처를 갈아치우면
+        # 다른 Isaac Sim 프로세스의 Hydra가 텍스처를 다시 불러오는 사이 박스 면이 까맣게 찍힌다 (seed 7 pile2)
+        buf = io.BytesIO()
+        atlas.save(buf, format="PNG")
+        data = buf.getvalue()
+        if not tex.exists() or tex.read_bytes() != data:
+            tmp = tex.with_name(f"{tex.stem}.{os.getpid()}.tmp.png")
+            tmp.write_bytes(data)
+            try:
+                os.link(tmp, tex)
+            except FileExistsError:
+                if tex.read_bytes() != data:
+                    os.replace(tmp, tex)
+            finally:
+                tmp.unlink(missing_ok=True)
         pts, sts = box_mesh(size, uv)
         mesh = UsdGeom.Mesh.Define(self.stage, f"{path}/visual")
         mesh.CreatePointsAttr([Gf.Vec3f(*p) for p in pts])

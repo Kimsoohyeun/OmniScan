@@ -602,8 +602,9 @@ class Flow:
         return None
 
     def place(self, arm: ArmDriver, name: str, box_in_grip: np.ndarray, center_xy, yaw: float, surface: float,
-              turns=None) -> None:
-        """든 박스를 center_xy에 길이 방향 yaw로 내려놓고 팔을 뺀다. turns: 받아들이는 추가 회전 (기본은 180도, 끝면으로 선 박스는 90도마다)."""
+              turns=None, prefer_high: bool = False) -> None:
+        """든 박스를 center_xy에 길이 방향 yaw로 내려놓고 팔을 뺀다. turns: 받아들이는 추가 회전 (기본은 180도, 끝면으로 선 박스는 90도마다).
+        prefer_high: True면 호 경로 전체가 풀리며 운반 높이가 가장 높은 손가락 방향을 먼저 고른다 (Stage 1 벨트 위 2층 더미 넘기기)."""
         tcp = self.tcp_of(name)
         box = self._plan_box[name] if name in self._plan_box else self.cell.box(name)
         if turns is None:
@@ -614,43 +615,61 @@ class Flow:
         current = arm.kin.grip(arm.target[:-1], tcp)
         start, cur_yaw = current[:3, 3], math.atan2(current[1, 0], current[0, 0])
         want = self.carry_height(surface, exclude=name)
-        min_z = min(float(start[2]), float(goal[2]))
         candidates = []
-        for turn in turns:
-            finger_yaw = math.remainder(yaw - held + turn, 2 * math.pi)
-            point = goal - rot_z(finger_yaw) @ box_in_grip[:3, 3]
-            release_tcp = self.release_tcp(arm, point, finger_yaw, self.held_dims(name)[0])
-            if release_tcp is None:
-                continue
-            solve = lambda p, fy=finger_yaw: arm.kin.solve_down(p, fy, tcp)  # noqa: E731
-            if solve(point) is None:
-                continue
-            c_start, c_end = want, want
-            floor_start = min(float(start[2]), float(point[2]) + 10.0)
-            while c_start > floor_start and solve([*start[:2], c_start]) is None:
-                c_start -= 5
-            while c_end > point[2] + 10 and solve([*point[:2], c_end]) is None:
-                c_end -= 5
-            lift, above = np.array([*start[:2], c_start]), np.array([*point[:2], c_end])
-            while (solve(lift) is None or solve(above) is None
-                   or any(solve(p) is None for p in arc_points(arm.kin, lift, above))):
-                if c_end > point[2] + 10 and c_end >= c_start:
-                    c_end -= 5
-                elif c_start > min_z + 5:
+        if prefer_high:
+            min_z = min(float(start[2]), float(goal[2]))
+            for turn in turns:
+                finger_yaw = math.remainder(yaw - held + turn, 2 * math.pi)
+                point = goal - rot_z(finger_yaw) @ box_in_grip[:3, 3]
+                release_tcp = self.release_tcp(arm, point, finger_yaw, self.held_dims(name)[0])
+                if release_tcp is None:
+                    continue
+                solve = lambda p, fy=finger_yaw: arm.kin.solve_down(p, fy, tcp)  # noqa: E731
+                if solve(point) is None:
+                    continue
+                c_start, c_end = want, want
+                floor_start = min(float(start[2]), float(point[2]) + 10.0)
+                while c_start > floor_start and solve([*start[:2], c_start]) is None:
                     c_start -= 5
-                elif c_end > point[2] + 10:
+                while c_end > point[2] + 10 and solve([*point[:2], c_end]) is None:
                     c_end -= 5
-                else:
-                    lift = None
-                    break
                 lift, above = np.array([*start[:2], c_start]), np.array([*point[:2], c_end])
-            if lift is None:
-                continue
-            dyaw = abs(math.remainder(finger_yaw - cur_yaw, 2 * math.pi))
-            candidates.append((finger_yaw, point, release_tcp, solve, lift, above, dyaw))
-        # 벨트 위 다른 박스를 건드리지 않도록 충분히 높게 지나갈 수 있는 손가락 방향을 먼저 고르고, 높이가 같으면 덜 돌리는 방향을 쓴다
-        # (예: x=105에서 fy=+90도는 z=105mm까지만 닿아 2층 더미를 밀어 버리지만 fy=-90도/0도는 z=160~170mm까지 올라간다)
-        candidates.sort(key=lambda c: (-round(min(c[4][2], c[5][2]) / 5), -round(c[4][2] / 5), c[6]))
+                while (solve(lift) is None or solve(above) is None
+                       or any(solve(p) is None for p in arc_points(arm.kin, lift, above))):
+                    if c_end > point[2] + 10 and c_end >= c_start:
+                        c_end -= 5
+                    elif c_start > min_z + 5:
+                        c_start -= 5
+                    elif c_end > point[2] + 10:
+                        c_end -= 5
+                    else:
+                        lift = None
+                        break
+                    lift, above = np.array([*start[:2], c_start]), np.array([*point[:2], c_end])
+                if lift is None:
+                    continue
+                dyaw = abs(math.remainder(finger_yaw - cur_yaw, 2 * math.pi))
+                candidates.append((finger_yaw, point, release_tcp, solve, lift, above, dyaw))
+            # 벨트 위 다른 박스를 건드리지 않도록 충분히 높게 지나갈 수 있는 손가락 방향을 먼저 고르고, 높이가 같으면 덜 돌리는 방향을 쓴다
+            # (예: x=105에서 fy=+90도는 z=105mm까지만 닿아 2층 더미를 밀어 버리지만 fy=-90도/0도는 z=160~170mm까지 올라간다)
+            candidates.sort(key=lambda c: (-round(min(c[4][2], c[5][2]) / 5), -round(c[4][2] / 5), c[6]))
+        else:
+            options = []
+            for turn in turns:
+                finger_yaw = math.remainder(yaw - held + turn, 2 * math.pi)
+                options.append((finger_yaw, goal - rot_z(finger_yaw) @ box_in_grip[:3, 3]))
+            for finger_yaw, point in sorted(options, key=lambda o: abs(math.remainder(o[0] - cur_yaw, 2 * math.pi))):
+                solve = lambda p, fy=finger_yaw: arm.kin.solve_down(p, fy, tcp)  # noqa: E731
+                release_tcp = self.release_tcp(arm, point, finger_yaw, self.held_dims(name)[0])
+                if release_tcp is None:
+                    continue
+                carry = want
+                while carry > point[2] + 10 and (solve([*point[:2], carry]) is None or solve([*start[:2], carry]) is None):
+                    carry -= 5
+                lift, above = np.array([*start[:2], carry]), np.array([*point[:2], carry])
+                if solve(lift) is None or solve(above) is None or solve(point) is None:
+                    continue
+                candidates.append((finger_yaw, point, release_tcp, solve, lift, above, 0.0))
         for finger_yaw, point, release_tcp, solve, lift, above, _ in candidates:
             carry = float(above[2])
             try:

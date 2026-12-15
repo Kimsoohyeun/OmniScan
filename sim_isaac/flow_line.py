@@ -1834,9 +1834,11 @@ class LineFlow(flow.Flow):
         """밀 때 움직이는 턱 뿌리(z0+37mm 이상)가 이웃의 키 큰 박스를 건드리지 않는가."""
         return self._push_back_free(p, boxes, PUSH_ROOT_BACK, PUSH_ROOT_HALF_W, self.z0 + 37.0)
 
-    def push_options(self, boxes: list[Box], todo: list[Box]) -> list:
+    def push_options(self, boxes: list[Box], todo: list[Box], allow_hit_ready: bool = True) -> list:
         """밀기 후보 (줄 서지 않은 박스만). 민 뒤에도 벨트 폭 안(트레이 벽처럼 가장자리에서 3mm), Arm 1이 놓을 수 있는 구간 안에 있어야 한다.
-        푸셔 뒤쪽 손가락·턱이 이웃을 건드리지 않는 후보를 우선 고르되, 그런 후보가 전혀 없으면(seed 5, 8) 멈추지 않고 남은 후보를 쓴다."""
+        푸셔 뒤쪽 손가락·턱이 이웃을 건드리지 않는 후보를 우선 고르되, 그런 후보가 전혀 없으면(seed 5, 8) 남은 후보를 쓴다.
+        단, 이미 줄 선 박스(ready)를 뒤쪽 손가락·턱으로 치는 후보는 하류(+x)나 벨트 옆으로 밀어 Arm 1 범위 밖으로 보내므로(seed 16),
+        하류(+x)로 밀면서 치는 대상이 미는 박스보다 상류이고 도달 여유가 충분한 경우만 예외로 허용한다."""
         half_w = self.cfg["belt"]["width"] / 2 - 3
         bounds = (self.belt_start + 3, max(self.slot_xs) + 40, -half_w, half_w)
         # 밀어서 늘어나는지는 푸셔 판 자리까지 빈 집기로 센다. 집기 후보는 있는데 판 자리가 막힌 박스(seed 17)를 그냥 두면
@@ -1846,15 +1848,25 @@ class LineFlow(flow.Flow):
         # 벨트는 폭이 150mm라 나란히 누운 두 박스를 3cm 넘게 밀면 벨트 밖으로 나간다. 1~2cm만 밀어 틈을 벌리는 후보도 둔다
         push_tray = Tray(1e4, self.z0 + 15.0, self.z0) if self.perception != "gt" else self.tray
         out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, self.blade[:2], self.z0 + 10, bounds, free, LINE_PUSH_DISTANCES)
-        ids = {b.id for b in todo if self.is_layer0(b)} if self.perception != "gt" else {b.id for b in todo}
+        todo_ids = {b.id for b in todo}
+        ids = {b.id for b in todo if self.is_layer0(b)} if self.perception != "gt" else todo_ids
+        by_id = {b.id: b for b in boxes}
+        ready = [b for b in boxes if b.id not in todo_ids]
+        safe_ready_x = max(self.slot_xs) - 70.0
         arm, tcp = self.cell.arms["arm1"].kin, pusher_tcp(self.blade, self.finger_trim)
         ok = []
         for p in out:
             yaw = math.atan2(-p.direction[1], -p.direction[0])
-            if p.box_id in ids and all(arm.solve_down([*q, self.z0 + 10 + dz], yaw, tcp) is not None for q in (p.start, p.end) for dz in (0, 70)):
-                ok.append(p)
-        ok.sort(key=lambda p: (not self.push_finger_free(p, boxes), not self.push_root_free(p, boxes)))
-        return ok
+            if p.box_id not in ids or not all(arm.solve_down([*q, self.z0 + 10 + dz], yaw, tcp) is not None for q in (p.start, p.end) for dz in (0, 70)):
+                continue
+            hit_ready = [r for r in ready if not self.push_finger_free(p, [r]) or not self.push_root_free(p, [r])]
+            if hit_ready:
+                target_x = float(by_id[p.box_id].center[0])
+                if not allow_hit_ready or p.direction[0] <= 0.3 or any(r.center[0] >= target_x - 10.0 or r.center[0] > safe_ready_x for r in hit_ready):
+                    continue
+            ok.append((p, bool(hit_ready)))
+        ok.sort(key=lambda item: (item[1], not self.push_finger_free(item[0], boxes), not self.push_root_free(item[0], boxes)))
+        return [p for p, _ in ok]
 
     def fails(self, b: Box) -> int:
         """지금 자리에서 집기에 실패한 횟수. 박스가 5mm 넘게 움직였으면 다시 센다."""
@@ -1924,7 +1936,7 @@ class LineFlow(flow.Flow):
             try:
                 self.lift_to_carry(arm, self.z0 + 40, b_use.id, box_in_grip)
                 extra_z = max(0.0, float(np.abs(box_in_grip[2, :3]) @ (np.asarray(b_use.size) / 2)) - b_use.dims[2] / 2) if b_use.tilt > MAX_TILT else 0.0
-                self.place(arm, b_use.id, box_in_grip, (slot, 0.0), 0.0, self.z0 + extra_z)
+                self.place(arm, b_use.id, box_in_grip, (slot, 0.0), 0.0, self.z0 + extra_z, prefer_high=True)
             except Unreachable as error:
                 info = self._perc_info.get(b_use.id) if self.perception != "gt" else None
                 note = f" (인지 종류 {info['est_type']} vs 정답 {info['gt_type']}, 위치 오차 {info['pos_mm']}mm)" if info else ""
@@ -2058,7 +2070,7 @@ class LineFlow(flow.Flow):
                     try:
                         self.lift_to_carry(arm, self.z0 + 40, b_use.id, box_in_grip)
                         extra_z = max(0.0, float(np.abs(box_in_grip[2, :3]) @ (np.asarray(b_use.size) / 2)) - b_use.dims[2] / 2) if b_use.tilt > MAX_TILT else 0.0
-                        self.place(arm, b_use.id, box_in_grip, spot, 0.0, self.z0 + extra_z)
+                        self.place(arm, b_use.id, box_in_grip, spot, 0.0, self.z0 + extra_z, prefer_high=True)
                     except Unreachable as error:
                         log("실패", f"Arm 1이 {b_use.id}을 ({spot[0]:.0f}, {spot[1]:.0f})에 치우지 못함 ({error})", box=b_use.id)
                         self.release_attach(b_use.id)
@@ -2405,7 +2417,7 @@ class LineFlow(flow.Flow):
                     front_ok = bool(ready) and not (todo and max(b.center[0] for b in todo) > max(b.center[0] for b in ready))
                     if not front_ok and pushes_in_row < 4:
                         pushed_alt = False
-                        for p in self.push_options(boxes, todo)[:4]:
+                        for p in self.push_options(boxes, todo, allow_hit_ready=False)[:4]:
                             try:
                                 self._log_planned("밀기", p.box_id)
                                 self.push(p)
