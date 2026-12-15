@@ -22,7 +22,8 @@ from .paths import require_so101
 
 DENSITY_LEVELS = ("low", "medium", "high")
 ARM_NAMES = ("arm1", "arm2")
-LAYOUT_BELT, LAYOUT_TRAY = "belt", "tray"
+LAYOUT_BELT, LAYOUT_TRAY, LAYOUT_CONVEYOR = "belt", "tray", "conveyor"
+BELT_JOINT, BELT_MARKS = "belt_slide", "belt_marks"  # 움직이는 벨트의 관절과, 움직임을 보여 주는 줄무늬
 
 
 def layout_of(cfg: Config) -> str:
@@ -472,13 +473,20 @@ def build_model(cfg: Config, boxes: list[BoxSpec]) -> tuple[mujoco.MjModel, Scen
     friction = float(surface.friction)
     body.add_geom(name="table", type=plane_type, size=[1.5, 1.5, 0.05], pos=[0, 0, table_z], rgba=[0.55, 0.57, 0.6, 1])
     sx, sy = surface.x_range, surface.y_range
-    body.add_geom(
+    moving = layout_of(cfg) == LAYOUT_CONVEYOR
+    surface_pos = [sum(sx) / 2.0, sum(sy) / 2.0, -float(surface.thickness) / 2.0]
+    # 움직이는 벨트는 진행 방향 미끄럼 관절에 얹는다. 속도는 SimWorld가 매 걸음 정해 준다.
+    belt = body.add_body(name="belt", pos=surface_pos) if moving else body
+    if moving:
+        belt.add_joint(name=BELT_JOINT, type=mujoco.mjtJoint.mjJNT_SLIDE, axis=[1, 0, 0])
+    belt.add_geom(
         name="surface",
         type=box_type,
-        pos=[sum(sx) / 2.0, sum(sy) / 2.0, -float(surface.thickness) / 2.0],
+        pos=[0.0, 0.0, 0.0] if moving else surface_pos,
         size=[(sx[1] - sx[0]) / 2.0, (sy[1] - sy[0]) / 2.0, float(surface.thickness) / 2.0],
         friction=[friction, 0.005, 0.0001],
         rgba=[0.16, 0.17, 0.19, 1],
+        **({"mass": 200.0} if moving else {}),  # 박스의 마찰력으로는 속도가 바뀌지 않을 만큼 무겁게
     )
     body.add_light(pos=[0.0, 0.0, 1.5], diffuse=[0.8, 0.8, 0.8])
     body.add_light(pos=[0.4, -0.4, 1.2], diffuse=[0.3, 0.3, 0.3])
@@ -495,13 +503,17 @@ def build_model(cfg: Config, boxes: list[BoxSpec]) -> tuple[mujoco.MjModel, Scen
             rgba=rgba,
         )
 
-    marker("work_zone", cfg.work_zone.x_range, cfg.work_zone.y_range, [0.25, 0.27, 0.32, 1])
+    if moving:
+        _add_conveyor_line(cfg, body, table_z, friction)
+    else:
+        marker("work_zone", cfg.work_zone.x_range, cfg.work_zone.y_range, [0.25, 0.27, 0.32, 1])
     if layout_of(cfg) == LAYOUT_TRAY:
         _add_pile_tray(cfg, body, table_z, friction)
     slot = cfg.scan_slot
     slot_x = [slot.center[0] - slot.size[0] / 2.0, slot.center[0] + slot.size[0] / 2.0]
     slot_y = [slot.center[1] - slot.size[1] / 2.0, slot.center[1] + slot.size[1] / 2.0]
-    marker("scan_slot", slot_x, slot_y, [0.1, 0.45, 0.25, 1])
+    if not moving:
+        marker("scan_slot", slot_x, slot_y, [0.1, 0.45, 0.25, 1])
 
     # 격리 트레이: 탁자 위에 받침을 두어 작업면과 같은 높이로 맞춘다. 낮은 벽이 있다.
     tray = cfg.get("isolation_tray")
@@ -620,6 +632,92 @@ def _add_pile_tray(cfg: Config, body, table_z: float, friction: float) -> None:
             friction=[float(tray.wall_friction), 0.005, 0.0001],
             rgba=[0.45, 0.47, 0.52, 1],
         )
+
+
+def conveyor_spawn_x(cfg: Config) -> float:
+    """박스가 벨트에 놓이는 자리(상류 끝의 스캔 터널 안)."""
+    return float(cfg.surface.x_range[0]) + float(cfg.conveyor.spawn_inset)
+
+
+def conveyor_tunnel_x(cfg: Config) -> tuple[float, float]:
+    """스캔 터널이 덮는 구간."""
+    start = float(cfg.surface.x_range[0])
+    return start, start + float(cfg.conveyor.tunnel.length)
+
+
+def _add_conveyor_line(cfg: Config, body, table_z: float, friction: float) -> None:
+    """움직이는 벨트 둘레의 설비: 줄무늬, 옆 프레임과 롤러, 스캔 터널, 목적지별 팔레트, 놓친 박스 수거함.
+
+    박스와 닿는 것은 팔레트, 수거함, 스캔 터널의 옆벽과 뒷벽이다. 나머지는 보이기만 한다.
+    """
+    line = cfg.conveyor
+    sx, sy = cfg.surface.x_range, cfg.surface.y_range
+    half_y = (sy[1] - sy[0]) / 2.0
+    cy = sum(sy) / 2.0
+    box_type, cylinder = mujoco.mjtGeom.mjGEOM_BOX, mujoco.mjtGeom.mjGEOM_CYLINDER
+
+    def visual(parent, name, geom_type, pos, size, rgba, **extra):
+        parent.add_geom(name=name, type=geom_type, pos=pos, size=size, rgba=rgba, contype=0, conaffinity=0, **extra)
+
+    # 줄무늬: 벨트와 같은 속도로 움직여 벨트가 도는 것을 보여 준다. 한 간격을 가면 처음 자리로 돌아온다.
+    pitch = float(line.stripe_pitch)
+    marks = body.add_body(name=BELT_MARKS, mocap=True, pos=[0.0, 0.0, 0.0])
+    x = sx[0] + 0.004
+    index = 0
+    while x + pitch <= sx[1] - 0.004 + 1e-9:
+        visual(marks, f"belt_mark{index}", box_type, [x, cy, 0.0003], [0.003, half_y - 0.004, 0.0003], [0.26, 0.28, 0.31, 1])
+        x, index = x + pitch, index + 1
+
+    # 옆 프레임과 양 끝 롤러
+    frame_color, roller_r = [0.55, 0.57, 0.6, 1], float(cfg.surface.thickness) / 2.0
+    for side, name in ((1.0, "left"), (-1.0, "right")):
+        y = cy + side * (half_y + 0.006)
+        visual(body, f"belt_frame_{name}", box_type, [sum(sx) / 2.0, y, -0.012], [(sx[1] - sx[0]) / 2.0 + roller_r, 0.005, 0.014], frame_color)
+        legs = max(2, int(round((sx[1] - sx[0]) / 0.4)) + 1)
+        for index in range(legs):
+            x_leg = sx[0] + 0.03 + (sx[1] - sx[0] - 0.06) * index / (legs - 1)
+            visual(body, f"belt_leg_{name}_{index}", box_type, [x_leg, y, (table_z - 0.026) / 2.0], [0.006, 0.005, (-0.026 - table_z) / 2.0], frame_color)
+    for end, x_end in (("in", sx[0]), ("out", sx[1])):
+        visual(body, f"belt_roller_{end}", cylinder, [x_end, cy, -roller_r], [roller_r, half_y], [0.3, 0.31, 0.33, 1], quat=[0.7071068, 0.7071068, 0.0, 0.0])
+
+    # 스캔 터널: 박스가 여기서 나온다. 안에서 바코드를 읽어 목적지를 안다고 본다. 덮개가 상단 카메라를 가린다.
+    # 옆벽과 뒷벽은 박스와 닿는다. 겹쳐 떨어진 박스가 굴러도 벨트 밖으로 나가지 않게 하는 가드다.
+    tunnel = line.tunnel
+    tx, height = conveyor_tunnel_x(cfg), float(tunnel.height)
+    t_half = (tx[1] - tx[0]) / 2.0
+    tunnel_color = [0.2, 0.33, 0.5, 1]
+    visual(body, "tunnel_roof", box_type, [sum(tx) / 2.0, cy, height + 0.003], [t_half, half_y + 0.014, 0.003], tunnel_color)
+    for side, name in ((1.0, "left"), (-1.0, "right")):
+        body.add_geom(name=f"tunnel_wall_{name}", type=box_type, pos=[sum(tx) / 2.0, cy + side * (half_y + 0.003), height / 2.0], size=[t_half, 0.003, height / 2.0], rgba=tunnel_color)
+    body.add_geom(name="tunnel_wall_back", type=box_type, pos=[tx[0] - 0.003, cy, height / 2.0], size=[0.003, half_y + 0.006, height / 2.0], rgba=tunnel_color)
+    visual(body, "tunnel_light", box_type, [tx[1] - 0.004, cy, height - 0.002], [0.002, half_y, 0.002], [0.9, 0.2, 0.2, 1])
+
+    # 목적지별 팔레트. 윗면이 벨트 윗면과 같은 높이다.
+    for name, pallet in line.pallets.items():
+        px, py = float(pallet.center[0]), float(pallet.center[1])
+        hx, hy = float(pallet.size[0]) / 2.0, float(pallet.size[1]) / 2.0
+        body.add_geom(
+            name=f"pallet_{name}",
+            type=box_type,
+            pos=[px, py, table_z / 2.0],
+            size=[hx, hy, -table_z / 2.0],
+            friction=[friction, 0.005, 0.0001],
+            rgba=[*[float(v) * 0.55 for v in pallet.color], 1],
+        )
+        for index, slot in enumerate(pallet.slots):
+            visual(body, f"pallet_{name}_slot{index}", box_type, [float(slot[0]), float(slot[1]), 0.0002], [0.022, 0.042, 0.0002], [*[float(v) for v in pallet.color], 1])
+
+    # 놓친 박스 수거함: 벨트 끝 아래. 탁자 위에 낮은 벽을 둘러 떨어진 박스가 흩어지지 않게 한다.
+    bin_cfg = line.reject_bin
+    bin_start = float(sx[1]) + float(bin_cfg.gap)
+    bx, by = (bin_start, bin_start + float(bin_cfg.length)), bin_cfg.y_range
+    wall_h, wall_t = float(bin_cfg.wall_height) / 2.0, 0.003
+    bcx, bcy, bhx, bhy = sum(bx) / 2.0, sum(by) / 2.0, (bx[1] - bx[0]) / 2.0, (by[1] - by[0]) / 2.0
+    visual(body, "reject_floor", box_type, [bcx, bcy, table_z + 0.0003], [bhx, bhy, 0.0003], [0.45, 0.18, 0.18, 1])
+    for index, (dx, dy, hx, hy) in enumerate(
+        ((bhx + wall_t, 0, wall_t, bhy + 2 * wall_t), (0, bhy + wall_t, bhx, wall_t), (0, -bhy - wall_t, bhx, wall_t))
+    ):
+        body.add_geom(name=f"reject_wall{index}", type=box_type, pos=[bcx + dx, bcy + dy, table_z + wall_h], size=[hx, hy, wall_h], rgba=[0.6, 0.25, 0.25, 1])
 
 
 def box_at(
