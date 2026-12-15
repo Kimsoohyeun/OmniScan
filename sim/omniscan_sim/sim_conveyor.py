@@ -46,6 +46,7 @@ class FeedItem:
     destination: str
     on_top: bool = False  # 앞 박스 위에 겹쳐 떨어진다(앞 박스가 아직 터널 안에 있을 때)
     offset: tuple[float, float] = (0.0, 0.0)  # 겹쳐 떨어질 때 아래 박스 중심에서 벗어나는 거리
+    kind: str = ""  # 박스 종류의 이름(`conveyor.box_types`에서 뽑았을 때). 기록용
 
 
 @dataclass(frozen=True)
@@ -107,24 +108,38 @@ def draw_arrival(rng: np.random.Generator, cfg: Config, size, on_side: bool, fir
         gap = float(rng.uniform(*burst))
     else:
         short = stack_ratio * sum(stack) / 2.0 + burst_ratio * sum(burst) / 2.0
+        cap = float(line.max_gap_ratio)
         mean = max(0.1, (float(line.mean_interval) - short) / max(1e-6, 1.0 - stack_ratio - burst_ratio))
-        gap = min(float(rng.exponential(mean)), float(line.max_gap_ratio) * mean)
+        mean /= 1.0 - math.exp(-cap)  # 상한에서 자르면 평균이 줄어든다. 그만큼 키워 전체 평균을 맞춘다
+        gap = min(float(rng.exponential(mean)), cap * mean)
     return Arrival(y, yaw, destination, color, gap, on_top, offset)
 
 
 def generate_stream(cfg: Config, seed: int, count: int | None = None) -> tuple[list[BoxSpec], list[FeedItem]]:
     """들어올 박스들과 들어오는 시각. 같은 시드는 같은 흐름을 낸다.
 
-    박스의 자세는 벨트에 놓이는 순간의 것이다. 크기, 놓인 자세, 좌우 위치, 방향, 간격, 목적지, 색을 무작위로 뽑는다.
+    박스의 자세는 벨트에 놓이는 순간의 것이다. 크기(종류), 놓인 자세, 좌우 위치, 방향, 간격, 목적지, 색을 무작위로 뽑는다.
+    크기는 `conveyor.box_types`가 있으면 그 종류 가운데 하나이고, 없으면 `boxes.size_range` 안에서 고르게 뽑는다.
     시각은 "이때부터 들어올 수 있다"는 뜻이다. 터널 안의 자리가 앞 박스와 겹치면 겹치지 않을 때까지 늦게 들어온다.
     """
     line = cfg.conveyor
     rng = np.random.default_rng([9001, int(seed)])
-    ranges = cfg.boxes.size_range
+    types = line.get("box_types")
+    if types:
+        names = list(types)
+        weights = np.array([float(types[name].weight) for name in names])
+        weights = weights / weights.sum()
+    else:
+        ranges = cfg.boxes.size_range
     specs, feed = [], []
     when = float(line.first_delay)
     for box_id in range(int(line.count if count is None else count)):
-        size = tuple(float(rng.uniform(*r)) for r in (ranges.length, ranges.width, ranges.height))
+        if types:  # 정해진 종류 가운데 하나
+            kind = names[int(rng.choice(len(names), p=weights))]
+            size = tuple(float(v) for v in types[kind].size)
+        else:  # 범위 안에서 고르게
+            kind = ""
+            size = tuple(float(rng.uniform(*r)) for r in (ranges.length, ranges.width, ranges.height))
         mass = float(rng.uniform(*cfg.boxes.mass_range))
         on_side = bool(rng.random() < float(line.on_side_ratio))
         arrival = draw_arrival(rng, cfg, size, on_side, first=box_id == 0)
@@ -136,7 +151,7 @@ def generate_stream(cfg: Config, seed: int, count: int | None = None) -> tuple[l
             barcode_face="side" if on_side else "top",  # 놓였을 때 위를 향하는 면
             rgba=(*arrival.color, 1.0),
         ))
-        feed.append(FeedItem(box_id, when, arrival.destination, arrival.on_top, arrival.offset))
+        feed.append(FeedItem(box_id, when, arrival.destination, arrival.on_top, arrival.offset, kind))
     return specs, feed
 
 
@@ -432,7 +447,11 @@ class SimPalletStation(PalletStation):
         up_axis = int(np.argmax(np.abs(rot[2, :])))
         tilt = math.acos(float(np.clip(abs(rot[2, up_axis]), 0.0, 1.0)))
         position_error = float(np.linalg.norm(pos[:2] - np.array(slot.target.center)))
-        yaw_error = abs(angle_diff(math.atan2(rot[1, 0], rot[0, 0]), slot.target.yaw, math.pi))
+        # 방향은 바닥에 닿은 면의 변으로 잰다(인지가 박스의 방향을 정하는 방식과 같다). 세워져 놓인 박스는 길이 축이
+        # 위를 향하므로 길이 축으로는 잴 수 없다. 바닥에 닿은 면이 정사각형이면 90° 돌아가도 같은 자세다.
+        _, half, lying_yaw = footprint(world.specs[box_id].size, pos, rot)
+        period = math.pi / 2.0 if abs(half[0] - half[1]) < 0.0005 else math.pi
+        yaw_error = abs(angle_diff(lying_yaw, slot.target.yaw, period))
         problems = []
         if pos[2] < FALL_Z or tilt > math.radians(15.0):
             problems.append("normal")

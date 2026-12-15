@@ -12,6 +12,7 @@ import sys
 
 import _bootstrap  # noqa: F401
 
+import yaml
 from PIL import Image
 
 from omniscan_sim.config import load_config, set_by_path
@@ -51,7 +52,7 @@ def parse_overrides(pairs: list[str]) -> dict:
         try:
             value = float(text) if "." in text or "e" in text.lower() else int(text)
         except ValueError:
-            value = text
+            value = yaml.safe_load(text)  # 목록([0.0, -0.2, 0.05]), true/false, null, 그 밖의 글자
         set_by_path(overrides, key, value)
     return overrides
 
