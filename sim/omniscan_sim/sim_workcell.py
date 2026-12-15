@@ -8,6 +8,7 @@ from .ik import ArmKinematics, ArmMount, GripperGeometry
 from .interfaces import PlaceTarget, Workcell
 from .perception_gt import GroundTruthPerception
 from .primitives import ArmDriver, IKPicker, IKPusher, MotionParams
+from .scene import LAYOUT_TRAY, layout_of
 from .sim_backend import SimGraspMonitor, SimIsolationStation, SimScanStation, SimWorld
 
 _KINEMATICS: ArmKinematics | None = None
@@ -38,7 +39,23 @@ def make_driver(world: SimWorld, arm_name: str) -> ArmDriver:
 
 def make_workcell(world: SimWorld) -> Workcell:
     cfg = world.cfg
-    slot, tray = cfg.scan_slot, cfg.isolation_tray
+    slot, tray = cfg.scan_slot, cfg.get("isolation_tray")
+    scan_target = PlaceTarget((float(slot.center[0]), float(slot.center[1])), math.radians(float(slot.yaw)))
+    if layout_of(cfg) == LAYOUT_TRAY:
+        # 고정 트레이: Arm 1 하나가 밀기와 집기를 모두 한다. 같은 팔이므로 구동기를 함께 쓴다.
+        driver = make_driver(world, "arm1")
+        return Workcell(
+            clock=world.clock,
+            perception=GroundTruthPerception(world),
+            pusher=IKPusher(driver, world.clock, cfg),
+            work_zone=(tuple(cfg.work_zone.x_range), tuple(cfg.work_zone.y_range)),
+            surface=(tuple(cfg.surface.x_range), tuple(cfg.surface.y_range)),
+            picker=IKPicker(driver, world.clock, cfg, SimGraspMonitor(world), shared_gripper()),
+            scan_station=SimScanStation(world),
+            scan_target=scan_target,
+            tray_target=None,
+            isolation=SimIsolationStation(world),
+        )
     return Workcell(
         clock=world.clock,
         perception=GroundTruthPerception(world),
@@ -47,7 +64,7 @@ def make_workcell(world: SimWorld) -> Workcell:
         surface=(tuple(cfg.surface.x_range), tuple(cfg.surface.y_range)),
         picker=IKPicker(make_driver(world, "arm2"), world.clock, cfg, SimGraspMonitor(world), shared_gripper()),
         scan_station=SimScanStation(world),
-        scan_target=PlaceTarget((float(slot.center[0]), float(slot.center[1])), math.radians(float(slot.yaw))),
+        scan_target=scan_target,
         tray_target=PlaceTarget((float(tray.center[0]), float(tray.center[1])), 0.0),
         isolation=SimIsolationStation(world),
     )

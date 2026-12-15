@@ -14,6 +14,7 @@
 | M3 | 밀어서 드러내기 (Arm 1) | 완료 |
 | M4 | 집어서 바르게 놓기 (Arm 2) | 완료 |
 | M5 | 한 더미 끝까지 처리하고 평가 | 완료 |
+| 추가 | 고정 트레이 + 한 팔(Arm 1) 구조의 비교 실험 | 완료. [아래](#고정-트레이--한-팔-구조-추가-실험) |
 
 ## 설치
 
@@ -44,6 +45,8 @@ python sim/scripts/run_pick.py --noise-sweep   # M4: 인지 오차를 넣었을 
 python sim/scripts/measure_gripper.py  # M4: 그리퍼가 벌어지는 폭, 집을 수 있는 박스 폭의 범위
 python sim/scripts/run_episode.py      # M5: 더미 하나를 끝까지 처리하고 일어난 일을 순서대로 출력
 python sim/scripts/run_eval.py         # M5: 밀집도 3 × 시드 20 × 조건 3을 돌리고 집계표 출력 (sim/out/eval/ 에 로그)
+python sim/scripts/reach_tray.py       # 고정 트레이: Arm 1이 닿는 범위로 트레이 크기와 팔 위치 확인
+python sim/scripts/run_tray_eval.py    # 고정 트레이: 푸셔 폭, 벽, 밀기의 효과 비교 (sim/out/tray_eval/ 에 로그)
 python -m pytest sim/tests             # 테스트
 ```
 
@@ -54,6 +57,7 @@ sim/
   requirements.txt       확인한 버전으로 고정한 의존성
   setup_assets.py        SO-101 모델 내려받기
   configs/default.yaml   배치, 박스 규격, 마찰, 밀집도 정의
+  configs/tray.yaml      고정 트레이 + 한 팔 구조. default.yaml을 읽고 다른 값만 덮어쓴다
   omniscan_sim/
     interfaces.py        로봇암·카메라·인지·작업 기술의 추상 인터페이스
     config.py            설정 파일 읽기
@@ -62,6 +66,7 @@ sim/
     scene.py             워크셀 장면과 더미 생성
     sim_backend.py       인터페이스의 MuJoCo 구현 (물리 세계, 팔, 상단 카메라)
     perception_gt.py     시뮬레이션 정답으로 만드는 인지 결과
+    grasp_model.py       집을 때 두 손가락이 내려갈 자리의 크기 (인지와 밀기 정책이 함께 쓴다)
     ik.py                SO-101 기구학과 역기구학
     primitives.py        밀기, 집어서 놓기 동작 (RobotArm 인터페이스와 역기구학만 사용)
     push_policy.py       어디를 어느 방향으로 밀지 정하는 규칙 (규칙 기반 v0, 무작위)
@@ -347,6 +352,74 @@ python sim/scripts/run_episode.py --density high --seed 3 --condition push --ima
 | 높음 | 5.6% | 84.4% | 93.8% | +9.4%p | 1.60 |
 
 성공률은 "스캔 슬롯에 바르게 놓였다고 판정된 박스의 비율"이다. 디코딩은 하지 않는다. 인지가 정답이고 Arm 2가 스크립트로 움직일 때의 값이며, 읽는 법과 한계는 결과 문서에 있다.
+
+## 고정 트레이 + 한 팔 구조 (추가 실험)
+
+[수정 계획서 v2](../docs/작업/Kimsoohyeun/수정계획서_v2.md)의 Stage 1을 "낮은 벽이 있는 고정 트레이에서 Arm 1 한 대가 밀기와 집기를 모두 하고, 집은 박스를 벨트 위 정해진 자리에 한 개씩 놓는다"는 구조로 따져 본 것이다. 결과와 가정, 실패 사례는 [docs/시뮬레이션_결과_v2.md](../docs/시뮬레이션_결과_v2.md)에 있다. 위의 벨트 위 두 팔 구조(M1~M5)는 그대로 있고, 설정 파일로 구조를 고른다.
+
+### 설정으로 구조 고르기
+
+`configs/tray.yaml`은 첫머리의 `base: default.yaml`로 기본 설정을 읽고 다른 값만 덮어쓴다. 값을 `null`로 덮으면 "쓰지 않는다"는 뜻이다(`arm2: null`, `isolation_tray: null`).
+
+```python
+from omniscan_sim.config import load_config
+cfg = load_config()          # 벨트 위 두 팔 (default.yaml)
+cfg = load_config("tray")    # 고정 트레이 + 한 팔 (tray.yaml)
+```
+
+| 설정 | 뜻 |
+| --- | --- |
+| `layout: tray` | 트레이 바닥과 벽 네 면을 만들고, 작업 구역을 벽으로 막힌 곳으로 본다. 없거나 `belt`면 기존 구조 |
+| `arms.arm2: null` | Arm 2를 만들지 않는다. Arm 1이 밀기와 집기를 모두 맡는다 |
+| `isolation_tray: null` | 격리 트레이가 없다. 처리하지 못한 박스는 사람에게 넘긴 것으로 기록한다 |
+| `pusher.plate_width` | Arm 1 고정 손가락 바깥면에 붙이는 납작 푸셔의 폭. 0이면 닫은 그리퍼 그대로 민다 |
+| `gripper.body_friction` | 손가락 몸통의 마찰. 적으면 패드 마찰은 안쪽 면에만 건다. 없으면 기존 모델(손가락 전체에 패드 마찰) |
+| `grasp.finger_reach`, `grasp.jaw_reach` | 집을 때 고정 손가락 쪽과 움직이는 손가락 쪽에 필요한 빈자리. 없으면 두 쪽이 같다(기존 모델) |
+| `boxes.size_range` | 박스 치수의 범위. 없으면 기존 방식(기준 치수 × 흔들림) |
+| `density.<이름>` | 더미 난이도. `layout`이 `side_by_side`, `overlap`, `two_layer`인 것이 트레이용이다 |
+
+기존 구조와 달라지는 동작:
+
+- 인지는 두 손가락의 자리를 따로 본다(`grasp_model.FingerSlots`). 한쪽에만 자리가 있으면 `BoxObservation.grasp_reversible`이 거짓이 되고, 집기는 그 방향으로만 잡는다.
+- 밀기 정책은 벽을 안다. 박스와 푸셔가 벽을 넘지 않게 하고, 푸셔가 함께 미는 박스와 벽을 따라 미끄러지는 것을 예측하며, 박스를 벽에 붙이는 밀기에 벌점을 준다.
+- `task.process_pile`에 `strict` 방식이 있다. 밀지 않고, 집을 수 있다고 본 박스만 집고, 없으면 멈춘다.
+- 격리 트레이가 없으면 바코드 면을 가리지 않고 모든 박스를 놓을 자리로 보낸다. 결과의 `scanned`는 "벨트의 놓을 자리에 올렸다"는 뜻이다.
+
+### 실행과 결과물
+
+```bash
+python sim/scripts/reach_tray.py                   # Arm 1이 닿는 범위로 트레이 크기와 팔 위치를 계산
+python sim/scripts/run_tray_eval.py                # 푸셔 3종 × 난이도 3 × 방식 3 × 시드 30, 벽·틈·회전 실험 (약 6분, 프로세스 6개)
+python sim/scripts/run_tray_eval.py --seeds 5 --parts piles --pushers 0.03   # 일부만
+python sim/scripts/run_tray_eval.py --set surface.friction=0.5 --tag friction_0.5
+```
+
+`sim/out/tray_eval/<tag>/`에 쌓인다.
+
+| 파일 | 내용 |
+| --- | --- |
+| `items.jsonl` | 박스 하나가 한 줄 |
+| `piles.csv` | 더미 하나가 한 줄 |
+| `events.jsonl` | 밀기·집기·판정 기록 |
+| `rotation.csv` | 푸셔별로 박스를 한 번 밀었을 때 돈 각 |
+| `gaps.csv` | 이웃 박스와의 틈을 바꿔 가며 집어 본 결과 |
+| `wall.csv` | 벽에 붙은 배치를 꺼내 본 결과 |
+| `summary.md`, `summary.json` | 집계표 |
+
+같은 시드는 같은 결과를 낸다. 프로세스 수(`--workers`)를 바꿔도 로그가 같다.
+
+### 결과 요약 (시뮬레이션, 시드 30개)
+
+더미를 모두 비운 비율이다. 읽는 법과 한계는 결과 문서에 있다.
+
+| 푸셔 | 방식 | 1수준 붙음 | 1수준 일부 가려짐 | 2수준 2층 |
+| --- | --- | --- | --- | --- |
+| 닫은 그리퍼 그대로 | 밀지 않고 바로 집기 | 6.7% | 63.3% | 40.0% |
+| 닫은 그리퍼 그대로 | 밀어서 드러낸 뒤 집기 | 63.3% | 93.3% | 70.0% |
+| 납작 푸셔 30mm | 밀지 않고 바로 집기 | 0.0% | 56.7% | 33.3% |
+| 납작 푸셔 30mm | 밀어서 드러낸 뒤 집기 | 100.0% | 100.0% | 80.0% |
+| 납작 푸셔 60mm | 밀지 않고 바로 집기 | 0.0% | 53.3% | 26.7% |
+| 납작 푸셔 60mm | 밀어서 드러낸 뒤 집기 | 36.7% | 80.0% | 40.0% |
 
 ## 확인한 환경
 

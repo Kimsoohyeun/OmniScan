@@ -45,6 +45,7 @@ class BoxObservation:
     has_box_on_top: bool = False
     grasp_yaw: float | None = None  # 집는 방향(두 손가락을 잇는 선)의 방향각
     grasp_width: float | None = None  # 집는 방향의 박스 폭
+    grasp_reversible: bool = True  # 180도 뒤집어 잡아도 되는가. 거짓이면 고정 손가락이 grasp_yaw의 반대쪽에 와야 한다
     reason: str = ""  # 파지 불가 사유. 파지 가능이면 빈 문자열
 
     @property

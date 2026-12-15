@@ -1,0 +1,85 @@
+# 고정 트레이 + 한 팔(Arm 1) 구조의 설정. 수정 계획서 v2의 Stage 1을 시뮬레이션으로 따져 보려는 것이다.
+#
+# default.yaml을 먼저 읽고 아래 값만 덮어쓴다. 단위와 표기는 default.yaml과 같다(m, deg, kg, 초).
+# 좌표계: 트레이 안쪽 바닥이 z=0이고 트레이 중심이 원점. 벨트는 트레이의 +x 쪽에 있고 윗면이 z=0이다.
+# "가정"이라고 적힌 값은 팀이 정하지 않았거나 실측하지 않은 값이다. 근거는 docs/시뮬레이션_결과_v2.md에 있다.
+base: default.yaml
+
+layout: tray                 # belt(기본): 벨트 위에서 두 팔이 작업 / tray: 고정 트레이에서 Arm 1이 밀기와 집기를 모두 한다
+
+tray:
+  size: [0.20, 0.18]         # 안쪽 가로(x), 세로(y). 도달 범위 계산으로 정한 권장값 (reach_tray.py)
+  wall_height: 0.02          # 가정. v2의 "낮은 벽", sim_isaac의 임시값과 같다
+  wall_thickness: 0.004
+  wall_friction: 0.4         # 가정
+  start_margin: 0.015        # 가정. 더미를 처음 놓을 때 벽에서 띄우는 거리
+
+work_zone:                   # 트레이 안쪽. tray.size와 같아야 한다
+  x_range: [-0.10, 0.10]
+  y_range: [-0.09, 0.09]
+
+surface:                     # 벨트(멈춘 상태). 폭 150mm는 실측값(v2.1 4.1). 길이는 놓을 자리 주변 300mm만 만든다(실측 450mm)
+  x_range: [0.12, 0.42]
+  y_range: [-0.075, 0.075]
+
+arms:
+  arm1:                      # 어깨 회전축이 트레이 중심에서 -y로 150mm, 가까운 안쪽 벽에서 60mm
+    base_pos: [0.0, -0.189, 0.08]    # z = 베이스 바닥이 트레이 바닥·벨트 윗면보다 높은 정도
+    base_yaw: 90
+    home: [-90, -100, 90, 75, 0]     # 트레이 밖(-x 쪽)으로 접어 상단 카메라를 가리지 않는다
+    home_gripper: -10
+    tool_y_range: [-1.0, 1.0]        # 상대 팔이 없으므로 제한하지 않는다
+  arm2: null                 # 이 구조에서는 쓰지 않는다
+
+scan_slot:                   # 벨트 위의 "놓을 자리". 집은 박스를 한 개씩 여기에 놓는다
+  center: [0.17, 0.0]
+  yaw: 0
+  size: [0.10, 0.08]
+  tolerance:                 # "벨트에 올렸다"의 기준. 가정. 바코드 면과 방향은 따지지 않는다(판독은 범위 밖)
+    normal: 180
+    position: 0.03
+    yaw: 90
+  yaw_period: 180
+
+isolation_tray: null         # 격리 트레이 없음. 처리하지 못한 박스는 사람에게 넘긴다
+
+camera:
+  position: [0.0, 0.0, 0.525]        # 트레이 바닥에서 52.5cm (v2: 50~55cm)
+
+boxes:
+  size_range:                # 가정. 어떤 면으로 놓여도 잡는 폭이 40mm 이하가 되도록 폭과 높이를 40mm 이하로 둔다
+    length: [0.050, 0.080]
+    width: [0.030, 0.040]
+    height: [0.025, 0.040]
+
+density:                     # 더미 난이도 (v2 4.1). 배치 방식은 scene.py에 있다
+  l1_stuck:   {count: [2, 3], layout: side_by_side, gap: 0.0006, max_shift: 0.010}
+  l1_covered: {count: [2, 3], layout: overlap, gap: 0.0006, max_shift: 0.010, drop_height: 0.004, cover: [0.3, 0.8]}
+  l2_stack:   {count: [3, 5], layout: two_layer, gap: 0.0006, drop_height: 0.004, cover: [0.0, 0.6]}
+
+gripper:
+  body_friction: 0.4         # 가정. 손가락 몸통(옆면, 바깥면)의 마찰. 패드 마찰(pad_friction)은 안쪽 면에만 건다
+                             # default.yaml에는 없는 값이다. 없으면 손가락 전체에 패드 마찰을 건다(기존 모델)
+
+grasp:
+  max_width: 0.042           # 잡는 폭 40mm 이하(v2 5.3) + 여유 2mm. 박스의 길이 방향(50~80mm)으로는 잡지 않는다
+  finger_reach: 0.020        # 고정 손가락 쪽에 필요한 빈 자리: 박스 옆면에서의 거리
+  jaw_reach: 0.028           # 움직이는 손가락 쪽. 비스듬히 벌어져 고정 손가락보다 넓은 자리가 필요하다 (gap 실험으로 잰 값)
+  jaw_width: 0.020
+
+pusher:                      # Arm 1 그리퍼에 붙이는 납작 푸셔. 고정 손가락의 바깥면에 붙인다
+  plate_width: 0.0           # 0이면 붙이지 않고 닫은 그리퍼 그대로 민다. 비교: 0.030, 0.060
+  plate_thickness: 0.003     # 가정
+  plate_height: 0.025        # 가정. 손가락 끝에서 위로
+  plate_friction: 0.4        # 가정. 3D 프린팅 면
+  finger_back: 0.011         # 그리퍼 끝 기준점(고정 손가락 안쪽 면)에서 고정 손가락 바깥면까지. 충돌 형상에서 잰 값
+  tool_half_depth: 0.015     # 판을 붙였을 때 닫은 그리퍼가 미는 방향으로 차지하는 반길이
+  slot_margin: 0.006         # 판이 내려갈 자리를 볼 때 판 폭에 더하는 여유
+
+motion:
+  transit_height: 0.09       # 2층 더미(높이 80mm 이하) 위를 지나는 높이
+
+push:
+  keep_y: 1.0                # 벨트 구조에서 두 팔이 닿는 띠를 지키던 제한. 여기서는 쓰지 않는다
+  wall_overlap: 0.010        # 면의 가운데가 아니라 끝에 걸쳐 밀 때 푸셔가 그 면에 걸치는 폭
+  wall_angle: 20             # 벽에 붙은 박스의 끝면을 밀 때 안쪽으로 트는 각. 푸셔 면의 마찰(0.4)이 받쳐 주는 각 약 22도보다 작게

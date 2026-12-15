@@ -15,6 +15,7 @@ from pathlib import Path
 import numpy as np
 from PIL import Image
 
+from .grasp_model import FingerSlots
 from .interfaces import BarcodeFace, BoxObservation, CameraFrame, HeightMap, Observation, Perception
 from .scene import BARCODE_AXES
 from .sim_backend import SimWorld
@@ -26,6 +27,7 @@ class GroundTruthPerception(Perception):
     def __init__(self, world: SimWorld):
         self.world = world
         self.cfg = world.cfg
+        self.slots = FingerSlots.from_config(world.cfg)
         self.last_frame: CameraFrame | None = None
 
     # ------------------------------------------------------------ 관측
@@ -44,10 +46,10 @@ class GroundTruthPerception(Perception):
 
         points = frame.to_points().reshape(-1, 3)
         owner = seg.reshape(-1)
-        sx, sy = self.cfg.surface.x_range, self.cfg.surface.y_range
+        x_lo, x_hi, y_lo, y_hi = world.view_bounds()
         near = (
-            (points[:, 0] > sx[0] - 0.05) & (points[:, 0] < sx[1] + 0.05)
-            & (points[:, 1] > sy[0] - 0.05) & (points[:, 1] < sy[1] + 0.05)
+            (points[:, 0] > x_lo) & (points[:, 0] < x_hi)
+            & (points[:, 1] > y_lo) & (points[:, 1] < y_hi)
             & (points[:, 2] > -0.01)
         )
         heightmap = HeightMap(points=points[near], owner=owner[near])
@@ -100,7 +102,7 @@ class GroundTruthPerception(Perception):
         else:
             barcode = BarcodeFace.SIDE
 
-        grasp_yaw, grasp_width, reason = None, None, ""
+        grasp_yaw, grasp_width, reason, reversible = None, None, "", True
         if occlusion > float(cfg.perception.occlusion_threshold):
             reason = "occluded"
         elif covered:
@@ -108,7 +110,7 @@ class GroundTruthPerception(Perception):
         elif tilt > math.radians(float(cfg.perception.max_grasp_tilt)):
             reason = "tilted"
         else:
-            grasp_yaw, grasp_width, reason = self._find_grasp(box_id, pos, yaw, size, heightmap)
+            grasp_yaw, grasp_width, reason, reversible = self._find_grasp(box_id, pos, yaw, size, heightmap)
 
         return BoxObservation(
             id=box_id,
@@ -122,17 +124,24 @@ class GroundTruthPerception(Perception):
             has_box_on_top=covered,
             grasp_yaw=grasp_yaw,
             grasp_width=grasp_width,
+            grasp_reversible=reversible,
             reason=reason,
         )
 
     def _find_grasp(self, box_id, pos, yaw, size, heightmap: HeightMap):
-        """집는 방향을 고른다. 폭이 그리퍼에 맞고 양옆에 손가락이 들어갈 틈이 있어야 한다."""
-        grasp = self.cfg.grasp
+        """집는 방향을 고른다. 폭이 그리퍼에 맞고 양옆에 손가락이 들어갈 틈이 있어야 한다.
+
+        돌려주는 방향은 고정 손가락에서 움직이는 손가락을 향한다. 두 손가락의 자리가 다르면(납작 푸셔)
+        어느 쪽에 고정 손가락을 둘지도 함께 정하고, 뒤집어 잡아도 되는지를 마지막 값으로 알린다.
+        """
+        grasp, slots = self.cfg.grasp, self.slots
         top = pos[2] + size[2] / 2.0
         depth = min(float(grasp.max_depth), size[2] - float(grasp.floor_clearance))
         finger_z = top - depth  # 손가락 끝이 내려가는 높이
-        reach = float(grasp.finger_clearance) + float(grasp.finger_thickness)
-        half = (reach / 2.0, float(grasp.finger_width) / 2.0)
+
+        def free(rect, direction) -> bool:
+            center, half = rect
+            return heightmap.max_height_in_rect(center, half, direction, exclude_id=box_id) <= finger_z - 0.002
 
         candidates = [(size[1], yaw + math.pi / 2.0), (size[0], yaw)]  # (집는 폭, 집는 방향)
         too_wide = True
@@ -141,15 +150,16 @@ class GroundTruthPerception(Perception):
                 continue
             too_wide = False
             axis = np.array([math.cos(direction), math.sin(direction)])
-            free = True
-            for sign in (1.0, -1.0):
-                center = pos[:2] + sign * axis * (width / 2.0 + reach / 2.0)
-                if heightmap.max_height_in_rect(center, half, direction, exclude_id=box_id) > finger_z - 0.002:
-                    free = False
-                    break
-            if free:
-                return float(direction), float(width), ""
-        return None, None, "too_wide" if too_wide else "blocked"
+            if slots.symmetric:
+                if all(free(rect, direction) for rect in slots.rects(pos[:2], axis, width, 1.0)):
+                    return float(direction), float(width), "", True
+                continue
+            ok = [all(free(rect, direction) for rect in slots.rects(pos[:2], axis, width, flip)) for flip in (1.0, -1.0)]
+            if ok[0]:
+                return float(direction), float(width), "", ok[1]
+            if ok[1]:
+                return float(direction + math.pi), float(width), "", False
+        return None, None, "too_wide" if too_wide else "blocked", True
 
     # ------------------------------------------------------------ 저장
     def save(self, folder: str | Path, observation: Observation, tag: str = "frame") -> Path:
@@ -200,5 +210,6 @@ def observation_to_dict(box: BoxObservation) -> dict:
         "has_box_on_top": box.has_box_on_top,
         "grasp_yaw": None if box.grasp_yaw is None else round(box.grasp_yaw, 5),
         "grasp_width": None if box.grasp_width is None else round(box.grasp_width, 5),
+        "grasp_reversible": box.grasp_reversible,
         "reason": box.reason,
     }
