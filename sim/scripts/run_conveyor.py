@@ -1,0 +1,233 @@
+"""움직이는 컨베이어 라인을 여러 시드와 조건으로 돌리고 지표를 낸다.
+
+박스가 제멋대로(간격, 위치, 방향, 크기, 놓인 자세가 무작위로, 일부는 붙거나 겹쳐서) 들어오고,
+팔이 벨트를 따라가며 밀어서 떼어 놓고 집어 목적지별 팔레트에 놓는다. 집지 못한 박스는 벨트 끝의 수거함으로 떨어진다.
+
+사용법: 레포 루트에서
+  python sim/scripts/run_conveyor.py                         # 설정 그대로, 시드 0~9
+  python sim/scripts/run_conveyor.py --sweep mode            # 바로 집기만 / 밀기 추가 / 벨트 늦추기만 / 밀기 + 벨트 늦추기
+  python sim/scripts/run_conveyor.py --sweep load            # 벨트 속도와 들어오는 간격을 바꿔 가며 (한계 찾기)
+  python sim/scripts/run_conveyor.py --sweep speed_error     # 팔이 아는 벨트 속도가 실제와 다를 때
+  python sim/scripts/run_conveyor.py --seeds 3 --set conveyor.speed=0.05 --tag fast
+결과는 sim/out/conveyor/<tag>/ 에 쌓인다. 모든 값은 시뮬레이션 값이고, 벨트 속도와 간격은 가정한 값이다.
+"""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import os
+import sys
+import time
+from concurrent.futures import ProcessPoolExecutor
+
+import _bootstrap  # noqa: F401
+
+from omniscan_sim.config import load_config, set_by_path
+from omniscan_sim.conveyor_task import LineParams, run_line, summarize
+from omniscan_sim.paths import REPO_DIR, out_dir
+from omniscan_sim.push_policy import make_policy
+from omniscan_sim.sim_backend import SimWorld
+from omniscan_sim.sim_conveyor import generate_stream, make_line
+
+from run_episode import parse_overrides
+
+SWEEP_SPEEDS = (0.03, 0.05, 0.08)  # 벨트 속도(m/s)
+SWEEP_INTERVALS = (20.0, 14.0, 10.0, 7.0)  # 박스가 들어오는 간격의 평균(초)
+SWEEP_MODES = (  # (이름, conveyor.task에 덮어쓸 값)
+    ("바로 집기만", {"push": False, "slow_ratio": None}),
+    ("밀기 추가", {"push": True, "slow_ratio": None}),
+    ("혼잡할 때 벨트 늦추기만", {"push": False}),
+    ("밀기 + 혼잡할 때 벨트 늦추기", {"push": True}),
+)
+SHAPES = ("alone", "base", "top")
+SHAPE_NAMES = {"alone": "따로", "base": "겹침의 아래", "top": "겹침의 위"}
+SWEEP_SPEED_ERRORS = (-0.20, -0.10, -0.05, -0.02, 0.0, 0.02, 0.05, 0.10, 0.20)  # 팔이 아는 속도의 오차(비율)
+SUMMARY_KEYS = ("fed", "placed", "misplaced", "missed", "missed_too_wide", "lost", "unaccounted", "pick_attempts", "pick_failures", "pushes", "duration")
+
+
+def run_one(job: dict) -> dict:
+    """조건 하나, 시드 하나를 돌린다."""
+    overrides = json.loads(job["overrides"])
+    cfg = load_config(job["config"], overrides)
+    specs, feed = generate_stream(cfg, job["seed"])
+    started = time.perf_counter()
+    with SimWorld(cfg, specs) as world:
+        cell, conveyor, pallets = make_line(world, feed)
+        result = run_line(cell, LineParams.from_config(cfg), policy=make_policy("rule", cfg, job["seed"]))
+        summary = summarize(result, conveyor.fed_at, conveyor.fell_at)
+        bases = set(conveyor.stacked_on.values())
+        boxes = []
+        max_width = float(cfg.grasp.max_width)
+        for item in feed:
+            record = result.records.get(item.box_id)
+            size = world.specs[item.box_id].size
+            # 놓인 자세에서 좁은 쪽이 그리퍼보다 넓으면 집을 수 없는 박스다(정답 치수로 판단).
+            narrow = min(size[0], size[2] if conveyor._on_side[item.box_id] else size[1])
+            boxes.append({
+                "label": job["label"], "seed": job["seed"], "box": item.box_id, "destination": item.destination,
+                "fed_at": round(conveyor.fed_at[item.box_id], 2) if item.box_id in conveyor.fed_at else None,
+                "outcome": record.outcome if record else ("missed" if item.box_id in conveyor.fell_at else "unaccounted" if item.box_id in conveyor.fed_at else "not_fed"),
+                "attempts": record.attempts if record else 0,
+                "last_status": record.last_status if record else "",
+                "started_at": record.started_at if record else None,
+                "finished_at": record.finished_at if record else None,
+                "position_error": record.position_error if record else None,
+                "yaw_error": record.yaw_error if record else None,
+                "no_window_checks": result.skipped.get(item.box_id, 0),
+                "seen_graspable": item.box_id in result.seen_graspable,
+                "reasons": "+".join(sorted(result.reasons.get(item.box_id, ()))),
+                "length": round(world.specs[item.box_id].size[0], 4),
+                "width": round(world.specs[item.box_id].size[1], 4),
+                "height": round(world.specs[item.box_id].size[2], 4),
+                "on_side": bool(conveyor._on_side[item.box_id]),
+                "too_wide": bool(narrow > max_width),
+                # 들어온 모양: 다른 박스 위에 겹쳐 떨어졌다(top), 그런 박스를 얹고 있다(base), 따로 들어왔다(alone)
+                "shape": "top" if item.box_id in conveyor.stacked_on else "base" if item.box_id in bases else "alone",
+                "pushes_on": result.pushes_on.get(item.box_id, 0),
+            })
+        statuses: dict[str, int] = {}
+        for event in result.events:
+            if event["kind"] == "pick":
+                statuses[event["status"]] = statuses.get(event["status"], 0) + 1
+    return {
+        "label": job["label"], "seed": job["seed"], "speed": float(cfg.conveyor.speed),
+        "mean_interval": float(cfg.conveyor.mean_interval),
+        **summary, "missed_too_wide": sum(1 for box in boxes if box["outcome"] == "missed" and box["too_wide"]),
+        "exchanges": pallets.exchanges, "statuses": statuses,
+        "shapes": {shape: [sum(1 for b in boxes if b["shape"] == shape), sum(1 for b in boxes if b["shape"] == shape and b["outcome"] == "placed")] for shape in SHAPES},
+        "push_statuses": {status: sum(1 for e in result.events if e["kind"] == "push" and e["status"] == status) for status in sorted({e["status"] for e in result.events if e["kind"] == "push"})},
+        "wall_seconds": round(time.perf_counter() - started, 1), "boxes": boxes,
+    }
+
+
+def aggregate(rows: list[dict]) -> dict:
+    total = {key: sum(row[key] for row in rows) for key in SUMMARY_KEYS}
+    cycles = [row["cycle_time"] for row in rows if row["cycle_time"] is not None]
+    hours = total["duration"] / 3600.0
+    statuses: dict[str, int] = {}
+    for row in rows:
+        for status, count in row["statuses"].items():
+            statuses[status] = statuses.get(status, 0) + count
+    return {
+        **total,
+        "runs": len(rows),
+        "placed_ratio": total["placed"] / total["fed"] if total["fed"] else 0.0,
+        "fed_per_hour": total["fed"] / hours if hours else 0.0,
+        "throughput_per_hour": total["placed"] / hours if hours else 0.0,
+        "cycle_time": sum(cycles) / len(cycles) if cycles else None,
+        "statuses": statuses,
+        "slow": sum(row["slow_ratio_of_time"] * row["duration"] for row in rows) / total["duration"] if total["duration"] else 0.0,
+        "shapes": {shape: [sum(row["shapes"][shape][k] for row in rows) for k in (0, 1)] for shape in SHAPES},
+        "push_statuses": {status: sum(row["push_statuses"].get(status, 0) for row in rows) for status in sorted({s for row in rows for s in row["push_statuses"]})},
+    }
+
+
+def shape_table(groups: dict[str, list[dict]]) -> str:
+    """들어온 모양별로 바르게 놓은 비율."""
+    lines = [
+        "| 조건 | " + " | ".join(SHAPE_NAMES[s] for s in SHAPES) + " | 민 횟수 (결과) | 벨트를 늦춘 시간 |",
+        "|---|" + "---|" * (len(SHAPES) + 2),
+    ]
+    for label, rows in groups.items():
+        a = aggregate(rows)
+        cells = [f"{a['shapes'][s][1]}/{a['shapes'][s][0]} ({100 * a['shapes'][s][1] / a['shapes'][s][0]:.1f}%)" if a["shapes"][s][0] else "-" for s in SHAPES]
+        pushes = json.dumps(a["push_statuses"], ensure_ascii=False) if a["push_statuses"] else ""
+        lines.append(f"| {label} | " + " | ".join(cells) + f" | {a['pushes']} {pushes} | {100 * a['slow']:.0f}% |")
+    return "\n".join(lines)
+
+
+def table(groups: dict[str, list[dict]]) -> str:
+    lines = [
+        "| 조건 | 벨트 속도 | 평균 간격 | 들어온 수 | 바르게 놓음 | 자리 벗어남 | 놓침 (그중 너무 넓어 집을 수 없는 것) | 집으려다 잃음 | 집기 실패(시도) | 시간당 들어온 수 | 시간당 놓은 수 | 한 개 평균 시간 |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for label, rows in groups.items():
+        a = aggregate(rows)
+        cycle = "-" if a["cycle_time"] is None else f"{a['cycle_time']:.1f}초"
+        lines.append(
+            f"| {label} | {rows[0]['speed'] * 1000:.0f}mm/s | {rows[0]['mean_interval']:g}초 | {a['fed']} | "
+            f"{a['placed']} ({100 * a['placed_ratio']:.1f}%) | {a['misplaced']} | {a['missed']} ({a['missed_too_wide']}) | {a['lost']} | "
+            f"{a['pick_failures']} ({a['pick_attempts']}) | {a['fed_per_hour']:.0f} | {a['throughput_per_hour']:.0f} | {cycle} |"
+        )
+    return "\n".join(lines)
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--config", default="conveyor")
+    parser.add_argument("--seeds", type=int, default=10, help="시드 수(0부터)")
+    parser.add_argument("--sweep", choices=("mode", "load", "speed_error"), default=None, help="mode: 처리 방식 비교. load: 벨트 속도와 들어오는 간격을 바꿔 가며. speed_error: 팔이 아는 벨트 속도의 오차를 바꿔 가며")
+    parser.add_argument("--set", dest="overrides", action="append", default=[], help="설정 덮어쓰기. 예: conveyor.speed=0.05")
+    parser.add_argument("--tag", default=None, help="결과 폴더 이름")
+    parser.add_argument("--workers", type=int, default=min(6, os.cpu_count() or 1))
+    args = parser.parse_args()
+
+    base = parse_overrides(args.overrides)
+    conditions: list[tuple[str, dict]] = []
+    if args.sweep == "mode":
+        for name, task in SWEEP_MODES:
+            overrides = json.loads(json.dumps(base))
+            for key, value in task.items():
+                set_by_path(overrides, f"conveyor.task.{key}", value)
+            conditions.append((name, overrides))
+    elif args.sweep == "speed_error":
+        for error in SWEEP_SPEED_ERRORS:
+            overrides = json.loads(json.dumps(base))
+            set_by_path(overrides, "conveyor.speed_error", error)
+            conditions.append((f"속도를 {100 * error:+.0f}% 다르게 안다", overrides))
+    elif args.sweep == "load":
+        for interval in SWEEP_INTERVALS:
+            for speed in SWEEP_SPEEDS:
+                overrides = json.loads(json.dumps(base))
+                set_by_path(overrides, "conveyor.speed", speed)
+                set_by_path(overrides, "conveyor.mean_interval", interval)
+                conditions.append((f"{speed * 1000:.0f}mm/s, 평균 {interval:g}초", overrides))
+    else:
+        conditions.append(("설정 그대로" if not base else " ".join(args.overrides), base))
+    jobs = [
+        {"config": args.config, "label": label, "seed": seed, "overrides": json.dumps(overrides)}
+        for label, overrides in conditions
+        for seed in range(args.seeds)
+    ]
+    tag = args.tag or (f"sweep_{args.sweep}" if args.sweep else "base")
+    folder = out_dir("conveyor", tag)
+    print(f"{len(conditions)}개 조건 × 시드 {args.seeds}개 = {len(jobs)}번, 프로세스 {args.workers}개")
+    started = time.perf_counter()
+    if args.workers > 1 and len(jobs) > 1:
+        with ProcessPoolExecutor(max_workers=args.workers) as pool:
+            rows = list(pool.map(run_one, jobs))
+    else:
+        rows = [run_one(job) for job in jobs]
+
+    groups: dict[str, list[dict]] = {}
+    for row in rows:
+        groups.setdefault(row["label"], []).append(row)
+    box_rows = [box for row in rows for box in row.pop("boxes")]
+    with open(folder / "boxes.csv", "w", newline="", encoding="utf-8") as handle:
+        writer = csv.DictWriter(handle, fieldnames=list(box_rows[0].keys()))
+        writer.writeheader()
+        writer.writerows(box_rows)
+    with open(folder / "runs.jsonl", "w", encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+    text = (
+        "# 움직이는 컨베이어 라인 시뮬레이션 지표\n\n"
+        "시뮬레이션 값이다. 벨트 속도와 박스가 들어오는 방식은 가정한 값이고, 인지는 정답 자세를 쓴다.\n\n"
+        + table(groups)
+        + f"\n\n행방을 모르는 박스(위 표의 어디에도 들지 않는다): {sum(row['unaccounted'] for row in rows)}개"
+        + "\n\n들어온 모양별로 바르게 놓은 수\n\n"
+        + shape_table(groups)
+        + "\n\n집기 결과별 횟수\n\n"
+        + "\n".join(f"- {label}: {json.dumps(aggregate(rows_)['statuses'], ensure_ascii=False)}" for label, rows_ in groups.items())
+        + "\n"
+    )
+    (folder / "summary.md").write_text(text, encoding="utf-8")
+    print(text)
+    print(f"걸린 시간 {time.perf_counter() - started:.0f}초. 결과: {(folder / 'summary.md').relative_to(REPO_DIR)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
