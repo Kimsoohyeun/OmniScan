@@ -82,7 +82,7 @@ EXIT_X = 185.0  # 판정이 끝난 박스가 여기를 지나면 벨트 끝에�
 ASIDE_PAN = {"arm1": 45.0, "arm2": -20.0}  # 턴테이블을 다른 팔이 쓸 때 비켜 두는 어깨 각. 옮기는 팔의 관절과 박스가 다른 팔의 링크 축
 # (손가락 끝까지)에서 37mm → 83~85mm. 처음에 고른 Arm 1 -45는 손가락 끝을 경로 쪽으로 내밀어 10mm였고, 실제로 옮기던 박스를 떨어뜨렸다
 PLATE_MAX_TILT = math.radians(20.0)  # 뒤집기 받침 근처의 박스를 다시 집을 때 받아들이는 기운 각 (그 밖은 cell_logic.MAX_TILT 15도)
-PILE_MAX_TILT = math.radians(25.0)  # Stage 1에서 집을 것도 밀 것도 없을 때, 위층에 비스듬히 얹힌 박스를 집어 보는 최대 기운 각 (seed 15)
+PILE_MAX_TILT = math.radians(38.0)  # Stage 1에서 집을 것도 밀 것도 없을 때, 위층에 비스듬히 얹힌 박스를 집어 보는 최대 기운 각 (길이 축으로 기운 박스는 _span_along으로 가른다; seed 1, 15)
 LINE_PUSH_DISTANCES = (10.0, 20.0, 30.0, 45.0)  # 벨트 위 밀기 거리 후보. 트레이(cell_logic.PUSH_DISTANCES, 3~5cm)보다 짧은 것도 둔다
 PUSHER_FROM_FACE = (15.0, 31.0)  # Arm 1이 집으러 내려갈 때 푸셔 판이 박스 면에서 떨어진 범위 (arms.PUSHER_X, 판 두께 6, 내려갈 때 틈 6)
 PUSH_FINGER_BACK = (15.0, 52.0)  # 밀 때 푸셔 앞면 뒤쪽(미는 반대 방향)으로 손가락·닫은 턱·쐐기 패드가 차지하는 범위 (실측 18.1~52.2mm, z0+6mm 이상)
@@ -263,7 +263,12 @@ def x_span(b: Box) -> tuple[float, float]:
 
 
 class LineCell(flow.Cell):
-    parking_yaw = 90.0  # 긴 박스(150mm)도 70mm 간격에 들어가게 폭 방향으로 늘어놓는다
+    parking_yaw = 90.0  # 긴 박스(150mm)도 폭 방향으로 늘어놓아 책상 구석에 둔다
+
+    def parking(self, k: int) -> tuple[float, float, float]:
+        # parking_yaw=90이라 긴 박스(150mm)가 y로 150mm를 차지한다. 기본 75mm 줄 간격에서는 ref1·ref5s와 ref7·ref1e가 겹쳐
+        # 시작 직후 PhysX가 ref5s를 뒤집기 받침으로 튕겨 냈다. 7열(x 55mm)·줄 간격 170mm로 띄워 겹치지 않게 한다
+        return (360 + 55 * (k % 7), -365 + 170 * (k // 7), self.size[2] / 2 + 1)
 
     def extra_boxes(self, cfg: dict, known, new) -> list[tuple[str, int, str]]:
         extras = super().extra_boxes(cfg, known, new)
@@ -729,7 +734,16 @@ class LineFlow(flow.Flow):
         arm.follow(retract, 120.0, 2.5 * len(retract))
         after.append(round(box_rolled()))
         self.let_go(name)
-        # 팔을 먼저 대기 자세로 빼고, 손가락에 기댄 채 PhysX에서 잠든(sleep) 박스를 깨워 완전히 넘어가게 한다 (seed 9, 13, 17)
+        # 바로 arm.park()를 부르면 손목이 +165도 펴지며 고정 손가락이 -y 쪽으로 5~7mm 내려와 넘어가는 박스를 되돌릴 수 있다.
+        # 어깨(-d)·팔꿈치(+d)를 같은 각만큼 움직여 그리퍼 기울기를 유지한 채 위로 먼저 뺀 뒤 대기 자세로 간다
+        q_ret = retract[-1] if retract else qs[-1]
+        delta = min(math.radians(30.0), float(kin.upper[2] - q_ret[2]), float(q_ret[1] - kin.lower[1]))
+        if delta > 0.05:
+            q_clear = q_ret.copy()
+            q_clear[1] -= delta
+            q_clear[2] += delta
+            arm.move(q_clear, 0.3)
+        # 팔을 대기 자세로 빼고, 손가락에 기댄 채 PhysX에서 잠든(sleep) 박스를 깨워 완전히 넘어가게 한다 (seed 9, 13, 17)
         arm.park()
         self.cell.bodies[name].set_velocities(np.array([[0.0, 0.0, -1e-3]]), np.zeros((1, 3)))
         arm.wait(0.8)
@@ -825,17 +839,21 @@ class LineFlow(flow.Flow):
         xy = self.scan_xy if to is None else np.asarray(to, float)
         arm = self.cell.arms["arm2"]
         b = self.cell.box(name)
+        yaw_arg = yaw
         if yaw is None:
             yaw = self.scan_yaw
             turns = [k * math.pi / 2 for k in range(4)] if b.dims[0] - b.dims[1] < 1 else [0.0, math.pi]
         else:
             turns = [0.0]
         tcp = self.grip_offset(b.dims[1])
-        # 뒤집기 받침(12도 경사)에서 넘어가지 못하고 돌아온 박스와 경사에 걸쳐 넘어간 박스는 12~14도 기운다. 받침 근처에서는 20도까지 집는다
-        tilt_ok = PLATE_MAX_TILT if b.center[1] < -self.cfg["belt"]["width"] / 2 + 20 else MAX_TILT
+        # 뒤집기 받침(12도 경사)에서 넘어가지 못하고 돌아온 박스와 경사에 걸쳐 넘어간 박스는 12~14도 기운다. 받침 근처에서는 20도까지 집는다.
+        # Arm 1이 맞추지 못해 더미에서 바로 집어 올 때는 기운 위층 박스(PILE_MAX_TILT)도 받아들인다 (seed 1 pile3)
+        tilt_ok = PILE_MAX_TILT if phase == "Arm 1이 맞추지 못해" else (PLATE_MAX_TILT if b.center[1] < -self.cfg["belt"]["width"] / 2 + 20 else MAX_TILT)
+        span_limit = self.open_gap(b.dims[1]) - 6.0 if b.tilt > MAX_TILT and phase == "Arm 1이 맞추지 못해" else None
         options = [g for g in self.reachable("arm2", b, self.cell.pile(), tilt_ok)
-                   if any(arm.kin.solve_down([*xy, self.z0 + self.held_dims(name)[1] + 1], g.finger_yaw + yaw - b.yaw + t, tcp) is not None
-                          for t in turns)]
+                   if (span_limit is None or self._span_along(b, g.finger_yaw) <= span_limit)
+                   and any(arm.kin.solve_down([*xy, self.z0 + self.held_dims(name)[1] + 1], g.finger_yaw + yaw - b.yaw + t, tcp) is not None
+                           for t in turns)]
         box_in_grip = self.grasp_box(arm, name, options, record=False)
         if box_in_grip is None:
             every = grasps(b, self.cell.pile(), self.tray, self.depth, GRIP_DEPTH, tilt_ok)
@@ -845,7 +863,8 @@ class LineFlow(flow.Flow):
                        f"놓을 방향 {math.degrees(yaw):.0f}도, 가운데 {np.round(b.center, 1).tolist()}, 기운 각 {math.degrees(b.tilt):.1f}도", box=name)
             raise RuntimeError(f"Arm 2가 {name}을 스캔 지점에 맞춰 놓으려고 집지 못했다 ({phase})")
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
-        self.place(arm, name, box_in_grip, tuple(xy), yaw, self.z0, turns=tuple(turns))
+        extra_z = max(0.0, float(np.abs(box_in_grip[2, :3]) @ (np.asarray(b.size) / 2)) - b.dims[2] / 2) if b.tilt > MAX_TILT else 0.0
+        self.place(arm, name, box_in_grip, tuple(xy), yaw, self.z0 + extra_z, turns=tuple(turns))
         if to is not None:
             return
         try:
@@ -858,7 +877,7 @@ class LineFlow(flow.Flow):
                 raise
             log("Stage 2", f"{name}: {error}. 반듯이 누웠으니 한 번 더 집어 스캔 지점 가운데에 놓는다", box=name)
             self.stats["replaced"] += 1
-            self.recenter(name, phase, yaw, retry=False)
+            self.recenter(name, phase, yaw_arg, retry=False)
 
     def check_placed(self, name: str, phase: str) -> None:
         """스캔 지점에 제대로 누웠는가. 아니면 사람을 부른다 (흐름에서는 실패로 남기고 치운다)."""
@@ -868,9 +887,24 @@ class LineFlow(flow.Flow):
             raise RuntimeError(f"{phase}: {name}이 스캔 지점에서 {off:.0f}mm, {math.degrees(b.tilt):.0f}도 기운 채 놓임")
 
     # -- 배치에 따라 바뀌는 것 --
+    def grasp_box(self, arm, name: str, options, record: bool, refresh=None):
+        """좁은 박스(25~30mm)가 더미에서 이웃과 가까울 때만(반듯하고 주변 45mm 안에 이웃 있음) 덜 벌려 내려간다.
+        뒤집기 받침에서 12도 기운 채 혼자 놓인 박스는 여유가 필요하므로 폭+20mm를 그대로 쓴다 (seed 9 pile0)."""
+        b = self.cell.box(name)
+        near_other = any(o.id != name and np.linalg.norm(o.center[:2] - b.center[:2]) < (b.dims[0] + o.dims[0]) / 2 + 45.0
+                         for o in self.cell.pile())
+        self._tight_open = b.tilt <= math.radians(5.0) and near_other
+        try:
+            return super().grasp_box(arm, name, options, record, refresh=refresh)
+        finally:
+            self._tight_open = False
+
     def open_gap(self, width: float) -> float:
-        """집으러 내려갈 때 벌리는 간격. 좁은 박스(25~30mm)에서 60mm까지 벌리면 움직이는 턱이 MOVING_CLEAR(30mm) 밖으로
-        나가 이웃 박스를 건드린다 (seed 13 pile0). 폭 40mm와 같은 여유(20mm)만 벌린다."""
+        """집으러 내려갈 때 벌리는 간격. 좁은 박스(25~30mm)가 이웃 옆에 반듯이 놓였을 때 폭+20mm(50mm)까지 벌리면
+        짧은 손가락(trim 18mm)의 턱 패드가 MOVING_CLEAR(30mm) 밖(30.5mm)으로 나가고 턱 뿌리가 높은 이웃에 걸린다 (seed 1, 13 pile0).
+        그때는 폭+15mm(고정 6mm + 움직이는 쪽 9mm 여유)만 벌리고, 혼자 있거나 기운 박스는 폭+20mm를 쓴다."""
+        if getattr(self, "_tight_open", False) and width < 38.0:
+            return min(OPEN_GAP, width + 15.0)
         return min(OPEN_GAP, width + 20.0)
 
     def carry_height(self, keep_above: float, exclude: str = "") -> float:
@@ -1474,11 +1508,18 @@ class LineFlow(flow.Flow):
         return front if all(x_span(b)[1] <= lo for b in waiting if b.id != front.id) else None
 
     def arm2_direct(self, boxes: list[Box]) -> Box | None:
-        """스캔 지점이 비어 있을 때 Arm 2가 더미에서 바로 집어 올 수 있는 박스 (하류 쪽부터)."""
-        for b in sorted(boxes, key=lambda b: -b.center[0]):
-            free = self.scan_xy[0] - b.dims[0] / 2 - LINE_GAP_OK
-            if b.id not in self.done and all(x_span(o)[1] <= free for o in boxes if o.id != b.id) and self.reachable("arm2", b, boxes):
-                return b
+        """스캔 지점이 비어 있을 때 Arm 2가 더미에서 바로 집어 올 수 있는 박스 (하류 쪽부터). 반듯한 후보가 없으면 기운 위층 박스도 본다 (seed 1 pile3)."""
+        for max_tilt in (MAX_TILT, PILE_MAX_TILT):
+            for b in sorted(boxes, key=lambda b: -b.center[0]):
+                free = self.scan_xy[0] - b.dims[0] / 2 - LINE_GAP_OK
+                if b.id in self.done or not all(x_span(o)[1] <= free for o in boxes if o.id != b.id):
+                    continue
+                opts = self.reachable("arm2", b, boxes, max_tilt)
+                if max_tilt > MAX_TILT:
+                    limit = self.open_gap(b.dims[1]) - 6.0
+                    opts = [g for g in opts if self._span_along(b, g.finger_yaw) <= limit]
+                if opts:
+                    return b
         return None
 
     def hand_off(self, boxes: list[Box]) -> bool:
@@ -1663,7 +1704,8 @@ class LineFlow(flow.Flow):
             return "picked"
         try:
             self.lift_to_carry(arm, self.z0 + 40, b.id, box_in_grip)
-            self.place(arm, b.id, box_in_grip, (slot, 0.0), 0.0, self.z0)
+            extra_z = max(0.0, float(np.abs(box_in_grip[2, :3]) @ (np.asarray(b.size) / 2)) - b.dims[2] / 2) if b.tilt > MAX_TILT else 0.0
+            self.place(arm, b.id, box_in_grip, (slot, 0.0), 0.0, self.z0 + extra_z)
         except Unreachable as error:
             log("실패", f"Arm 1이 {b.id}을 x {slot:.0f}에 놓지 못함 ({error}). 놓고 다시 본다", box=b.id)
             self.release_attach(b.id)
