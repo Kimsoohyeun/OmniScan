@@ -165,6 +165,18 @@ class ArmDriver:
         self.move_to(turned)
         self._glide(q_target)
 
+    def leave_home_time(self, q_target: np.ndarray) -> float:
+        """대기 자세에서 `q_target`까지 `leave_home`으로 가는 데 걸리는 시간(초). 움직이지 않고 계산만 한다."""
+        turned = self.transit.copy()
+        turned[0] = q_target[0]
+        steps = [self.home, self.transit, turned]
+        line = self.plan_line(
+            self.mount.to_world(self.kin.fk(turned)[0]), self.mount.to_world(self.kin.fk(q_target)[0]), None, turned
+        )
+        steps += (line[1:] if line else []) + [np.asarray(q_target, dtype=float)]
+        speed = self.params.free_speed
+        return sum(self._duration(a, b, speed) for a, b in zip(steps[:-1], steps[1:]) if np.abs(b - a).max() > 1e-6)
+
     def go_home(self) -> None:
         """대기 자세로 돌아간다. 높이를 지키며 팔을 당기고, 방향을 돌린 뒤, 내려 접는다."""
         turned = self.transit.copy()
@@ -357,22 +369,33 @@ class IKPicker(Picker):
             pick = {"above": above, "down": down, "slide": slide, "lift": lift, "yaw": pick_yaw, "width": grasp.width, "open": open_angle}
             if target is None:
                 return pick
-            for place_yaw in (wrap_angle(target.yaw + grasp.offset), wrap_angle(target.yaw + grasp.offset + math.pi)):
-                m = np.array([math.cos(place_yaw), math.sin(place_yaw)])
-                spot = np.array(target.center) - m * (grasp.width / 2.0 - float(self.pick.press))
-                release_z = target.surface_height + float(self.pick.release_height) + below
-                carry = driver.plan_arc([*touch, top], [*spot, top], pick_yaw, place_yaw, lift[-1])
-                lower = carry and driver.plan_line([*spot, top], [*spot, release_z], place_yaw, carry[-1], False)
-                away = spot - m * float(self.pick.release_backoff)
-                back = lower and driver.plan_line([*spot, release_z], [*away, release_z], place_yaw, lower[-1], False)
-                rise = back and driver.plan_line([*away, release_z], [*away, top], place_yaw, back[-1], False)
-                if not rise:
-                    continue
-                cost = sum(float(np.abs(b - a).sum()) for a, b in zip(carry[:-1], carry[1:]))
-                if cost < best_cost:
-                    best_cost = cost
-                    best = {**pick, "carry": carry, "lower": lower, "back": back, "rise": rise}
+            place = self._place_paths(touch, pick_yaw, grasp, below, target, lift[-1])
+            if place is not None and place[0] < best_cost:
+                best_cost = place[0]
+                best = {**pick, **place[1]}
         return best
+
+    def _place_paths(self, touch, pick_yaw: float, grasp: GraspChoice, below: float, target: PlaceTarget, q_start) -> tuple[float, dict] | None:
+        """들어 올린 자리(`touch` 위)에서 놓을 자리까지 옮겨 놓는 경로. (관절 이동량, 경로들)을 돌려준다."""
+        driver = self.driver
+        top = driver.params.approach_height
+        best, best_cost = None, math.inf
+        for place_yaw in (wrap_angle(target.yaw + grasp.offset), wrap_angle(target.yaw + grasp.offset + math.pi)):
+            m = np.array([math.cos(place_yaw), math.sin(place_yaw)])
+            spot = np.array(target.center) - m * (grasp.width / 2.0 - float(self.pick.press))
+            release_z = target.surface_height + float(self.pick.release_height) + below
+            carry = driver.plan_arc([*touch, top], [*spot, top], pick_yaw, place_yaw, q_start)
+            lower = carry and driver.plan_line([*spot, top], [*spot, release_z], place_yaw, carry[-1], False)
+            away = spot - m * float(self.pick.release_backoff)
+            back = lower and driver.plan_line([*spot, release_z], [*away, release_z], place_yaw, lower[-1], False)
+            rise = back and driver.plan_line([*away, release_z], [*away, top], place_yaw, back[-1], False)
+            if not rise:
+                continue
+            cost = sum(float(np.abs(b - a).sum()) for a, b in zip(carry[:-1], carry[1:]))
+            if cost < best_cost:
+                best_cost = cost
+                best = {"carry": carry, "lower": lower, "back": back, "rise": rise}
+        return None if best is None else (best_cost, best)
 
     def can_pick(self, box: BoxObservation, target: PlaceTarget | None = None) -> bool:
         return self._plan(box, target) is not None

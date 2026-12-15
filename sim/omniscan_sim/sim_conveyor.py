@@ -1,0 +1,468 @@
+"""움직이는 컨베이어 라인의 시뮬레이션 구현: 박스 공급, 벨트 상태, 목적지별 팔레트.
+
+벨트 자체의 움직임은 `SimWorld`가 만든다(`scene.py`의 미끄럼 관절). 여기서는 그 위에
+"상류에서 박스가 들어온다", "끝까지 간 박스는 수거함으로 떨어진다", "팔레트가 차면 바꾼다"를 더한다.
+
+박스는 제멋대로 들어온다: 간격(몰려 들어오기도 하고 길게 비기도 한다), 좌우 위치, 방향, 크기,
+놓인 자세(바로 또는 옆으로 누워), 색이 무작위다. 붙어서 들어온 박스는 서로 손가락 자리를 막을 수 있다.
+일부는 앞 박스 위에 겹쳐 떨어진다. 가운데에 떨어지면 얹히고, 벗어나 떨어지면 걸쳐서 기운다.
+
+박스가 들어오는 방식은 둘이다.
+  정해진 흐름   `generate_stream`이 만든 목록대로 들어오고, 다 들어오면 끝난다. 평가에 쓴다.
+  끝없는 흐름   팔레트에 실려 나갔거나 수거함에서 치운 박스를 새 박스로 다시 내보낸다. 멈출 때까지 들어온다.
+              같은 몸체를 다시 쓰므로 박스마다 새 번호를 매긴다. 작업 논리가 보는 id는 이 번호다.
+"""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass, replace
+
+import numpy as np
+
+from .config import Config
+from .conveyor_pick import TrackingPicker, TrackingPusher
+from .geometry import quat_to_mat, rects_overlap, support_extent
+from .ik import angle_diff
+from .interfaces import GraspMonitor, Observation, Perception, PlacementJudgement, PlaceTarget
+from .line_interfaces import Belt, LineCell, PalletSlot, PalletStation, Sorter
+from .perception_gt import GroundTruthPerception
+from .scene import BoxSpec, box_at, conveyor_spawn_x, conveyor_tunnel_x
+from .sim_backend import SimGraspMonitor, SimWorld
+from .sim_workcell import make_driver, shared_gripper
+
+FALL_Z = -0.012  # 박스 중심이 이보다 낮으면 벨트나 팔레트에서 떨어진 것이다
+END_MARGIN = 0.012  # 박스 중심이 벨트 끝을 이만큼 넘으면 끝으로 나간 것이다
+CARRY_Z = 0.075  # 그리퍼가 들고 옮기는 박스의 중심은 이보다 높다. 벨트 위에 겹쳐 놓인 박스의 중심은 이보다 낮다
+STRAY_TIME = 8.0  # 벨트 옆으로 나간 박스가 이 시간 넘게 그대로면 잃은 것으로 센다
+
+
+@dataclass(frozen=True)
+class FeedItem:
+    """상류에서 들어오는 박스 하나."""
+
+    box_id: int
+    time: float  # 시작한 뒤 이 시각에 벨트에 놓인다
+    destination: str
+    on_top: bool = False  # 앞 박스 위에 겹쳐 떨어진다(앞 박스가 아직 터널 안에 있을 때)
+    offset: tuple[float, float] = (0.0, 0.0)  # 겹쳐 떨어질 때 아래 박스 중심에서 벗어나는 거리
+
+
+@dataclass(frozen=True)
+class Arrival:
+    """박스 하나가 들어올 때 무작위로 정해지는 것."""
+
+    y: float
+    yaw: float
+    destination: str
+    color: tuple[float, float, float]
+    gap: float  # 앞 박스와의 간격(초). 첫 박스에서는 쓰지 않는다
+    on_top: bool = False  # 앞 박스 위에 겹쳐 떨어진다
+    offset: tuple[float, float] = (0.0, 0.0)
+
+
+def resting_pose(size, x: float, y: float, yaw: float, on_side: bool) -> tuple[tuple, tuple]:
+    """벨트 위에 놓인 박스의 (위치, 쿼터니언). `on_side`면 폭이 위를 향하게 옆으로 누인다."""
+    cz, sz = math.cos(yaw / 2.0), math.sin(yaw / 2.0)
+    if on_side:  # x축 둘레로 90도 돌린 뒤 yaw를 적용한다
+        h = math.sqrt(0.5)
+        return (float(x), float(y), size[1] / 2.0 + 0.001), (cz * h, cz * h, sz * h, sz * h)
+    return (float(x), float(y), size[2] / 2.0 + 0.001), (cz, 0.0, 0.0, sz)
+
+
+def footprint(size, pos, rot) -> tuple[np.ndarray, np.ndarray, float]:
+    """박스를 위에서 본 직사각형: (중심, 반 크기, 방향각). 어느 면으로 누웠든 쓴다."""
+    rot = np.asarray(rot, dtype=float).reshape(3, 3)
+    up = int(np.argmax(np.abs(rot[2, :])))
+    a, b = [axis for axis in range(3) if axis != up]
+    return np.array(pos[:2], dtype=float), np.array([size[a] / 2.0, size[b] / 2.0]), math.atan2(rot[1, a], rot[0, a])
+
+
+def draw_arrival(rng: np.random.Generator, cfg: Config, size, on_side: bool, first: bool = False) -> Arrival:
+    """들어오는 박스 하나의 좌우 위치, 방향, 목적지, 색, 앞 박스와의 간격, 겹쳐 떨어지는지를 뽑는다.
+
+    옆으로 누운 박스와 첫 박스는 겹쳐 떨어지지 않는다.
+    """
+    line = cfg.conveyor
+    yaw = math.radians(float(rng.uniform(*line.yaw_range)))
+    half = (size[0] / 2.0, (size[2] if on_side else size[1]) / 2.0)
+    sy = cfg.surface.y_range
+    room = (sy[1] - sy[0]) / 2.0 - float(line.edge_margin) - support_extent(half, yaw, np.array([0.0, 1.0]))
+    reach = max(0.0, min(float(line.lateral), room))  # 박스가 벨트 밖으로 나가지 않는 범위
+    y = (sy[0] + sy[1]) / 2.0 + float(rng.uniform(-reach, reach))
+    names = list(line.pallets.keys())
+    destination = names[int(rng.integers(0, len(names)))]
+    color = tuple(float(v) for v in line.colors[int(rng.integers(0, len(line.colors)))])
+    # 간격: 일부는 앞 박스 위에 겹쳐 떨어지고, 일부는 바로 붙어 들어오고, 나머지는 지수분포다.
+    # 셋을 합친 평균이 mean_interval이 되게 맞춘다.
+    stack_ratio, stack = float(line.stack_ratio), [float(v) for v in line.stack_gap]
+    burst_ratio, burst = float(line.burst_ratio), [float(v) for v in line.burst_gap]
+    kind = float(rng.random())
+    reach_top = float(line.stack_offset)
+    offset = (float(rng.uniform(-reach_top, reach_top)), float(rng.uniform(-reach_top, reach_top)))
+    on_top = kind < stack_ratio and not on_side and not first
+    if on_top:
+        gap = float(rng.uniform(*stack))
+    elif kind < stack_ratio + burst_ratio:
+        gap = float(rng.uniform(*burst))
+    else:
+        short = stack_ratio * sum(stack) / 2.0 + burst_ratio * sum(burst) / 2.0
+        mean = max(0.1, (float(line.mean_interval) - short) / max(1e-6, 1.0 - stack_ratio - burst_ratio))
+        gap = min(float(rng.exponential(mean)), float(line.max_gap_ratio) * mean)
+    return Arrival(y, yaw, destination, color, gap, on_top, offset)
+
+
+def generate_stream(cfg: Config, seed: int, count: int | None = None) -> tuple[list[BoxSpec], list[FeedItem]]:
+    """들어올 박스들과 들어오는 시각. 같은 시드는 같은 흐름을 낸다.
+
+    박스의 자세는 벨트에 놓이는 순간의 것이다. 크기, 놓인 자세, 좌우 위치, 방향, 간격, 목적지, 색을 무작위로 뽑는다.
+    시각은 "이때부터 들어올 수 있다"는 뜻이다. 터널 안의 자리가 앞 박스와 겹치면 겹치지 않을 때까지 늦게 들어온다.
+    """
+    line = cfg.conveyor
+    rng = np.random.default_rng([9001, int(seed)])
+    ranges = cfg.boxes.size_range
+    specs, feed = [], []
+    when = float(line.first_delay)
+    for box_id in range(int(line.count if count is None else count)):
+        size = tuple(float(rng.uniform(*r)) for r in (ranges.length, ranges.width, ranges.height))
+        mass = float(rng.uniform(*cfg.boxes.mass_range))
+        on_side = bool(rng.random() < float(line.on_side_ratio))
+        arrival = draw_arrival(rng, cfg, size, on_side, first=box_id == 0)
+        if box_id > 0:
+            when += arrival.gap
+        pos, quat = resting_pose(size, conveyor_spawn_x(cfg), arrival.y, arrival.yaw, on_side)
+        specs.append(BoxSpec(
+            id=box_id, size=size, mass=mass, pos=pos, quat=quat,
+            barcode_face="side" if on_side else "top",  # 놓였을 때 위를 향하는 면
+            rgba=(*arrival.color, 1.0),
+        ))
+        feed.append(FeedItem(box_id, when, arrival.destination, arrival.on_top, arrival.offset))
+    return specs, feed
+
+
+class SimConveyor(Belt, Sorter):
+    """벨트에 박스를 공급하고, 끝에서 떨어진 박스를 센다.
+
+    `endless_seed`를 주면 `feed`를 쓰지 않고 끝없이 들어오게 한다. 이때 박스 번호는 들어온 순서(0, 1, 2, ...)이고,
+    장면의 박스 몸체는 돌려 쓴다. 정해진 흐름에서는 박스 번호가 몸체 번호와 같다.
+    몸체는 팔레트가 나가거나 수거함을 비울 때 돌아오므로, 팔레트 자리를 모두 합친 수보다 넉넉히 많아야 한다.
+    """
+
+    def __init__(self, world: SimWorld, feed: list[FeedItem], endless_seed: int | None = None):
+        self.world = world
+        self.endless = endless_seed is not None
+        self.feed = [] if self.endless else sorted(feed, key=lambda item: item.time)
+        self.line = world.cfg.conveyor
+        self.started = float(world.data.time)
+        (self.x_lo, self.x_hi), (self.y_lo, self.y_hi) = world.cfg.surface.x_range, world.cfg.surface.y_range
+        self.destinations = {item.box_id: item.destination for item in self.feed}
+        self.fed_at: dict[int, float] = {}  # 벨트에 놓인 시각 (박스 번호별)
+        self.fell_at: dict[int, float] = {}  # 벨트나 팔레트 밖으로 떨어진 시각 (박스 번호별)
+        self.body_of: dict[int, int] = {i: i for i in world.box_ids}  # 박스 번호 → 장면의 몸체
+        self.serial_of: dict[int, int] = {i: i for i in world.box_ids}  # 몸체 → 지금 그 몸체가 맡은 박스 번호
+        self._rng = np.random.default_rng([9002, int(endless_seed)]) if self.endless else None
+        self._next_time = float(self.line.first_delay)
+        self._last_fed = 0.0
+        self._base_speed = float(world.belt_speed)
+        self._serial = 0
+        self._next = 0
+        self._count = 0
+        self._pending: tuple | None = None  # 끝없는 흐름에서, 뽑아 놓고 자리가 나기를 기다리는 박스
+        self.stacked_on: dict[int, int] = {}  # 겹쳐 떨어진 박스 번호 → 그 아래 박스 번호
+        self.is_placed = None  # 몸체가 팔레트에 놓인 것으로 기록됐는지 알려 주는 함수. `make_line`이 넣는다
+        self._off_since: dict[int, float] = {}
+        # 몸체마다 놓이는 자세(바로, 옆으로)는 처음 정한 대로 둔다. 바코드 판이 위를 향하게 하려는 것이다.
+        self._on_side = {i: abs(quat_to_mat(np.array(world.specs[i].quat))[2, 1]) > 0.5 for i in world.box_ids}
+        for item in self.feed:
+            self._label(item.box_id, item.destination)
+        for box_id in world.box_ids:  # 들어오기 전까지는 치워 둔다
+            world.remove_box(box_id)
+        world.step_hooks.append(self._hook)
+
+    # ---- Belt, Sorter ----
+    def velocity(self) -> tuple[float, float]:
+        """팔이 아는 벨트 속도. `speed_error`를 주면 실제 속도와 다르게 알려 준다(엔코더 오차의 흉내)."""
+        return (float(self.world.belt_speed) * (1.0 + float(self.line.get("speed_error") or 0.0)), 0.0)
+
+    def more_coming(self) -> bool:
+        self._mark_fallen(self.now())  # 벨트 끝을 막 넘은 박스를 세지 않은 채로 "비었다"고 답하지 않게 한다
+        if self.endless or self._next < len(self.feed) or self.on_belt():
+            return True
+        # 벨트 옆으로 나가 있는 박스는 잃은 것으로 셀 때까지 기다린다.
+        return any(i not in self.world.removed and self.serial_of[i] not in self.fell_at for i in self._off_since)
+
+    def set_speed_ratio(self, ratio: float) -> None:
+        self.world.belt_speed = self._base_speed * float(np.clip(ratio, 0.05, 1.5))
+
+    def destination(self, box_id: int) -> str | None:
+        return self.destinations.get(box_id)
+
+    # ---- 상태 ----
+    def now(self) -> float:
+        return float(self.world.data.time) - self.started
+
+    def _over_belt(self, pos) -> bool:
+        return self.y_lo - 0.01 <= pos[1] <= self.y_hi + 0.01
+
+    def _fell(self, pos) -> bool:
+        """벨트나 팔레트 아래로 떨어졌거나, 벨트 끝을 넘어갔는가(수거함 안에 서 있는 박스도 여기에 든다)."""
+        return pos[2] < FALL_Z or (pos[0] > self.x_hi + END_MARGIN and pos[2] < CARRY_Z and self._over_belt(pos))
+
+    def _strayed(self, body: int, pos, now: float) -> bool:
+        """벨트 옆으로 밀려 나가 팔레트 같은 데 얹힌 채로 있는가. 팔이 놓은 박스는 아니어야 한다.
+
+        팔이 팔레트에 내려놓고 기록하기까지 몇 초가 걸리므로, 그보다 오래 그 상태일 때만 그렇다고 본다.
+        """
+        off = not self._over_belt(pos) and pos[2] < CARRY_Z and not (self.is_placed is not None and self.is_placed(body))
+        if not off:
+            self._off_since.pop(body, None)
+            return False
+        return now - self._off_since.setdefault(body, now) > STRAY_TIME
+
+    def on_belt(self) -> list[int]:
+        """벨트가 실어 가고 있는 박스. 끝에 걸쳐 아직 떨어지지 않은 박스도 든다."""
+        world = self.world
+        found = []
+        for box_id in world.active_boxes():
+            pos = world.box_pos(box_id)
+            if self.serial_of[box_id] not in self.fell_at and self._over_belt(pos) and pos[0] <= self.x_hi + END_MARGIN and FALL_Z <= pos[2] < CARRY_Z:
+                found.append(box_id)
+        return found
+
+    def _label(self, body: int, destination: str) -> None:
+        """바코드 판을 목적지 색으로 칠한다. 화면에서 어디로 갈 박스인지 보이게 하려는 것이다."""
+        self.world.model.geom_rgba[self.world.barcode_geom[body], :3] = [float(v) for v in self.line.pallets[destination].color]
+
+    def _spawn_clear(self, body: int, pos, quat) -> bool:
+        """그 자세로 놓아도 벨트 위의 다른 박스와 겹치지 않는가."""
+        world = self.world
+        margin = float(self.line.spawn_margin)
+        center, half, yaw = footprint(world.specs[body].size, pos, quat_to_mat(np.array(quat, dtype=float)))
+        for other in self.on_belt():
+            c2, h2, yaw2 = footprint(world.specs[other].size, world.box_pos(other), world.box_rot(other))
+            if other != body and rects_overlap(center, half, yaw, c2, h2, yaw2, margin):
+                return False
+        return True
+
+    def _stack_pose(self, body: int, quat, offset) -> tuple | None:
+        """터널 안에 있는 가장 최근 박스 위에 겹쳐 떨어뜨릴 자세. 그럴 박스가 없거나 너무 높아지면 None."""
+        world, line = self.world, self.line
+        hidden = conveyor_tunnel_x(world.cfg)[1] - 0.010
+        riding = self.on_belt()
+        bases = [i for i in riding if world.box_pos(i)[0] <= hidden]
+        if not bases:
+            return None
+        base = min(bases, key=lambda i: world.box_pos(i)[0])
+        base_pos, base_rot = world.box_pos(base), world.box_rot(base)
+        up = int(np.argmax(np.abs(base_rot[2, :])))
+        if abs(base_rot[2, up]) < 0.98:
+            return None  # 아래 박스가 기울어 있다
+        for other in riding:  # 이미 다른 박스가 얹혀 있으면 더 쌓지 않는다
+            pos = world.box_pos(other)
+            if other != base and pos[2] > base_pos[2] + 0.008 and np.linalg.norm(pos[:2] - base_pos[:2]) < 0.08:
+                return None
+        base_top = float(base_pos[2]) + world.specs[base].size[up] / 2.0
+        height = world.specs[body].size[2]
+        if base_top + height > float(line.stack_max_height):
+            return None
+        # 벨트 밖으로 떨어지지 않게 좌우를 벨트 안으로 당긴다(실제 벨트의 옆 가드에 해당).
+        size = world.specs[body].size
+        yaw = 2.0 * math.atan2(quat[3], quat[0])
+        room = (self.y_hi - self.y_lo) / 2.0 - float(line.edge_margin) - support_extent((size[0] / 2.0, size[1] / 2.0), yaw, np.array([0.0, 1.0]))
+        center_y = (self.y_lo + self.y_hi) / 2.0
+        y = center_y + float(np.clip(float(base_pos[1]) + offset[1] - center_y, -max(0.0, room), max(0.0, room)))
+        back = self.x_lo + float(line.edge_margin) + support_extent((size[0] / 2.0, size[1] / 2.0), yaw, np.array([1.0, 0.0]))
+        pos = (max(back, float(base_pos[0]) + offset[0]), y, base_top + float(line.stack_drop) + height / 2.0)
+        # 아래 박스 옆에 더 높은 박스가 있어 떨어질 자리와 겹치면 겹쳐 놓지 않는다(물리 계산이 튄다).
+        center, half, _ = footprint(size, pos, quat_to_mat(np.array(quat, dtype=float)))
+        bottom = pos[2] - height / 2.0
+        for other in riding:
+            if other == base:
+                continue
+            o_pos, o_rot = world.box_pos(other), world.box_rot(other)
+            c2, h2, yaw2 = footprint(world.specs[other].size, o_pos, o_rot)
+            o_top = float(o_pos[2]) + world.specs[other].size[int(np.argmax(np.abs(o_rot[2, :])))] / 2.0
+            if o_top > bottom - 0.002 and rects_overlap(center, half, yaw, c2, h2, yaw2, float(line.spawn_margin)):
+                return None
+        return pos, quat, base
+
+    def _release(self, body: int, pos, quat, on_top: bool, offset) -> bool:
+        """박스를 벨트에 놓는다. 겹쳐 떨어질 박스는 앞 박스 위에, 아니면 제자리에 놓는다. 자리가 없으면 False."""
+        world = self.world
+        pose = self._stack_pose(body, quat, offset) if on_top else None
+        if pose is None:
+            pose = (pos, quat, None)
+            if not self._spawn_clear(body, pos, quat):
+                return False
+        world.put_box(body, pose[0], pose[1], (world.belt_speed, 0.0, 0.0))
+        self._stack_base = None if pose[2] is None else self.serial_of[pose[2]]  # 번호는 부른 쪽이 매긴 뒤에 적는다
+        return True
+
+    def _hook(self, world: SimWorld) -> None:
+        self._count += 1
+        if self._count % 10:
+            return
+        now = self.now()
+        # 공급: 시각이 됐고 놓을 자리가 비어 있으면 벨트 속도로 움직이는 채로 놓는다.
+        if self.endless:
+            self._feed_endless(now)
+        elif self._next < len(self.feed) and now >= self.feed[self._next].time:
+            item = self.feed[self._next]
+            spec = world.specs[item.box_id]
+            if self._release(item.box_id, spec.pos, spec.quat, item.on_top, item.offset):
+                self.fed_at[item.box_id] = now
+                if self._stack_base is not None:
+                    self.stacked_on[item.box_id] = self._stack_base
+                self._next += 1
+        self._mark_fallen(now)
+        for box_id in world.active_boxes():  # 떨어진 박스는 잠시 뒤 치운다
+            fell = self.fell_at.get(self.serial_of[box_id])
+            if fell is not None and now - fell > float(self.line.linger):
+                world.remove_box(box_id)
+
+    def _feed_endless(self, now: float) -> None:
+        """치워 둔 몸체 하나를 새 박스로 내보낸다. 좌우 위치, 방향, 목적지, 색, 다음 간격을 새로 뽑는다."""
+        world = self.world
+        if self._pending is None:  # 다음 박스를 미리 뽑아 둔다. 앞 박스와의 간격이 여기서 정해진다
+            free = [i for i in world.box_ids if i in world.removed]
+            if not free:
+                return  # 돌려 쓸 몸체가 없다. 팔레트가 나가거나 수거함이 비면 다시 들어온다
+            body = free[int(self._rng.integers(0, len(free)))]  # 크기가 제각각인 몸체 가운데 아무거나
+            first = self._serial == 0
+            arrival = draw_arrival(self._rng, world.cfg, world.specs[body].size, self._on_side[body], first)
+            self._pending = (body, arrival)
+            if not first:
+                self._next_time = self._last_fed + arrival.gap
+        if now < self._next_time:
+            return
+        body, arrival = self._pending
+        if body not in world.removed:  # 그사이 다른 데서 쓰였다(일어나지 않아야 한다). 다시 뽑는다
+            self._pending = None
+            return
+        pos, quat = resting_pose(world.specs[body].size, conveyor_spawn_x(world.cfg), arrival.y, arrival.yaw, self._on_side[body])
+        if not self._release(body, pos, quat, arrival.on_top, arrival.offset):
+            return  # 터널 안에 자리가 날 때까지 기다린다
+        serial, self._serial = self._serial, self._serial + 1
+        self.body_of[serial], self.serial_of[body] = body, serial
+        self.destinations[serial] = arrival.destination
+        world.model.geom_rgba[world.box_geom[body], :3] = arrival.color
+        self._label(body, arrival.destination)
+        self.fed_at[serial] = now
+        if self._stack_base is not None:
+            self.stacked_on[serial] = self._stack_base
+        self._last_fed = now
+        self._pending = None
+
+    def _mark_fallen(self, now: float) -> None:
+        for box_id in self.world.active_boxes():
+            serial = self.serial_of[box_id]
+            pos = self.world.box_pos(box_id)
+            if serial not in self.fell_at and (self._fell(pos) or self._strayed(box_id, pos, now)):
+                self.fell_at[serial] = now
+
+
+class SerialPerception(Perception):
+    """끝없는 흐름에서 인지 결과의 박스 id를 몸체 번호에서 박스 번호로 바꾼다."""
+
+    def __init__(self, inner: Perception, conveyor: SimConveyor):
+        self.inner, self.conveyor = inner, conveyor
+
+    def observe(self) -> Observation:
+        obs = self.inner.observe()
+        serial_of = self.conveyor.serial_of
+        return replace(obs, boxes=tuple(replace(box, id=serial_of[box.id]) for box in obs.boxes))
+
+
+class SerialGraspMonitor(GraspMonitor):
+    """끝없는 흐름에서 들린 박스의 id를 몸체 번호에서 박스 번호로 바꾼다."""
+
+    def __init__(self, inner: GraspMonitor, conveyor: SimConveyor):
+        self.inner, self.conveyor = inner, conveyor
+
+    def mark(self) -> None:
+        self.inner.mark()
+
+    def raised(self, min_rise: float) -> tuple[int, ...]:
+        return tuple(self.conveyor.serial_of[i] for i in self.inner.raised(min_rise))
+
+
+class SimPalletStation(PalletStation):
+    """목적지별 팔레트. 박스의 정답 자세로 놓인 자리를 판정한다.
+
+    `body_of`는 박스 번호를 장면의 몸체 번호로 바꾸는 표다. 없으면 둘이 같다고 본다.
+    """
+
+    def __init__(self, world: SimWorld, body_of: dict[int, int] | None = None):
+        self.world = world
+        self.body_of = body_of
+        line = world.cfg.conveyor
+        self.max_position = float(line.tolerance.position)
+        self.max_yaw = math.radians(float(line.tolerance.yaw))
+        self.slots: dict[str, list[PalletSlot]] = {}
+        for name, pallet in line.pallets.items():
+            yaw = math.radians(float(pallet.yaw))
+            self.slots[name] = [
+                PalletSlot(name, index, PlaceTarget((float(x), float(y)), yaw)) for index, (x, y) in enumerate(pallet.slots)
+            ]
+        self.filled: dict[str, dict[int, int]] = {name: {} for name in self.slots}  # 자리 번호 → 박스
+        self.shipped: dict[str, int] = {name: 0 for name in self.slots}  # 바꿔 나간 팔레트에 실린 박스 수
+        self.exchanges = 0
+
+    def next_slot(self, destination: str) -> PalletSlot | None:
+        slots = self.slots.get(destination)
+        if slots is None:
+            return None
+        filled = self.filled[destination]
+        if len(filled) >= len(slots):  # 가득 찼다. 새 팔레트로 바꾼다
+            for box_id in filled.values():
+                if box_id not in self.world.removed:
+                    self.world.remove_box(box_id)
+            self.shipped[destination] += len(filled)
+            self.exchanges += 1
+            filled.clear()
+        return next(slot for slot in slots if slot.index not in filled)
+
+    def _body(self, box_id: int) -> int:
+        return box_id if self.body_of is None else self.body_of[box_id]
+
+    def judge(self, box_id: int, slot: PalletSlot) -> PlacementJudgement:
+        world = self.world
+        box_id = self._body(box_id)
+        pos, rot = world.box_pos(box_id), world.box_rot(box_id)
+        up_axis = int(np.argmax(np.abs(rot[2, :])))
+        tilt = math.acos(float(np.clip(abs(rot[2, up_axis]), 0.0, 1.0)))
+        position_error = float(np.linalg.norm(pos[:2] - np.array(slot.target.center)))
+        yaw_error = abs(angle_diff(math.atan2(rot[1, 0], rot[0, 0]), slot.target.yaw, math.pi))
+        problems = []
+        if pos[2] < FALL_Z or tilt > math.radians(15.0):
+            problems.append("normal")
+        if position_error > self.max_position:
+            problems.append("position")
+        if yaw_error > self.max_yaw:
+            problems.append("yaw")
+        return PlacementJudgement(not problems, tilt, position_error, yaw_error, ",".join(problems))
+
+    def commit(self, slot: PalletSlot, box_id: int) -> None:
+        self.filled[slot.destination][slot.index] = self._body(box_id)  # 팔레트를 바꿀 때 치울 몸체
+
+    def on_pallets(self) -> int:
+        return sum(len(filled) for filled in self.filled.values())
+
+
+def make_line(world: SimWorld, feed: list[FeedItem], endless_seed: int | None = None) -> tuple[LineCell, SimConveyor, SimPalletStation]:
+    """시뮬레이션 세계를 컨베이어 라인의 작업 논리가 쓰는 `LineCell`로 묶는다.
+
+    `endless_seed`를 주면 `feed` 대신 박스가 끝없이 들어온다(장면의 박스 몸체를 돌려 쓴다).
+    """
+    conveyor = SimConveyor(world, feed, endless_seed)
+    perception: Perception = GroundTruthPerception(world)
+    monitor: GraspMonitor = SimGraspMonitor(world)
+    pallets = SimPalletStation(world, conveyor.body_of if conveyor.endless else None)
+    conveyor.is_placed = lambda body: any(body in filled.values() for filled in pallets.filled.values())
+    if conveyor.endless:
+        perception, monitor = SerialPerception(perception, conveyor), SerialGraspMonitor(monitor, conveyor)
+    driver = make_driver(world, "arm1")  # 한 팔이 밀기와 집기를 모두 한다. 구동기를 함께 쓴다
+    picker = TrackingPicker(driver, world.clock, world.cfg, monitor, shared_gripper())
+    pusher = TrackingPusher(driver, world.clock, world.cfg)
+    cell = LineCell(clock=world.clock, perception=perception, belt=conveyor, sorter=conveyor, pallets=pallets, picker=picker, pusher=pusher)
+    return cell, conveyor, pallets

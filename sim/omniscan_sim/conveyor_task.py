@@ -1,0 +1,309 @@
+"""움직이는 컨베이어 라인의 작업 논리: 흘러오는 박스를 보고, 집을 것을 골라, 목적지 팔레트에 놓는다.
+
+`interfaces.py`와 `line_interfaces.py`만 쓴다. 시뮬레이션인지 실제 장비인지 모른다.
+
+흐름
+  1. 벨트를 본다. 팔 앞이 혼잡하면(박스가 둘 이상 몰렸거나, 집을 수 없는 박스가 있으면) 벨트를 늦춘다.
+  2. 집을 수 있다고 본 박스 가운데 가장 하류에 있는 것(먼저 나가 버릴 것)부터, 닿는 범위를 벗어나기 전에
+     집을 수 있는 첫 박스를 고른다. 겹쳐 얹힌 박스는 위의 것이 먼저 집을 수 있는 박스로 보이므로 위에서부터 집게 된다.
+  3. 집을 수 없는 박스(옆 박스에 막혔거나 기울었다)는 밀어 본다. 밀기 정책이 낸 밀기 가운데 그 무더기를 겨냥한 것을 쓴다.
+     밀기는 확실하지 않은 일이라, 지금 집을 것이 없거나 집을 박스가 오기까지 시간이 남을 때만 한다.
+     집거나 밀고 나면 처음부터 다시 본다(배치가 달라지므로).
+  4. 할 것이 없으면 잠깐 기다렸다 다시 본다.
+  5. 들어올 박스가 없고 벨트가 비면 끝낸다.
+"""
+
+from __future__ import annotations
+
+import math
+
+from dataclasses import dataclass, field
+from typing import Callable
+
+from .config import Config
+from .interfaces import BoxObservation, Observation
+from .line_interfaces import LineCell
+from .push_policy import PushPolicy
+
+STUCK_REASONS = ("blocked", "tilted")  # 밀어서 나아질 수 있는 "집을 수 없는" 이유
+
+PLACED = "placed"  # 목적지 팔레트의 자리에 바르게 놓았다
+MISPLACED = "misplaced"  # 놓았지만 자리에서 벗어났다
+PICK_FAILED = "pick_failed"  # 집으려 했지만 끝내 놓지 못했다
+NO_DESTINATION = "no_destination"  # 목적지를 몰라 건드리지 않았다
+
+
+@dataclass(frozen=True)
+class LineParams:
+    idle_wait: float
+    max_attempts: int
+    time_limit: float
+    push: bool = False  # 집을 수 없는 박스를 밀어 본다(밀기 정책과 미는 기술이 있을 때)
+    max_pushes: int = 2  # 박스 하나를 겨냥해 미는 횟수
+    push_slack: float = 6.0  # 집을 박스가 오기까지 이만큼 남아 있으면 그사이에 민다(밀기 한 번에 드는 시간)
+    cluster_radius: float = 0.10  # 이 거리 안의 박스는 한 무더기로 본다
+    slow_ratio: float | None = None  # 혼잡할 때 벨트 속도의 비율. None이면 늦추지 않는다
+    work_window: tuple[float, float] = (-0.30, 0.24)  # 팔이 일하는 구간(벨트 진행 방향 좌표). 이 안에서만 혼잡을 따지고 민다
+    settle_wait: float = 0.15  # 벨트 속도를 바꾼 뒤 다시 보기까지 기다리는 시간
+    slow_horizon: float = 18.0  # 이 시간(두 개를 처리할 시간) 안에 구간을 빠져나갈 박스가 둘 이상이면 혼잡하다고 본다
+
+    @classmethod
+    def from_config(cls, cfg: Config) -> "LineParams":
+        task = cfg.conveyor.task
+        slow = task.get("slow_ratio")
+        return cls(
+            idle_wait=float(task.idle_wait),
+            max_attempts=int(task.max_attempts),
+            time_limit=float(task.time_limit),
+            push=bool(task.get("push")),
+            max_pushes=int(task.get("max_pushes") or 0),
+            push_slack=float(task.get("push_slack") or 6.0),
+            cluster_radius=float(task.get("cluster_radius") or 0.10),
+            slow_ratio=None if slow is None else float(slow),
+            work_window=tuple(float(v) for v in (task.get("work_window") or (-0.30, 0.24))),
+            settle_wait=float(task.get("settle_wait") or 0.15),
+            slow_horizon=float(task.get("slow_horizon") or 18.0),
+        )
+
+
+@dataclass
+class LineRecord:
+    """작업 논리가 손댄 박스 하나의 기록."""
+
+    box_id: int
+    destination: str | None
+    outcome: str = PICK_FAILED
+    attempts: int = 0
+    last_status: str = ""
+    slot: int | None = None
+    position_error: float | None = None
+    yaw_error: float | None = None
+    started_at: float | None = None  # 집기 시작한 시각
+    finished_at: float | None = None  # 놓고 대기 자세로 돌아온 시각
+
+
+@dataclass
+class LineResult:
+    records: dict[int, LineRecord] = field(default_factory=dict)
+    events: list[dict] = field(default_factory=list)
+    duration: float = 0.0
+    stop_reason: str = ""
+    skipped: dict[int, int] = field(default_factory=dict)  # 박스 → "집을 시간이 없다"고 본 횟수
+    pushes: int = 0  # 민 횟수
+    pushes_on: dict[int, int] = field(default_factory=dict)  # 박스 → 그 박스를 겨냥해 민 횟수
+    slow_time: float = 0.0  # 벨트를 늦춰 돌린 시간(초)
+    # 아래 둘은 팔이 쉬는 동안 본 것만 담는다. 팔이 다른 박스를 처리하는 동안 지나간 박스는 빠진다.
+    seen_graspable: set[int] = field(default_factory=set)  # 한 번이라도 집을 수 있다고 본 박스
+    reasons: dict[int, set[str]] = field(default_factory=dict)  # 박스 → 집을 수 없다고 본 이유들(가려짐은 뺀다)
+
+    def count(self, outcome: str) -> int:
+        return sum(record.outcome == outcome for record in self.records.values())
+
+
+def downstream_first(boxes: list[BoxObservation], velocity: tuple[float, float]) -> list[BoxObservation]:
+    """벨트가 가는 방향으로 가장 멀리 간 박스부터."""
+    return sorted(boxes, key=lambda box: -(box.position[0] * velocity[0] + box.position[1] * velocity[1]))
+
+
+def congested(obs: Observation, done: set[int], zone: tuple[float, float], count_zone: tuple[float, float] | None = None) -> bool:
+    """팔 앞이 혼잡한가: 구간(`zone`) 안에 집을 수 없는 박스가 있거나, 처리할 박스가 `count_zone` 안에 둘 이상이다.
+
+    `count_zone`을 주지 않으면 `zone`과 같다. 빠른 벨트에서는 더 상류까지 세려고 따로 준다.
+    """
+    count_zone = zone if count_zone is None else count_zone
+    todo = [b for b in obs.boxes if b.id not in done]
+    if any(not b.graspable and b.reason != "too_wide" for b in todo if zone[0] <= b.position[0] <= zone[1]):
+        return True
+    return sum(1 for b in todo if count_zone[0] <= b.position[0] <= count_zone[1]) >= 2
+
+
+def run_line(
+    cell: LineCell,
+    params: LineParams,
+    on_event: Callable[[dict], None] | None = None,
+    policy: PushPolicy | None = None,
+) -> LineResult:
+    """들어올 박스가 없고 벨트가 빌 때까지 돌린다.
+
+    `on_event`를 주면 일이 생길 때마다 불러 준다. `policy`(밀기 정책)를 주고 `params.push`가 참이면
+    집을 수 없는 박스를 밀어 본다.
+    """
+    result = LineResult()
+    clock = cell.clock
+    started = clock.now()
+    pushing = params.push and policy is not None and cell.pusher is not None
+    slow = False
+    # 박스 수를 세는 구간: 원래 속도로 `slow_horizon` 안에 일하는 구간을 빠져나갈 박스까지. 벨트가 빠를수록 상류로 길어진다.
+    nominal = cell.belt.velocity()
+    reach_back = math.hypot(nominal[0], nominal[1]) * params.slow_horizon
+    count_zone = (min(params.work_window[0], params.work_window[1] - reach_back), params.work_window[1])
+
+    def log(kind: str, **data) -> None:
+        event = {"t": round(clock.now() - started, 3), "kind": kind, **data}
+        result.events.append(event)
+        if on_event is not None:
+            on_event(event)
+
+    def given_up(box_id: int) -> bool:
+        record = result.records.get(box_id)
+        return record is not None and (record.outcome in (PLACED, MISPLACED, NO_DESTINATION) or record.attempts >= params.max_attempts)
+
+    while True:
+        if clock.now() - started > params.time_limit:
+            result.stop_reason = "time_limit"
+            break
+        loop_started = clock.now()
+        obs = cell.perception.observe()
+        if params.slow_ratio is not None:
+            done = {b.id for b in obs.boxes if given_up(b.id)}
+            want = congested(obs, done, params.work_window, count_zone)
+            if want != slow:
+                slow = want
+                cell.belt.set_speed_ratio(params.slow_ratio if slow else 1.0)
+                log("belt", slow=slow)
+                cell.picker.wait(params.settle_wait)  # 박스가 새 속도를 따라간 뒤에 다시 본다
+                obs = cell.perception.observe()
+        velocity = cell.belt.velocity()
+        for box in obs.boxes:
+            if box.graspable:
+                result.seen_graspable.add(box.id)
+            elif box.reason != "occluded":  # 터널 안이나 카메라 밖은 세지 않는다
+                result.reasons.setdefault(box.id, set()).add(box.reason)
+        # 1) 집을 수 있는 박스: 가장 하류의 것부터, 닿는 범위 안에서 집을 수 있는 첫 박스를 고른다.
+        pick = None  # (박스, 자리, 목적지, 집기 시작까지 남은 시간)
+        for box in downstream_first([b for b in obs.boxes if b.graspable], velocity):
+            record = result.records.get(box.id)
+            if record is not None and (record.outcome in (PLACED, MISPLACED) or record.attempts >= params.max_attempts):
+                continue
+            destination = cell.sorter.destination(box.id)
+            slot = None if destination is None else cell.pallets.next_slot(destination)
+            if slot is None:
+                if record is None:
+                    result.records[box.id] = LineRecord(box.id, destination, NO_DESTINATION)
+                    log("skip", box=box.id, reason=NO_DESTINATION)
+                continue
+            delay = cell.picker.pick_delay(box, obs.stamp, velocity, slot.target)
+            if delay is None:
+                result.skipped[box.id] = result.skipped.get(box.id, 0) + 1
+                continue
+            pick = (box, slot, destination, delay)
+            break
+
+        # 2) 집을 수 없는 박스를 미는 것은 확실하지 않은 일이다. 지금 집을 것이 없거나, 집을 박스가 오기까지
+        #    밀 시간이 남을 때만 한다. 가장 하류의 무더기부터 본다.
+        action, stuck = None, None
+        if pushing and (pick is None or pick[3] >= params.push_slack):
+            proposals = None
+            for box in downstream_first([b for b in obs.boxes if not b.graspable], velocity):
+                if box.reason not in STUCK_REASONS or given_up(box.id):
+                    continue
+                if not params.work_window[0] <= box.position[0] <= params.work_window[1]:
+                    continue  # 아직 멀다(터널 근처의 박스는 덮개 때문에 막힌 것처럼 보일 뿐이다)
+                if proposals is None:
+                    proposals = policy.propose(obs)
+                near = {
+                    o.id for o in obs.boxes
+                    if (o.position[0] - box.position[0]) ** 2 + (o.position[1] - box.position[1]) ** 2 <= params.cluster_radius ** 2
+                }
+                action = next(
+                    (
+                        a for a in proposals
+                        if a.target_id in near
+                        and result.pushes_on.get(a.target_id, 0) < params.max_pushes
+                        and cell.pusher.can_push_moving(a, obs.stamp, velocity)
+                    ),
+                    None,
+                )
+                if action is not None:
+                    stuck = box
+                    break
+
+        acted = True
+        if action is not None:
+            outcome = cell.pusher.push_moving(action, obs.stamp, velocity)
+            result.pushes += 1
+            result.pushes_on[action.target_id] = result.pushes_on.get(action.target_id, 0) + 1
+            log("push", box=action.target_id, stuck=stuck.id, reason=stuck.reason, status=outcome.status, duration=round(outcome.duration, 3))
+        elif pick is not None:
+            box, slot, destination, _ = pick
+            record = result.records.get(box.id)
+            if record is None:
+                record = result.records[box.id] = LineRecord(box.id, destination)
+            record.attempts += 1
+            record.started_at = round(clock.now() - started, 3)
+            outcome = cell.picker.pick_moving(box, obs.stamp, velocity, slot.target)
+            record.last_status = outcome.status
+            record.finished_at = round(clock.now() - started, 3)
+            log("pick", box=box.id, destination=destination, slot=slot.index, status=outcome.status, detail=outcome.detail, duration=round(outcome.duration, 3))
+            if outcome.status == "placed":
+                judgement = cell.pallets.judge(box.id, slot)
+                cell.pallets.commit(slot, box.id)
+                record.slot = slot.index
+                record.position_error = round(judgement.position_error, 5)
+                record.yaw_error = round(judgement.yaw_error, 5)
+                record.outcome = PLACED if judgement.success else MISPLACED
+                log("judge", box=box.id, success=judgement.success, detail=judgement.detail)
+        else:
+            acted = False
+        if not acted:
+            if not cell.belt.more_coming() and not obs.boxes:
+                result.stop_reason = "done"
+                break
+            cell.picker.wait(params.idle_wait)
+        if slow:
+            result.slow_time += clock.now() - loop_started
+    if slow:
+        cell.belt.set_speed_ratio(1.0)
+    result.duration = clock.now() - started
+    return result
+
+
+def summarize(result: LineResult, fed: dict[int, float], fell: dict[int, float]) -> dict:
+    """한 번 돌린 결과의 지표.
+
+    `fed`는 박스가 벨트에 들어온 시각, `fell`은 벨트나 팔레트 밖으로 떨어진 시각이다(둘 다 시작한 뒤의 초).
+    실제 장비에서는 벨트 입구와 끝의 감지 센서가 주는 값이다.
+
+      placed            목적지 팔레트의 자리에 바르게 놓은 박스
+      misplaced         놓았지만 자리에서 벗어난 박스
+      missed            한 번도 집으려 하지 못하고 벨트 끝으로 나간 박스
+      lost              집으려 했지만 끝내 놓지 못한 박스 (떨어뜨렸거나, 집기에 실패한 뒤 벨트 끝으로 나갔다)
+      unaccounted       위의 어디에도 들지 않는 박스 (끝났을 때 아직 벨트 위에 있었거나 행방을 모른다). 0이어야 정상이다
+      throughput_per_hour   바르게 놓은 수를 걸린 시간으로 나눠 한 시간으로 환산한 값. 들어오는 양보다 클 수 없다
+      cycle_time        집기 시작부터 놓고 대기 자세로 돌아올 때까지의 평균 시간(성공한 것만)
+      dwell_time        벨트에 들어와서 집기 시작할 때까지 기다린 평균 시간(성공한 것만)
+    """
+    records = result.records
+    placed = [r for r in records.values() if r.outcome == PLACED]
+    attempted = {i for i, r in records.items() if r.attempts > 0}
+    done = {i for i, r in records.items() if r.outcome in (PLACED, MISPLACED)}
+    missed = [i for i in fed if i in fell and i not in attempted]
+    lost = [i for i in fed if i in attempted and i not in done]
+    cycles = [r.finished_at - r.started_at for r in placed if r.started_at is not None and r.finished_at is not None]
+    dwells = [r.started_at - fed[r.box_id] for r in placed if r.started_at is not None and r.box_id in fed]
+    attempts = sum(r.attempts for r in records.values())
+    hours = result.duration / 3600.0
+
+    def mean(values: list[float]) -> float | None:
+        return round(sum(values) / len(values), 3) if values else None
+
+    return {
+        "fed": len(fed),
+        "placed": len(placed),
+        "misplaced": result.count(MISPLACED),
+        "missed": len(missed),
+        "lost": len(lost),
+        "unaccounted": len(fed) - len(done) - len(missed) - len(lost),
+        "pick_attempts": attempts,
+        "pick_failures": attempts - len(done),
+        "pushes": result.pushes,
+        "slow_ratio_of_time": round(result.slow_time / result.duration, 3) if result.duration > 0 else 0.0,
+        "placed_ratio": round(len(placed) / len(fed), 4) if fed else None,
+        "duration": round(result.duration, 2),
+        "fed_per_hour": round(len(fed) / hours, 1) if hours > 0 else None,
+        "throughput_per_hour": round(len(placed) / hours, 1) if hours > 0 else None,
+        "cycle_time": mean(cycles),
+        "dwell_time": mean(dwells),
+        "max_position_error": max((r.position_error for r in placed if r.position_error is not None), default=None),
+        "stop_reason": result.stop_reason,
+    }
