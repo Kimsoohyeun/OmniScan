@@ -133,6 +133,8 @@ python sim_isaac/workcell_scene.py --headless --capture --config workcell_line.y
 python sim_isaac/workcell_scene.py --headless --capture            # 카메라 영상 저장 (아래 Windows 명령과 같음)
 python sim_isaac/scan_test.py
 python sim_isaac/box_motion_test.py --check --push --flip          # 약 9분
+python sim_isaac/portfolio.py candidates                           # out/ 안의 포트폴리오 저장 후보 목록 (Pillow, numpy만 필요)
+python sim_isaac/portfolio.py add <파일 또는 프레임 폴더> --name <이름> --caption "<설명>"   # 그림·GIF를 images/, gifs/에 저장하고 목록 갱신
 ```
 
 Windows에서 `C:\isaacsim`에 설치한 경우 (레포 루트에서):
@@ -174,6 +176,7 @@ C:\isaacsim\python.bat sim_isaac\box_motion_test.py --check --push --flip
 | `flow_line.py` | 일렬 배치의 Stage 1~3 전체 흐름. `flow.py`의 부품을 쓰고 배치에 따라 바뀌는 동작(벨트 위 줄 세우기, 벨트 이동, 손목 카메라 판독, 뒤집기, 턴테이블 비켜 서기)만 다시 씀. `--only pile2`로 박스 하나의 Arm 2 동작만 볼 수 있음 |
 | `surface_check.py` | 손목 카메라로 본 면을 편 영상과 같은 면의 등록 사진을 자리별로 비교하는 파손 검사. numpy, OpenCV만 씀 |
 | `trials.py` | 무작위 더미 설정을 만들고 `flow_line.py`를 여러 번 돌려 성공률 보고서(`out/trials/report.md`)를 씀 |
+| `portfolio.py` | `out/`의 그림·GIF·영상 프레임 폴더를 크기 제한에 맞춰 `images/`, `gifs/`로 옮기고 목록 문서를 갱신. Pillow, numpy만 씀 |
 
 ## 결과
 
