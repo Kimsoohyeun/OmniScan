@@ -9,6 +9,7 @@
   python sim/scripts/run_conveyor.py --sweep load            # 벨트 속도와 들어오는 간격을 바꿔 가며 (한계 찾기)
   python sim/scripts/run_conveyor.py --sweep speed_error     # 팔이 아는 벨트 속도가 실제와 다를 때
   python sim/scripts/run_conveyor.py --seeds 3 --set conveyor.speed=0.05 --tag fast
+  python sim/scripts/run_conveyor.py --seeds 20 --first-seed 100 --tag unseen   # 고치면서 보지 않은 시드로
 결과는 sim/out/conveyor/<tag>/ 에 쌓인다. 모든 값은 시뮬레이션 값이고, 벨트 속도와 간격은 가정한 값이다.
 """
 
@@ -78,6 +79,7 @@ def run_one(job: dict) -> dict:
                 "no_window_checks": result.skipped.get(item.box_id, 0),
                 "seen_graspable": item.box_id in result.seen_graspable,
                 "reasons": "+".join(sorted(result.reasons.get(item.box_id, ()))),
+                "kind": item.kind,
                 "length": round(world.specs[item.box_id].size[0], 4),
                 "width": round(world.specs[item.box_id].size[1], 4),
                 "height": round(world.specs[item.box_id].size[2], 4),
@@ -98,6 +100,7 @@ def run_one(job: dict) -> dict:
         "exchanges": pallets.exchanges, "statuses": statuses,
         "shapes": {shape: [sum(1 for b in boxes if b["shape"] == shape), sum(1 for b in boxes if b["shape"] == shape and b["outcome"] == "placed")] for shape in SHAPES},
         "push_statuses": {status: sum(1 for e in result.events if e["kind"] == "push" and e["status"] == status) for status in sorted({e["status"] for e in result.events if e["kind"] == "push"})},
+        "kinds": {kind: [sum(1 for b in boxes if b["kind"] == kind), sum(1 for b in boxes if b["kind"] == kind and b["outcome"] == "placed")] for kind in sorted({b["kind"] for b in boxes})},
         "wall_seconds": round(time.perf_counter() - started, 1), "boxes": boxes,
     }
 
@@ -121,7 +124,21 @@ def aggregate(rows: list[dict]) -> dict:
         "slow": sum(row["slow_ratio_of_time"] * row["duration"] for row in rows) / total["duration"] if total["duration"] else 0.0,
         "shapes": {shape: [sum(row["shapes"][shape][k] for row in rows) for k in (0, 1)] for shape in SHAPES},
         "push_statuses": {status: sum(row["push_statuses"].get(status, 0) for row in rows) for status in sorted({s for row in rows for s in row["push_statuses"]})},
+        "kinds": {kind: [sum(row["kinds"].get(kind, [0, 0])[k] for row in rows) for k in (0, 1)] for kind in sorted({k for row in rows for k in row["kinds"]})},
     }
+
+
+def kind_table(groups: dict[str, list[dict]]) -> str:
+    """박스 종류별로 바르게 놓은 비율. 종류를 정해 두지 않은 흐름이면 빈 글이다."""
+    totals = {label: aggregate(rows)["kinds"] for label, rows in groups.items()}
+    kinds = sorted({kind for per in totals.values() for kind in per if kind})
+    if not kinds:
+        return ""
+    lines = ["| 조건 | " + " | ".join(kinds) + " |", "|---|" + "---|" * len(kinds)]
+    for label, per in totals.items():
+        cells = [f"{per[k][1]}/{per[k][0]} ({100 * per[k][1] / per[k][0]:.1f}%)" if per.get(k, [0])[0] else "-" for k in kinds]
+        lines.append(f"| {label} | " + " | ".join(cells) + " |")
+    return "\n\n박스 종류별로 바르게 놓은 수\n\n" + "\n".join(lines)
 
 
 def shape_table(groups: dict[str, list[dict]]) -> str:
@@ -157,7 +174,8 @@ def table(groups: dict[str, list[dict]]) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--config", default="conveyor")
-    parser.add_argument("--seeds", type=int, default=10, help="시드 수(0부터)")
+    parser.add_argument("--seeds", type=int, default=10, help="시드 수")
+    parser.add_argument("--first-seed", type=int, default=0, help="첫 시드. 고치면서 본 시드(0~19)와 다른 시드로 재려면 100처럼 준다")
     parser.add_argument("--sweep", choices=("mode", "load", "speed_error"), default=None, help="mode: 처리 방식 비교. load: 벨트 속도와 들어오는 간격을 바꿔 가며. speed_error: 팔이 아는 벨트 속도의 오차를 바꿔 가며")
     parser.add_argument("--set", dest="overrides", action="append", default=[], help="설정 덮어쓰기. 예: conveyor.speed=0.05")
     parser.add_argument("--tag", default=None, help="결과 폴더 이름")
@@ -189,7 +207,7 @@ def main() -> int:
     jobs = [
         {"config": args.config, "label": label, "seed": seed, "overrides": json.dumps(overrides)}
         for label, overrides in conditions
-        for seed in range(args.seeds)
+        for seed in range(args.first_seed, args.first_seed + args.seeds)
     ]
     tag = args.tag or (f"sweep_{args.sweep}" if args.sweep else "base")
     folder = out_dir("conveyor", tag)
@@ -219,6 +237,7 @@ def main() -> int:
         + f"\n\n행방을 모르는 박스(위 표의 어디에도 들지 않는다): {sum(row['unaccounted'] for row in rows)}개"
         + "\n\n들어온 모양별로 바르게 놓은 수\n\n"
         + shape_table(groups)
+        + kind_table(groups)
         + "\n\n집기 결과별 횟수\n\n"
         + "\n".join(f"- {label}: {json.dumps(aggregate(rows_)['statuses'], ensure_ascii=False)}" for label, rows_ in groups.items())
         + "\n"
