@@ -16,7 +16,7 @@ from omniscan_sim.push_policy import make_policy
 from omniscan_sim.scene import BELT_JOINT, box_at, conveyor_spawn_x, conveyor_tunnel_x
 from omniscan_sim.sim_backend import SimWorld
 from omniscan_sim.geometry import quat_to_mat, rect_corners
-from omniscan_sim.sim_conveyor import STRAY_TIME, FeedItem, draw_arrival, footprint, generate_stream, make_line, resting_pose
+from omniscan_sim.sim_conveyor import BARCODE_FACES, STRAY_TIME, UNREAD_COLOR, FeedItem, barcode_toward, draw_arrival, footprint, generate_stream, make_line, resting_pose
 
 SPEED = 0.03
 
@@ -395,7 +395,7 @@ def test_stream_is_irregular_in_timing_pose_size_and_color(cfg):
         assert np.abs(corners[:, 1]).max() <= half_width - float(line.edge_margin) + 1e-9  # 벨트 밖으로 나가지 않는다
         side = abs(rot[2, 1]) > 0.5
         assert spec.pos[2] == pytest.approx((spec.size[1] if side else spec.size[2]) / 2.0 + 0.001)  # 벨트에 닿아 있다
-        assert spec.barcode_face == ("side" if side else "top")  # 바코드 판이 위를 향한다
+        assert barcode_toward(spec.barcode_face, side) in BARCODE_FACES  # 바코드 면은 여섯 면 가운데 하나다(읽기를 끄면 위를 향한다: test_conveyor_scan)
         assert item.destination in line.pallets and list(spec.rgba[:3]) in [list(map(float, c)) for c in line.colors]
         ys.append(spec.pos[1]), yaws.append(yaw), on_side.append(side)
     assert min(ys) < -0.04 and max(ys) > 0.04  # 벨트 폭을 넓게 쓴다
@@ -800,7 +800,8 @@ def test_endless_stream_keeps_feeding_by_reusing_box_bodies(cfg):
         assert all(r.destination == conveyor.destination(r.box_id) for r in placed)
         assert pallets.exchanges >= 1  # 찬 팔레트가 나가야 몸체가 돌아온다
         for body in world.active_boxes():  # 바코드 판의 색은 지금 맡은 박스의 목적지 색이다
-            color = busy.conveyor.pallets[conveyor.destination(conveyor.serial_of[body])].color
+            serial = conveyor.serial_of[body]  # 읽히기 전에는 흰색이다
+            color = busy.conveyor.pallets[conveyor.destinations[serial]].color if serial in conveyor.read_at else UNREAD_COLOR
             assert world.model.geom_rgba[world.barcode_geom[body], :3] == pytest.approx([float(v) for v in color], abs=1e-6)
         summary = summarize(result, conveyor.fed_at, conveyor.fell_at)
         assert summary["placed"] == len(placed) and summary["misplaced"] == 0
