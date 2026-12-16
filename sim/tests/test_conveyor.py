@@ -828,11 +828,12 @@ def test_full_run_accounts_for_every_box_and_is_reproducible(cfg):
         with SimWorld(small, specs) as world:
             cell, conveyor, pallets = make_line(world, feed)
             result = run_line(cell, LineParams.from_config(small))
-            return summarize(result, conveyor.fed_at, conveyor.fell_at), {i: (r.outcome, r.destination, r.slot, r.position_error) for i, r in result.records.items()}, feed
+            return summarize(result, conveyor.fed_at, conveyor.fell_at), {i: (r.outcome, r.destination, r.slot, r.position_error) for i, r in result.records.items()}, feed, set(conveyor.defect_found)
 
-    summary, records, feed = run()
+    summary, records, feed, damaged = run()
     assert summary["fed"] == 5 and summary["placed"] >= 2 and summary["unaccounted"] == 0
     assert summary["placed"] + summary["misplaced"] + summary["missed"] + summary["lost"] == 5  # 몰려 온 박스는 놓칠 수 있다
-    assert all(records[item.box_id][1] == item.destination for item in feed if item.box_id in records)
+    # 파손을 찾은 박스는 불량 트레이로, 나머지는 바코드에 적힌 목적지로 간다
+    assert all(records[item.box_id][1] == ("defect" if item.box_id in damaged else item.destination) for item in feed if item.box_id in records)
     assert summary["max_position_error"] < float(small.conveyor.tolerance.position)
     assert run()[:2] == (summary, records)
