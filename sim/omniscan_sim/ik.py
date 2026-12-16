@@ -412,3 +412,6 @@ class ArmMount:
 
     def yaw_to_base(self, yaw: float) -> float:
         return wrap_angle(yaw - self.yaw)
+
+    def yaw_to_world(self, yaw: float) -> float:
+        return wrap_angle(yaw + self.yaw)

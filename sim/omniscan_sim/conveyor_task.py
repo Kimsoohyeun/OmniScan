@@ -14,7 +14,8 @@
 
 바코드를 읽어야 목적지를 안다(`Sorter.destination`). 벨트 위에서 바코드가 위로 보이는 박스는 상단 카메라가 읽는다.
 위에서 읽히지 않는 박스(바코드가 옆이나 아래를 향한다)는 집어서 판독 자리의 카메라에 들어 보이고, 읽힌 목적지에 놓는다.
-판독 자리 대신 뒤집기 받침이 있으면(`LineCell.flip`), 그 박스를 받침에 놓고 한 번씩 굴려 가며 상단 카메라로 읽는다.
+판독 자리 대신 뒤집기 받침이 있으면(`LineCell.flip`), 받침으로 가져가며 읽고, 안 읽히면 받침에 놓고 굴려서 받침 카메라로 읽는다.
+집고 놓는 사이에는 대기 자세로 돌아가지 않는다. 놓은 자리에서 바로 다음 박스로 가고, 할 일이 없을 때만 대기 자세로 간다.
 끝내 읽히지 않으면 예외 받침에 놓는다. 다른 박스에 덮여 바코드가 가려진 박스는 위의 박스를 치운 뒤에 읽힌다.
 
 인지가 박스를 잠깐 놓칠 때를 위해, 보이지 않게 된 박스를 얼마 동안 잊지 않는다(`BoxMemory`, 설정으로 켠다).
@@ -62,9 +63,8 @@ class LineParams:
     track_memory: float = 0.0  # 보이지 않게 된 박스를 이 시간(초)까지는 벨트가 실어 간 자리에 있다고 본다. 0이면 기억하지 않는다
     inspect_all: bool = False  # 목적지를 아는 박스도 판독 자리에 들어 보여 모든 면의 파손을 본다(판독 자리가 있을 때)
     unreadable_wait: float = 2.0  # 바코드가 위로 보이는데 이 시간(초) 넘게 읽히지 않으면 훼손으로 보고 예외 받침에 놓는다
-    flip_max_rolls: int = 6  # 뒤집기 받침에서 박스 하나를 굴리는 횟수의 상한
-    flip_switch_after: int = 3  # 같은 축으로 이만큼 굴려도 읽히지 않으면 박스를 돌려 다른 축으로 굴린다
-    flip_settle: float = 0.3  # 굴린 뒤 받침을 다시 보기까지 기다리는 시간(초)
+    flip_max_rolls: int = 2  # 뒤집기 받침에서 박스 하나를 굴리는 횟수의 상한
+    flip_settle: float = 0.1  # 놓거나 굴린 뒤 받침을 보기까지 기다리는 시간(초)
     flip_belt_ratio: float | None = None  # 받침에서 굴리는 동안의 벨트 속도 비율. None이면 slow_ratio와 같다
 
     @classmethod
@@ -87,9 +87,8 @@ class LineParams:
             track_memory=float(task.get("track_memory") or 0.0),
             inspect_all=str((cfg.conveyor.get("defect") or {}).get("inspect") or "seen") == "all" and bool((cfg.conveyor.get("defect") or {}).get("enabled")),
             unreadable_wait=float(task.get("unreadable_wait") or 2.0),
-            flip_max_rolls=int(flip.get("max_rolls") or 6),
-            flip_switch_after=int(flip.get("switch_after") or 3),
-            flip_settle=float(flip.get("settle") or 0.3),
+            flip_max_rolls=int(flip.get("max_rolls") or 2),
+            flip_settle=float(flip.get("settle") or 0.1),
             flip_belt_ratio=None if flip.get("belt_ratio") is None else float(flip["belt_ratio"]),
         )
 
@@ -112,7 +111,7 @@ class LineRecord:
     rolls: int = 0  # 뒤집기 받침에서 굴린 횟수
     defect_seen: str = ""  # 파손을 찾은 때: belt(집기 전에 벨트 위에서), hand(들어 보이는 동안), plate(받침에서 굴리는 동안). 찾지 못했으면 빈 값
     started_at: float | None = None  # 집기 시작한 시각
-    finished_at: float | None = None  # 놓고 대기 자세로 돌아온 시각
+    finished_at: float | None = None  # 놓고 손을 뗀 시각(대기 자세로 돌아가는 설정이면 돌아온 시각)
 
 
 @dataclass
@@ -277,46 +276,62 @@ def run_line(
         cell.belt.set_speed_ratio(target)
         log("belt", slow=True, why=why)
 
-    def flip_until_read(box_id: int, record: LineRecord, spare) -> tuple[SkillResult, object, str | None]:
-        """받침 위의 박스를 읽힐 때까지 굴리고, 읽힌 목적지(끝내 못 읽으면 예외 받침)에 놓는다.
+    def plate_reader(box_id: int, record: LineRecord, found: dict) -> Callable:
+        """팔이 받침 위에 박스를 든 채로 부르는 읽기. 읽혔으면 `found`에 자리를 적고 놓을 자리를 돌려준다."""
 
-        굴릴 때마다 받침을 다시 본다(상단 카메라). (마지막 동작의 결과, 놓은 자리, 목적지)를 돌려준다.
-        먼저 벨트와 나란한 축으로 굴려 옆면과 아랫면을 차례로 올리고, 그래도 읽히지 않으면 박스를 돌려 끝면을 올린다.
+        def read():
+            cell.flip.read(box_id)
+            return resolve(box_id, record, found)
+
+        return read
+
+    def resolve(box_id: int, record: LineRecord, found: dict):
+        name = cell.sorter.destination(box_id)
+        slot = None if name is None else cell.pallets.next_slot(name)
+        if slot is None:
+            return None
+        found["slot"], found["destination"] = slot, name
+        if name == DEFECT:
+            record.defect_seen = record.defect_seen or "plate"
+        else:
+            record.read_by = record.read_by or "plate"
+        return slot.target
+
+    def flip_until_read(box_id: int, record: LineRecord, spare) -> tuple[SkillResult, object, str | None]:
+        """받침에 놓인 박스를 읽힐 때까지 굴리고, 읽힌 목적지(끝내 못 읽으면 예외 받침)에 놓는다. 사이에 대기 자세로 돌아가지 않는다.
+
+        (마지막 동작의 결과, 놓은 자리, 목적지)를 돌려준다. 놓자마자 윗면, 먼 쪽 옆면, 양 끝면을 본다. 안 읽히면 박스를 90° 돌려
+        굴린다. 그러면 남은 두 면(아랫면, 팔 쪽 옆면)이 함께 드러난다. 돌려 굴릴 수 없는 박스는 그대로 두 번 굴린다.
         """
-        after = min(params.flip_switch_after, params.flip_max_rolls)
-        steps = ([False] * after + [True] + [False] * params.flip_max_rolls)[: params.flip_max_rolls]  # 굴릴 때마다 박스를 돌리는가
-        index, fails, note = 0, 0, "unread"
-        slot, destination = spare, None
+        rolled, fails, note, found = 0, 0, "unread", {}
+        read = plate_reader(box_id, record, found)
         while True:
             cell.picker.wait(params.flip_settle)
             seen = next((b for b in cell.flip.look() if b.id == box_id), None)
             if seen is None:
+                cell.picker.rest()
                 return SkillResult(False, "dropped", 0.0, "받침에서 벗어났다"), spare, None
-            name = cell.sorter.destination(box_id)
-            found = None if name is None else cell.pallets.next_slot(name)
-            if found is not None:
-                slot, destination, note = found, name, f"flip:{record.rolls}"
-                if name == DEFECT:
-                    record.defect_seen = record.defect_seen or "plate"
-                else:
-                    record.read_by = record.read_by or "plate"
+            if resolve(box_id, record, found) is not None:
+                note = f"flip:{record.rolls}"
                 break
-            if seen.barcode_face == BarcodeFace.TOP:
-                note = "unreadable"  # 바코드가 위로 올라왔는데도 읽히지 않는다. 훼손된 것이다
+            if cell.flip.seen_all(box_id):
+                note = "unreadable"  # 여섯 면을 다 보았는데도 읽히지 않는다. 바코드가 훼손된 것이다
                 break
-            while index < len(steps) and not cell.flipper.can_roll(seen, steps[index]):
-                # 이 방법으로는 굴릴 수 없다. 아직 박스를 돌리기 전이면 돌려서 굴리는 차례로 건너뛰고, 아니면 그만둔다
-                index = after if index < after else len(steps)
-            if index >= len(steps) or fails >= 2:
+            ways = [switch for switch in ((True, False) if rolled == 0 else (False, True)) if cell.flipper.can_roll(seen, switch)]
+            if not ways or rolled >= params.flip_max_rolls or fails >= 2:
                 break
             slow_down("flip", params.flip_belt_ratio)
-            outcome = cell.flipper.roll(seen, steps[index])
-            log("roll", box=box_id, switch=steps[index], status=outcome.status, detail=outcome.detail, duration=round(outcome.duration, 3))
+            outcome = cell.flipper.roll(seen, ways[0], read)
+            log("roll", box=box_id, switch=ways[0], status=outcome.status, detail=outcome.detail, duration=round(outcome.duration, 3))
+            if outcome.status == "placed":  # 기울이는 동안 읽혀서 그대로 목적지에 놓았다
+                record.destination = found["destination"]
+                return replace(outcome, detail=f"flip:{record.rolls}:tilt"), found["slot"], found["destination"]
             if outcome.status == "rolled":
+                rolled += 1
                 record.rolls += 1
-                index += 1
             else:
                 fails += 1
+        slot, destination = found.get("slot", spare), found.get("destination")
         record.destination = destination
         outcome = cell.flipper.take(seen, slot.target)
         return SkillResult(outcome.success, outcome.status, outcome.duration, note if outcome.status == "placed" else outcome.detail, outcome.extra_ids), slot, destination
@@ -509,8 +524,13 @@ def run_line(
                     found["slot"], found["destination"] = read_slot, name
                     return read_slot.target
 
+                def glance(box_id: int = box.id) -> bool:  # 자세를 바꾸는 도중에 읽혔는가
+                    cell.scanner.read(box_id)
+                    return cell.sorter.destination(box_id) is not None
+
                 outcome = cell.picker.pick_show_place(
-                    box, obs.stamp, velocity, cell.station, read, spare.target, regrasp=unknown, show_all=params.inspect_all
+                    box, obs.stamp, velocity, cell.station, read, spare.target, regrasp=unknown, show_all=params.inspect_all,
+                    glance=glance if unknown else None,
                 )
                 record.shown = True
                 if found:
@@ -525,9 +545,13 @@ def run_line(
                     destination = None
                 record.show_detail = outcome.detail if outcome.status == "placed" else record.show_detail
             elif how == "flip":
-                # 뒤집기 받침에 놓고, 읽힐 때까지 굴린 뒤, 읽힌 목적지에 놓는다.
-                outcome = cell.picker.pick_moving(box, obs.stamp, velocity, cell.flipper.landing(box))
-                if outcome.status == "placed":
+                # 뒤집기 받침으로 가져가며 읽는다. 안 읽히면 받침에 놓고, 읽힐 때까지 굴린 뒤, 읽힌 목적지에 놓는다.
+                found = {}
+                outcome = cell.flipper.bring(box, obs.stamp, velocity, plate_reader(box.id, record, found))
+                if outcome.status == "placed":  # 가져가는 동안 읽혔다. 받침에 내려놓지 않고 목적지에 놓았다
+                    slot, destination = found["slot"], found["destination"]
+                    record.destination, record.show_detail = destination, "flip:hand"
+                elif outcome.status == "landed":
                     log("to_plate", box=box.id, duration=round(outcome.duration, 3))
                     outcome, slot, destination = flip_until_read(box.id, record, spare)
                     record.show_detail = outcome.detail if outcome.status == "placed" else record.show_detail
@@ -545,12 +569,14 @@ def run_line(
             if not cell.belt.more_coming() and not obs.boxes:
                 result.stop_reason = "done"
                 break
+            cell.picker.rest()  # 집을 것이 없을 때만 대기 자세로 간다. 있으면 놓은 자리에서 바로 다음 박스로 간다
             cell.picker.wait(params.idle_wait)
         if slow:
             result.slow_time += clock.now() - slow_from
     if slow:
         cell.belt.set_speed_ratio(1.0)
     result.duration = clock.now() - started
+    cell.picker.rest()
     return result
 
 
@@ -572,7 +598,7 @@ def summarize(result: LineResult, fed: dict[int, float], fell: dict[int, float])
       rolls             뒤집기 받침에서 굴린 횟수
       unaccounted       위의 어디에도 들지 않는 박스 (끝났을 때 아직 벨트 위에 있었거나 행방을 모른다). 0이어야 정상이다
       throughput_per_hour   바르게 놓은 수를 걸린 시간으로 나눠 한 시간으로 환산한 값. 들어오는 양보다 클 수 없다
-      cycle_time        집기 시작부터 놓고 대기 자세로 돌아올 때까지의 평균 시간(성공한 것만)
+      cycle_time        집기 시작부터 놓고 손을 뗄 때까지의 평균 시간(성공한 것만. 대기 자세로 돌아가는 설정이면 돌아올 때까지)
       dwell_time        벨트에 들어와서 집기 시작할 때까지 기다린 평균 시간(성공한 것만)
     """
     records = result.records

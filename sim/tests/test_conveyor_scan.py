@@ -71,7 +71,7 @@ class FakeScanLine(FakeLine, HandScanner):
     def show_delay(self, box, stamp, velocity, station):
         return 0.0 if self.reach[0] <= box.position[0] <= self.reach[1] else None
 
-    def pick_show_place(self, box, stamp, velocity, station, read, fallback, regrasp=False, show_all=False):
+    def pick_show_place(self, box, stamp, velocity, station, read, fallback, regrasp=False, show_all=False, glance=None):
         self.shown.append(box.id)
         self.show_all = show_all
         status = self.statuses.pop(0) if self.statuses else "placed"
@@ -282,7 +282,7 @@ def test_box_with_a_hidden_barcode_is_picked_shown_to_the_station_and_placed(cfg
     result, conveyor, pallets, pos, checks = run_one(cfg, box_with_barcode(cfg, face, on_side=on_side, yaw=20.0), "B")
     record = result.records[0]
     assert record.outcome == PLACED and record.destination == "B" and record.read_by == "hand", result.events
-    assert conveyor.read_at[0][1] == f"hand:{camera}"
+    assert conveyor.read_at[0][1] in (f"hand:{camera}", "hand:side_x")  # 돌리는 도중에 옆 카메라(side_x)가 먼저 읽기도 한다
     assert pallets.filled["B"] == {0: 0} and not conveyor.fell_at
     slot = pallets.slots["B"][0]
     assert np.linalg.norm(pos[:2] - np.array(slot.target.center)) < float(cfg.conveyor.tolerance.position)
