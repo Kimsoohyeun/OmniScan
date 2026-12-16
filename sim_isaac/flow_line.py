@@ -88,6 +88,8 @@ _extra.add_argument("--human-remove", action="store_true",
                     help="KPI 사람 개입 규칙: 한 박스 2회 집기 실패 또는 stuck 시 사람이 박스 하나를 치우고 이어 감")
 _extra.add_argument("--stage1-only", action="store_true",
                     help="Stage 1이 끝나면 판정 단계로 가지 않고 끝낸다")
+_extra.add_argument("--baseline", action="store_true",
+                    help="KPI 조건 (가) 개입 없음: Arm 1 쉬고, 스캔 지점 위 카메라로 벨트를 계속 돌리며 바코드 판독")
 extra, _ = _extra.parse_known_args()
 args = flow.args
 LINE_GAP = 20.0  # 늘어놓을 때 앞뒤 박스 사이 (벨트 방향)
@@ -412,6 +414,7 @@ class LineFlow(flow.Flow):
         self.no_push = bool(extra.no_push)
         self.human_remove = bool(extra.human_remove)
         self.stage1_only = bool(extra.stage1_only)
+        self.baseline = bool(extra.baseline)
         self.input_boxes = [f"pile{i}" for i in range(len(cfg["pile"]))]
         self.box_pick_fails: dict[str, int] = {}
         self.human_removed_boxes: list[str] = []
@@ -420,6 +423,7 @@ class LineFlow(flow.Flow):
         self._last_grasp_other_z0: tuple[str, str, dict[str, float]] | None = None
         self.first_pass_reads: dict[str, bool] = {}
         self.final_barcode_reads: dict[str, bool] = {}
+        self.baseline_details: dict[str, dict] = {}
         self.stats |= {
             "input_boxes": len(self.input_boxes),
             "lined_up_boxes": 0,
@@ -435,6 +439,7 @@ class LineFlow(flow.Flow):
             "first_pass_reads": 0,
             "final_reads": 0,
             "stage1_only": self.stage1_only,
+            "baseline": self.baseline,
         }
         if self.perception != "gt":
             self.stats |= {"perc_calls": 0, "perc_found": 0, "perc_visible": 0, "perc_ghosts": 0, "perc_time_s": 0.0}
@@ -2515,17 +2520,206 @@ class LineFlow(flow.Flow):
             self.stats["failed"] += 1
             log("실패", f"{name} 처리 중 멈춤: {error}", box=name)
 
+    # -- 기준선 (가): 개입 없음 --
+    @staticmethod
+    def _decode_all_barcodes(rgb: np.ndarray) -> list[tuple[str, np.ndarray]]:
+        """기존 디코딩 함수(flow.DETECTOR, scales 1/0.5/2, EAN-13 체크 숫자)로 화면의 모든 바코드와 픽셀 좌표를 읽는다."""
+        found: list[tuple[str, np.ndarray]] = []
+        for scale in (1, 0.5, 2):
+            x = rgb if scale == 1 else cv2.resize(
+                rgb, None, fx=scale, fy=scale,
+                interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA,
+            )
+            _, texts, kinds, pts = flow.DETECTOR.detectAndDecodeWithType(cv2.cvtColor(x, cv2.COLOR_RGB2BGR))
+            if not texts or pts is None:
+                continue
+            for idx, (text, kind) in enumerate(zip(texts, kinds or ())):
+                if kind != "EAN_13" or not flow.valid_ean13(text):
+                    continue
+                quad = np.asarray(pts[idx], float) / scale
+                center = quad.mean(axis=0)
+                if any(t == text and np.linalg.norm(q.mean(axis=0) - center) < 30.0 for t, q in found):
+                    continue
+                found.append((text, quad))
+        return found
+
+    def _match_barcode_box(self, quad: np.ndarray, active: list[Box], cam: dict, seg) -> str | None:
+        """화면 속 바코드 영역(quad, 픽셀 좌표)을 해당하는 벨트 위 박스 이름으로 짝짓는다 (같은 상품 박스가 여럿일 수 있음)."""
+        h, w = seg[0].shape[:2]
+        ids, labels = seg
+        # 1) 인스턴스 분할 마스크에서 quad 안의 픽셀을 다수결로 짝짓는다 (2층 가림 포함 정확)
+        x0 = max(0, int(math.floor(quad[:, 0].min())))
+        x1 = min(w - 1, int(math.ceil(quad[:, 0].max())))
+        y0 = max(0, int(math.floor(quad[:, 1].min())))
+        y1 = min(h - 1, int(math.ceil(quad[:, 1].max())))
+        counts: dict[str, int] = {}
+        if x1 >= x0 and y1 >= y0:
+            roi_mask = np.zeros((y1 - y0 + 1, x1 - x0 + 1), np.uint8)
+            poly = np.round(quad - np.array([x0, y0])).astype(np.int32)
+            cv2.fillConvexPoly(roi_mask, poly, 1)
+            sub = ids[y0: y1 + 1, x0: x1 + 1][roi_mask > 0]
+            if sub.size:
+                uniq, cnts = np.unique(sub, return_counts=True)
+                for uid, cnt in zip(uniq, cnts):
+                    label = str(labels.get(int(uid), ""))
+                    parts = label.split("/")
+                    if "Boxes" in parts and parts.index("Boxes") + 1 < len(parts):
+                        name = parts[parts.index("Boxes") + 1]
+                        if name.startswith("pile"):
+                            counts[name] = counts.get(name, 0) + int(cnt)
+        if counts:
+            return max(counts.items(), key=lambda item: item[1])[0]
+        # 2) 분할이 비었으면 3D 박스 꼭짓점을 화면에 투영해 포함·최근접 박스를 고른다
+        center_uv = quad.mean(axis=0)
+        inside_hits = []
+        nearest = None
+        for b in active:
+            half = np.asarray(b.size, float) / 2
+            c3 = np.array([[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]) * half
+            world = c3 @ b.rot.T + b.center
+            px = project(cam["eye"], cam["look"], cam["up"], world, cam["hfov"], cam["res"])
+            hull = cv2.convexHull(px.astype(np.float32))
+            depth = float((b.center - cam["eye"]) @ cam["look"])
+            if cv2.pointPolygonTest(hull, (float(center_uv[0]), float(center_uv[1])), False) >= 0:
+                inside_hits.append((depth, b.id))
+            dist = float(np.linalg.norm(px.mean(axis=0) - center_uv))
+            if nearest is None or dist < nearest[0]:
+                nearest = (dist, b.id)
+        if inside_hits:
+            return min(inside_hits, key=lambda x: x[0])[1]
+        if nearest is not None and nearest[0] <= 80.0:
+            return nearest[1]
+        return None
+
+    def run_baseline(self) -> None:
+        """--baseline (조건 (가) 개입 없음): Arm 1은 쉬고, Arm 2 손목 카메라(불가 시 같은 사양 고정 카메라)를 스캔 지점 위에서
+        아래를 보게 고정한 채 벨트를 계속 돌려 약 20mm 이동마다 촬영·디코딩한다."""
+        init_boxes = self.belt_boxes()
+        for b in init_boxes:
+            if b.barcode == "none":
+                angle_deg, up_30 = None, False
+            else:
+                n_bar = face_normal(b, b.barcode)
+                angle_deg = round(math.degrees(math.acos(np.clip(float(n_bar[2]), -1.0, 1.0))), 1)
+                up_30 = angle_deg <= 30.0
+            is_cov = covered(b, init_boxes)
+            self.baseline_details[b.id] = {
+                "product": b.product,
+                "barcode": b.barcode,
+                "expected_code": ean13(b.product)[0],
+                "barcode_angle_deg": angle_deg,
+                "up_within_30": up_30,
+                "covered": is_cov,
+                "up_uncovered": bool(up_30 and not is_cov),
+                "decoded": False,
+                "decoded_frame": None,
+                "decoded_code": None,
+            }
+        sx, sy = float(self.scan_xy[0]), float(self.scan_xy[1])
+        half_w = float(self.cfg["belt"]["width"]) / 2
+        max_top = max((b.top for b in init_boxes), default=self.z0 + 40.0)
+        floor_z = max(self.z0 + 55.0, max_top + 12.0)  # 지나가는 더미(2층 포함)와 팔이 부딪히지 않게
+        z_levels = [self.z0 + 25.0, self.z0 + 40.0] + ([max_top] if max_top > self.z0 + 45.0 else [])
+        corners = np.array([[sx, y, z] for y in np.linspace(-half_w, half_w, 9) for z in z_levels])
+        keep = [self.riser, *self.arm1_boxes(self.cfg["arm1"]["park_pan"])]
+        pose = view_pose(
+            self.cell.arms["arm2"].kin, self.wrist, (sx, sy, self.z0 + 30.0), (0, 0, 1), corners,
+            self.body, keep, floor_z, dists=(150.0, 170.0, 190.0, 210.0, 230.0, 250.0),
+            max_angle=25.0, min_px=2.0, aims=VIEW_AIMS, hidden=self.hidden(), own=self.own, step=(5, 15),
+        )
+        if pose is not None:
+            cam_name, cam_mode = "wrist", "arm2_wrist"
+            arm2 = self.cell.arms["arm2"]
+            arm2.gripper(CLOSED, 0.3)
+            arm2.move(pose.q, 0.7)
+            arm2.wait(0.4)
+            cam_model = self.cell.camera_model("wrist")
+            log("기준선", f"Arm 2가 손목 카메라를 스캔 지점 위 고정 자세로 이동: 카메라 위치 {np.round(cam_model['eye'], 1).tolist()} "
+                         f"(벨트 위 {cam_model['eye'][2] - self.z0:.0f}mm, 수직에서 {pose.angle:.1f}도, 막대당 {pose.px_per_bar:.1f}px)",
+                cam_mode=cam_mode, eye=cam_model["eye"], angle=round(pose.angle, 1), px_per_bar=round(pose.px_per_bar, 2))
+        else:
+            cam_name, cam_mode = "baseline_fixed", "fixed_fallback"
+            eye = (sx, sy, self.z0 + 170.0)
+            target = (sx, sy, self.z0)
+            up = (1.0, 0.0, 0.0)  # 가로 화각 66도를 벨트 폭(y) 방향에 맞춰 150mm 전체가 들어오게 한다
+            cam_path = self.cell.scene.camera("baseline_fixed", eye, target, self.wrist["hfov"], self.wrist["resolution"], up=up)
+            self.cell.cams["baseline_fixed"] = (cam_path, self.wrist["resolution"])
+            cam_model = {"eye": np.array(eye, float), "look": np.array([0.0, 0.0, -1.0]), "up": np.array(up, float),
+                         "hfov": self.wrist["hfov"], "res": self.wrist["resolution"]}
+            log("기준선", f"Arm 2가 스캔 지점 위 170mm 자세에 닿지 않아 같은 사양(5MP, 화각 {self.wrist['hfov']}도)의 고정 카메라를 "
+                         f"{np.round(eye, 1).tolist()}에 배치", cam_mode=cam_mode, eye=list(eye))
+
+        speed = float(self.cfg["belt"]["speed"])
+        step_ticks = max(1, round(20.0 / (speed / 60.0)))  # 약 20mm 이동마다 촬영
+        belt_end = float(self.cfg["belt"]["center_x"]) + float(self.cfg["belt"]["length"]) / 2
+        self.cell.belt.GetSurfaceVelocityEnabledAttr().Set(True)
+        frame_i = 0
+        for tick_i in range(1, round(15.0 * 60) + 1):
+            self.cell.tick()
+            for b in list(self.belt_boxes()):
+                lo, _ = x_span(b)
+                if lo > belt_end or b.center[0] > belt_end + 10.0 or (b.bottom < self.z0 - 10.0 and b.center[0] > EXIT_X):
+                    self.finish(b.id)
+            active = self.belt_boxes()
+            if not active:
+                break
+            if tick_i % step_ticks != 0:
+                continue
+            if not any(x_span(b)[1] >= sx - 140.0 and x_span(b)[0] <= sx + 140.0 for b in active):
+                continue
+            shot = self.cell.shoot(cam_name, segment=True, subframes=16)
+            rgb = shot["rgb"]
+            cam_now = cam_model if cam_mode == "fixed_fallback" else self.cell.camera_model("wrist")
+            decoded = self._decode_all_barcodes(rgb)
+            new_hits = []
+            for code, quad in decoded:
+                matched = self._match_barcode_box(quad, active, cam_now, shot["seg"])
+                if matched and matched in self.baseline_details:
+                    info = self.baseline_details[matched]
+                    if code == info["expected_code"] and not info["decoded"]:
+                        info["decoded"] = True
+                        info["decoded_frame"] = frame_i
+                        info["decoded_code"] = code
+                        new_hits.append((matched, code, quad.mean(axis=0).round(0).tolist()))
+                        log("기준선", f"프레임 {frame_i:02d}: {matched} 바코드 {code} 읽음 (화면 위치 {quad.mean(axis=0).round(0).tolist()})",
+                            frame=frame_i, box=matched, code=code)
+            if frame_i < 6 or new_hits:
+                save(f"baseline/frame_{frame_i:02d}.jpg", cv2.resize(rgb, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA))
+            frame_i += 1
+        self.cell.belt.GetSurfaceVelocityEnabledAttr().Set(False)
+        self.cell.wait(0.3)
+
+        n_read = sum(1 for d in self.baseline_details.values() if d["decoded"])
+        n_up = sum(1 for d in self.baseline_details.values() if d["up_uncovered"])
+        self.stats |= {
+            "baseline_reads": n_read,
+            "baseline_up_uncovered": n_up,
+            "baseline_frames": frame_i,
+            "baseline_camera_mode": cam_mode,
+            "baseline_camera_eye": [round(float(v), 1) for v in cam_model["eye"]],
+            "first_pass_reads": n_read,
+        }
+        for name in self.input_boxes:
+            d = self.baseline_details.get(name, {})
+            self.outcome(name, "decoded" if d.get("decoded") else "missed",
+                         f"기준선({'읽음' if d.get('decoded') else '못 읽음'}, 위+비가림={d.get('up_uncovered')}, 각도={d.get('barcode_angle_deg')})")
+        log("기준선", f"개입 없음 판독 끝: {n_read}/{len(self.input_boxes)}개 읽음 "
+                     f"(위+비가림 {n_up}/{len(self.input_boxes)}개, 촬영 {frame_i}장, 카메라 {cam_mode})",
+            reads=n_read, total=len(self.input_boxes), up_uncovered=n_up, frames=frame_i, cam_mode=cam_mode)
+
     # -- 전체 --
     def run(self) -> None:
         print(f"[시작] 벨트 위 더미 {len(self.cell.pile())}개", flush=True)
         save("start_top.png", self.cell.shoot("top")["rgb"])
         save("start_overview.png", self.cell.shoot("overview")["rgb"])
         save("start_assist.png", self.cell.shoot("assist")["rgb"])
-        if not self.stage1_only:
+        if not self.baseline and not self.stage1_only:
             self.setup_db()
             self.empty_turntable()
         with self.film("overview", "movie_wide", 45):
-            if extra.only:
+            if self.baseline:
+                self.run_baseline()
+            elif extra.only:
                 self.only(extra.only)
             else:
                 self.run_line()
@@ -2809,14 +3003,18 @@ class LineFlow(flow.Flow):
         self.stats["lined_up_boxes"] = len(self.stage1_lined)
         self.stats["stage1_sim_s"] = round(self._stage1_ticks / 60, 1)
         self.stats["stage1_sim_s_per_box"] = round(self.stats["stage1_sim_s"] / max(1, len(self.input_boxes)), 2)
-        self.stats["first_pass_reads"] = sum(bool(self.first_pass_reads.get(n, False)) for n in self.input_boxes)
-        self.stats["final_reads"] = sum(bool(self.final_barcode_reads.get(n, False)) for n in self.input_boxes)
-        if not self.stage1_only:
+        if not self.baseline:
+            self.stats["first_pass_reads"] = sum(bool(self.first_pass_reads.get(n, False)) for n in self.input_boxes)
+            self.stats["final_reads"] = sum(bool(self.final_barcode_reads.get(n, False)) for n in self.input_boxes)
+        if not self.baseline and not self.stage1_only:
             self.recognize_hidden()
         self.cell.wait(0.3)  # 치운 박스의 자리가 렌더에 반영되게
         save("end_overview.png", self.cell.shoot("overview")["rgb"])
         left = [b.id for b in self.belt_boxes()]
         kpi_tail = (
+            f", 기준선 읽힘 {self.stats.get('baseline_reads', 0)}/{self.stats['input_boxes']} "
+            f"(위+비가림 {self.stats.get('baseline_up_uncovered', 0)}, 카메라 {self.stats.get('baseline_camera_mode', '-')})"
+            if self.baseline else
             f", 줄 세움 {self.stats['lined_up_boxes']}/{self.stats['input_boxes']}, "
             f"집기 성공 {self.stats['pick_successes']}/{self.stats['pick_attempts']} "
             f"(Stage 1 {self.stats['stage1_pick_successes']}/{self.stats['stage1_pick_attempts']}), "
@@ -2837,6 +3035,8 @@ class LineFlow(flow.Flow):
             "first_pass_reads": self.first_pass_reads,
             "final_barcode_reads": self.final_barcode_reads,
         }
+        if self.baseline:
+            summary["baseline"] = self.baseline_details
         (flow.OUT / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1, default=flow._jsonable), encoding="utf-8")
         gifs = make_gifs()
         if gifs:
