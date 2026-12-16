@@ -72,9 +72,8 @@ SWEEP_DEFECT = (  # (이름, conveyor.defect에 덮어쓸 값)
 )
 SWEEP_FLIP = (  # (이름, conveyor.scan에 덮어쓸 값)
     ("집어서 판독 자리에 들어 보이기", {"hidden": "show"}),
-    ("뒤집기 받침에서 굴리기(6번까지)", {"hidden": "flip"}),
-    ("뒤집기 받침에서 굴리기(3번까지, 끝면은 포기)", {"hidden": "flip", "flip": {"max_rolls": 3}}),
-    ("뒤집기 받침에서 굴리기(6번까지, 굴리는 동안 벨트 20%)", {"hidden": "flip", "flip": {"belt_ratio": None}}),
+    ("뒤집기 받침에서 굴리기", {"hidden": "flip"}),
+    ("뒤집기 받침에서 굴리기(굴리는 동안 벨트 20%)", {"hidden": "flip", "flip": {"belt_ratio": None}}),
 )
 SWEEP_PRODUCTS = (  # (이름, conveyor.products에 덮어쓸 값)
     ("신상품 없음", {"new_share": 0.0}),

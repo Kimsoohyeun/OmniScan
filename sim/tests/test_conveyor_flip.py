@@ -33,14 +33,18 @@ LANDING = PlaceTarget((-0.05, 0.1), 0.0, 0.005)
 class FakeFlipLine(FakeScanLine, FlipStation, Flipper):
     """뒤집기 받침이 있는 라인. 받침에는 박스가 하나만 있다.
 
-    `reads_after`는 박스별로 "이만큼 굴리면 바코드가 위로 올라와 읽힌다"는 횟수다(없으면 끝내 읽히지 않는다).
-    `no_keep`의 박스는 돌리지 않고는 굴릴 수 없고, `no_flip`의 박스는 받침에서 굴릴 방법이 없다.
+    `reads_after`는 박스별로 "이만큼 굴리면 바코드가 카메라에 보여 읽힌다"는 횟수다(없으면 끝내 읽히지 않는다).
+    `in_hand`의 박스는 받침으로 가져가는 동안, `in_tilt`의 박스는 굴리려고 기울이는 동안 읽힌다.
+    `no_turn`의 박스는 90° 돌려 굴릴 수 없고, `no_flip`의 박스는 받침에서 굴릴 방법이 없다.
+    `seen_after`는 이만큼 굴리면 여섯 면을 다 본 것이 되는 횟수다.
     """
 
-    def __init__(self, boxes, destinations, faces, reads_after=None, no_keep=(), no_flip=(), take_statuses=(), roll_statuses=(), slips=(), **kwargs):
+    def __init__(self, boxes, destinations, faces, reads_after=None, in_hand=(), in_tilt=(), no_turn=(), no_flip=(), seen_after=99, take_statuses=(), roll_statuses=(), slips=(), **kwargs):
         super().__init__(boxes, destinations, faces, **kwargs)
         self.reads_after = dict(reads_after or {})
-        self.no_keep, self.no_flip, self.slips = set(no_keep), set(no_flip), set(slips)
+        self.no_turn, self.no_flip, self.slips = set(no_turn), set(no_flip), set(slips)
+        self.in_hand, self.in_tilt, self.seen_after, self.holding = set(in_hand), set(in_tilt), seen_after, ""
+        self.rests = 0
         self.take_statuses, self.roll_statuses = list(take_statuses), list(roll_statuses)
         self.on_plate: int | None = None
         self.rolled: dict[int, list[bool]] = {}
@@ -56,7 +60,31 @@ class FakeFlipLine(FakeScanLine, FlipStation, Flipper):
             self.read_ids.add(box_id)
         return (replace(fake_box(box_id, -0.05, 0.1, graspable=True), barcode_face=BarcodeFace.SIDE),)
 
+    def read(self, box_id):
+        if box_id in (self.in_hand if self.holding == "carry" else self.in_tilt):
+            self.read_ids.add(box_id)
+        return box_id in self.read_ids
+
+    def seen_all(self, box_id):
+        return len(self.rolled.get(box_id, [])) >= self.seen_after
+
+    def rest(self):
+        self.rests += 1
+
     # Flipper
+    def bring(self, box, stamp, velocity, read):
+        outcome = super().pick_moving(box, stamp, velocity, LANDING)
+        if outcome.status != "placed":
+            return outcome
+        self.holding = "carry"
+        target = read()
+        if target is not None:
+            self.taken.append((box.id, target))
+            return outcome
+        self.landed.append(box.id)
+        self.on_plate = box.id
+        return SkillResult(True, "landed", outcome.duration)
+
     def can_flip(self, box):
         return box.id not in self.no_flip
 
@@ -64,11 +92,17 @@ class FakeFlipLine(FakeScanLine, FlipStation, Flipper):
         return LANDING
 
     def can_roll(self, box, switch=False):
-        return switch or box.id not in self.no_keep or bool(self.rolled.get(box.id))  # 한 번 돌려 세우고 나면 그대로 굴릴 수 있다
+        return not switch or box.id not in self.no_turn
 
-    def roll(self, box, switch=False):
+    def roll(self, box, switch=False, read=None):
         status = self.roll_statuses.pop(0) if self.roll_statuses else "rolled"
-        self.clock.t += 9.0
+        self.clock.t += 6.0
+        self.holding = "tilt"
+        target = read()
+        if target is not None:
+            self.on_plate = None
+            self.taken.append((box.id, target))
+            return SkillResult(True, "placed", 6.0)
         if status == "rolled":
             self.rolled.setdefault(box.id, []).append(switch)
         if box.id in self.slips:  # 굴리다가 받침 밖으로 떨어뜨렸다
@@ -83,51 +117,71 @@ class FakeFlipLine(FakeScanLine, FlipStation, Flipper):
             self.taken.append((box.id, target))
         return SkillResult(status == "placed", status, 9.0)
 
-    # MovingPicker
-    def pick_moving(self, box, stamp, velocity, target):
-        outcome = super().pick_moving(box, stamp, velocity, target)
-        if outcome.status == "placed" and target is LANDING:
-            self.landed.append(box.id)
-            self.on_plate = box.id
-        return outcome
-
     def cell(self) -> LineCell:
         return LineCell(clock=self.clock, perception=self, belt=self, sorter=self, pallets=self, picker=self, flip=self, flipper=self)
 
 
-def test_box_with_a_hidden_barcode_is_rolled_on_the_plate_until_it_reads():
+def test_box_with_a_hidden_barcode_is_turned_and_rolled_once():
     faces = {0: BarcodeFace.BOTTOM, 1: BarcodeFace.TOP}
-    line = FakeFlipLine({0: 0.05, 1: -1.2}, {0: "B", 1: "A"}, faces, reads_after={0: 2}, reach=(-0.1, 0.22))
+    line = FakeFlipLine({0: 0.05, 1: -1.2}, {0: "B", 1: "A"}, faces, reads_after={0: 1}, reach=(-0.1, 0.22))
     result = run_line(line.cell(), PARAMS)
-    assert line.landed == [0] and line.rolled[0] == [False, False] and line.shown == []
+    assert line.landed == [0] and line.rolled[0] == [True] and line.shown == []  # 90° 돌려 굴린다. 남은 두 면이 함께 드러난다
     assert [(i, t.center) for i, t in line.taken] == [(0, (0.2, -0.13))] and line.filled["B"] == [0]
     record = result.records[0]
-    assert (record.outcome, record.destination, record.read_by, record.rolls, record.show_detail) == (PLACED, "B", "plate", 2, "flip:2")
+    assert (record.outcome, record.destination, record.read_by, record.rolls, record.show_detail) == (PLACED, "B", "plate", 1, "flip:1")
     assert result.records[1].read_by == "belt" and line.filled["A"] == [1]  # 위로 보이는 박스는 받침을 거치지 않는다
     summary = summarize(result, {0: 0.0, 1: 0.0}, {})
-    assert (summary["read_on_plate"], summary["read_on_belt"], summary["rolls"], summary["placed"]) == (1, 1, 2, 2)
+    assert (summary["read_on_plate"], summary["read_on_belt"], summary["rolls"], summary["placed"]) == (1, 1, 1, 2)
 
 
-def test_box_is_turned_to_roll_about_the_other_axis_after_three_rolls():
-    """같은 축으로 세 번 굴리면 옆면 둘과 아랫면을 다 본 것이다. 그 뒤에는 박스를 돌려 끝면을 올린다."""
-    line = FakeFlipLine({0: 0.0}, {0: "A"}, {0: BarcodeFace.SIDE}, reads_after={0: 6}, reach=(-0.1, 0.22))
+def test_box_read_on_the_way_to_the_plate_is_never_put_down_there():
+    line = FakeFlipLine({0: 0.0}, {0: "A"}, {0: BarcodeFace.SIDE}, in_hand={0}, reach=(-0.1, 0.22))
     result = run_line(line.cell(), PARAMS)
-    assert line.rolled[0] == [False, False, False, True, False, False]
-    assert result.records[0].outcome == PLACED and result.records[0].rolls == 6
-
-
-def test_box_that_never_reads_goes_to_the_exception_pad_after_the_roll_limit():
-    line = FakeFlipLine({0: 0.0}, {0: "A"}, {0: BarcodeFace.SIDE}, reach=(-0.1, 0.22))
-    result = run_line(line.cell(), replace(PARAMS, flip_max_rolls=4))
-    assert len(line.rolled[0]) == 4 and line.filled[EXCEPTION] == [0] and line.filled["A"] == []
+    assert line.landed == [] and line.rolled == {} and line.filled["A"] == [0]
     record = result.records[0]
-    assert (record.outcome, record.destination, record.show_detail, record.rolls) == (UNREAD, None, "unread", 4)
+    assert (record.outcome, record.read_by, record.rolls, record.show_detail) == (PLACED, "plate", 0, "flip:hand")
 
 
-def test_box_that_cannot_roll_about_the_first_axis_is_turned_at_once():
-    line = FakeFlipLine({0: 0.0}, {0: "A"}, {0: BarcodeFace.BOTTOM}, reads_after={0: 2}, no_keep={0}, reach=(-0.1, 0.22))
+def test_box_visible_on_the_plate_is_taken_without_rolling():
+    line = FakeFlipLine({0: 0.0}, {0: "A"}, {0: BarcodeFace.SIDE}, reads_after={0: 0}, reach=(-0.1, 0.22))
     result = run_line(line.cell(), PARAMS)
-    assert line.rolled[0] == [True, False] and result.records[0].outcome == PLACED  # 처음에는 돌려서 굴리는 것만 된다
+    assert line.landed == [0] and line.rolled == {} and (result.records[0].outcome, result.records[0].show_detail) == (PLACED, "flip:0")
+
+
+def test_box_read_while_tilted_goes_straight_to_its_pallet():
+    line = FakeFlipLine({0: 0.0}, {0: "A"}, {0: BarcodeFace.BOTTOM}, in_tilt={0}, reach=(-0.1, 0.22))
+    result = run_line(line.cell(), PARAMS)
+    record = result.records[0]
+    assert line.rolled == {} and line.filled["A"] == [0] and [i for i, _ in line.taken] == [0]
+    assert (record.outcome, record.destination, record.show_detail, record.rolls) == (PLACED, "A", "flip:0:tilt", 0)
+
+
+def test_arm_does_not_rest_between_the_steps_on_the_plate():
+    line = FakeFlipLine({0: 0.0}, {0: "A"}, {0: BarcodeFace.BOTTOM}, reads_after={0: 2}, no_turn={0}, reach=(-0.1, 0.22))
+    rests_at_take: list[int] = []
+    take = line.take
+    line.take = lambda box, target: (rests_at_take.append(line.rests), take(box, target))[1]
+    before: list[int] = []
+    bring = line.bring
+    line.bring = lambda *args: (before.append(line.rests), bring(*args))[1]
+    run_line(line.cell(), PARAMS)
+    assert line.rolled[0] == [False, False] and rests_at_take == before  # 가져와서 두 번 굴리고 집을 때까지 대기 자세로 가지 않았다
+
+
+def test_box_that_cannot_be_turned_is_rolled_twice_about_the_same_axis():
+    line = FakeFlipLine({0: 0.0}, {0: "A"}, {0: BarcodeFace.SIDE}, reads_after={0: 2}, no_turn={0}, reach=(-0.1, 0.22))
+    result = run_line(line.cell(), PARAMS)
+    assert line.rolled[0] == [False, False] and result.records[0].outcome == PLACED
+
+
+def test_box_that_never_reads_goes_to_the_exception_pad():
+    line = FakeFlipLine({0: 0.0}, {0: "A"}, {0: BarcodeFace.SIDE}, reach=(-0.1, 0.22))
+    record = run_line(line.cell(), PARAMS).records[0]
+    assert len(line.rolled[0]) == 2 and line.filled[EXCEPTION] == [0] and line.filled["A"] == []  # 굴리는 횟수의 상한
+    assert (record.outcome, record.destination, record.show_detail, record.rolls) == (UNREAD, None, "unread", 2)
+    line = FakeFlipLine({0: 0.0}, {0: "A"}, {0: BarcodeFace.SIDE}, seen_after=1, reach=(-0.1, 0.22))
+    record = run_line(line.cell(), PARAMS).records[0]
+    assert (record.outcome, record.show_detail, record.rolls) == (UNREAD, "unreadable", 1)  # 여섯 면을 다 봤으면 더 굴리지 않는다
 
 
 def test_box_that_cannot_be_flipped_goes_straight_to_the_exception_pad():
@@ -210,7 +264,8 @@ def test_plate_is_built_only_when_hidden_barcodes_are_read_by_flipping(cfg):
     assert x_hi < float(pad.center[0]) - float(pad.size[0]) / 2.0  # 예외 받침과 겹치지 않는다
     with SimWorld(cfg, []) as world:
         assert mujoco.mj_name2id(world.model, mujoco.mjtObj.mjOBJ_GEOM, "flip_plate") >= 0
-        assert mujoco.mj_name2id(world.model, mujoco.mjtObj.mjOBJ_CAMERA, scan_camera_name("bottom")) < 0  # 판독 카메라는 두지 않는다
+        assert mujoco.mj_name2id(world.model, mujoco.mjtObj.mjOBJ_CAMERA, scan_camera_name("bottom")) < 0  # 판독 자리의 카메라는 두지 않는다
+        assert mujoco.mj_name2id(world.model, mujoco.mjtObj.mjOBJ_CAMERA, scan_camera_name("far")) >= 0  # 받침 카메라를 둔다
         cell, _, _ = make_line(world, [])
         assert cell.flip is not None and cell.flipper is cell.picker and cell.scanner is None and cell.station is None
     with SimWorld(plain, []) as world:
@@ -275,7 +330,7 @@ def test_rolling_twice_about_the_long_axis_brings_the_bottom_face_up(cfg, size):
         axis, sign = up_axis(world)
         assert axis == 2 and sign < -0.9 and conveyor.on_plate(world.box_pos(0))  # 아랫면이 위로 왔고, 받침 위에 있다
         seen = cell.flip.look()
-        assert seen[0].barcode_face == BarcodeFace.TOP and conveyor.read_at[0][1] == "plate"  # 상단 카메라가 읽었다
+        assert conveyor.read_at[0][1] == "plate:far"  # 한 번 굴려 먼 쪽으로 왔을 때 받침 카메라가 이미 읽었다
         slot = pallets.next_slot("A")
         assert cell.flipper.take(seen[0], slot.target).status == "placed" and pallets.judge(0, slot).success
 
@@ -316,21 +371,47 @@ def run_one(cfg, size, barcode: str, on_side=False):
         return result, conveyor, world.box_pos(0).copy()
 
 
-def test_box_with_the_barcode_down_is_flipped_on_the_plate_and_placed_on_its_pallet(cfg):
-    result, conveyor, pos = run_one(cfg, (0.05, 0.04, 0.04), "bottom")
+@pytest.mark.parametrize("barcode, rolls", [("side", 0), ("end", 0), ("end_neg", 0), ("bottom", 1), ("side_neg", 1)])
+@pytest.mark.parametrize("size", [(0.05, 0.04, 0.04), (0.08, 0.04, 0.04)])
+def test_hidden_barcode_is_read_with_at_most_one_roll(cfg, size, barcode, rolls):
+    """80mm 박스는 긴 쪽을 집을 수 없지만, 90° 돌려 한 번 굴리면 남은 두 면이 다 드러난다."""
+    result, conveyor, pos = run_one(cfg, size, barcode)
     record = result.records[0]
-    assert (record.outcome, record.destination, record.read_by, record.rolls, record.show_detail) == (PLACED, "A", "plate", 2, "flip:2")
-    assert conveyor.read_at[0][1] == "plate"
+    assert (record.outcome, record.destination, record.read_by) == (PLACED, "A", "plate") and record.rolls == rolls
+    assert record.finished_at - record.started_at < 26.0  # 전에는 30~78초였다. 놓친 동작 없이 이어서 하는지 본다
     slot = conveyor.world.cfg.conveyor.pallets.A.slots[0]
     assert np.linalg.norm(pos[:2] - np.array([float(slot[0]), float(slot[1])])) < float(cfg.conveyor.tolerance.position)
 
 
-def test_standard_box_shows_only_an_end_and_the_bottom_and_otherwise_goes_to_the_exception_pad(cfg):
-    """80mm 박스는 긴 쪽을 집을 수 없어 긴 축으로 굴리지 못한다. 돌려서 세우면 끝면이, 한 번 더 굴리면 아랫면이 올라온다."""
-    result, conveyor, _ = run_one(cfg, (0.08, 0.04, 0.04), "bottom")
-    assert (result.records[0].outcome, result.records[0].rolls, result.records[0].read_by) == (PLACED, 2, "plate")
-    result, conveyor, pos = run_one(cfg, (0.08, 0.04, 0.04), "side")
-    record = result.records[0]
-    assert (record.outcome, record.destination, record.show_detail, record.rolls) == (UNREAD, None, "unread", 2)
-    pad = cfg.conveyor.scan.exception.center
-    assert np.linalg.norm(pos[:2] - np.array([float(pad[0]), float(pad[1])])) < 0.02 and 0 not in conveyor.read_at
+def test_damaged_barcode_is_given_up_once_every_face_was_seen():
+    faulty = load_config("conveyor", {"conveyor": {"scan": {"hidden": "flip"}}})
+    size = (0.05, 0.04, 0.04)
+    pos, quat = resting_pose(size, conveyor_spawn_x(faulty), 0.0, 0.3, False)
+    with SimWorld(faulty, [BoxSpec(id=0, size=size, mass=0.06, pos=pos, quat=quat, barcode_face="bottom")]) as world:
+        cell, conveyor, _ = make_line(world, [FeedItem(0, 0.1, "A", defect="barcode")])
+        record = run_line(cell, LineParams.from_config(faulty), policy=make_policy("rule", faulty, 0)).records[0]
+        assert (record.outcome, record.show_detail, record.rolls) == (UNREAD, "unreadable", 1) and cell.flip.seen_all(0)
+
+
+def test_arm_goes_straight_to_the_next_box(cfg):
+    """놓은 자리에서 바로 다음 박스로 간다. 대기 자세를 거칠 때보다 빨리 끝난다."""
+    size = (0.05, 0.04, 0.04)
+
+    def run(continuous: bool):
+        config = load_config("conveyor", {"conveyor": {"defect": {"enabled": False}, "pick": {"continuous": continuous}}})
+        specs = []
+        for i in range(3):
+            pos, quat = resting_pose(size, conveyor_spawn_x(config), 0.0, 0.3, False)
+            specs.append(BoxSpec(id=i, size=size, mass=0.06, pos=pos, quat=quat, barcode_face="top"))
+        with SimWorld(config, specs) as world:
+            cell, _, _ = make_line(world, [FeedItem(i, 0.1 + 4.0 * i, "A") for i in range(3)])
+            homes, driver = [], cell.picker.driver
+            go_home = driver.go_home
+            driver.go_home = lambda: (homes.append(world.clock.now()), go_home())[1]
+            result = run_line(cell, LineParams.from_config(config), policy=make_policy("rule", config, 0))
+            return result, len(homes)
+
+    (direct, homes), (returning, returns) = run(True), run(False)
+    assert all(r.outcome == PLACED for r in [*direct.records.values(), *returning.records.values()])
+    assert returns >= 3 and homes == 1  # 마지막에 할 일이 없을 때만 대기 자세로 간다
+    assert direct.records[2].finished_at < returning.records[2].finished_at - 2.0

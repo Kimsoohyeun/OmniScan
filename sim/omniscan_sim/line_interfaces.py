@@ -89,14 +89,25 @@ class ShowStation:
 
 
 class FlipStation(ABC):
-    """뒤집기 받침을 보는 눈(상단 카메라). 받침은 벨트 옆의 경사판이고, 팔이 그 위에서 박스를 굴려 다른 면을 위로 올린다."""
+    """뒤집기 받침을 보는 카메라들. 받침은 벨트 옆의 경사판이고, 팔이 그 위에서 박스를 굴려 안 보이던 면을 드러낸다.
+
+    카메라는 팔의 반대편에 있어, 팔이 받침 옆에 있어도 윗면, 먼 쪽 옆면, 양 끝면을 본다. 안 보이는 것은 아랫면과 팔 쪽 옆면이다.
+    """
 
     @abstractmethod
     def look(self) -> tuple[BoxObservation, ...]:
-        """받침 위에 놓인 박스들. 바코드 면이 위로 보이면 그때 읽힌다(그때부터 `Sorter.destination`이 목적지를 안다).
+        """받침 위에 놓인 박스들. 바코드 면이 카메라에 보이면 그때 읽힌다(그때부터 `Sorter.destination`이 목적지를 안다).
 
-        위를 향한 면에 파손이 보이면 그것도 이때 적는다. 팔이 받침을 가리지 않을 때 부른다.
+        보이는 면에 파손이 있으면 그것도 이때 적는다.
         """
+
+    @abstractmethod
+    def read(self, box_id: int) -> bool:
+        """팔이 받침 위에 들고 있는 박스의 바코드가 지금 카메라에 읽히는가(옮기거나 기울이는 도중에 묻는다)."""
+
+    def seen_all(self, box_id: int) -> bool:
+        """그 박스의 여섯 면을 벨트 위와 받침에서 다 보았는가. 다 보고도 못 읽었으면 바코드가 훼손된 것이다."""
+        return False
 
 
 class Flipper(ABC):
@@ -115,12 +126,23 @@ class Flipper(ABC):
         """벨트에서 집은 그 박스를 받침에 처음 놓을 자리."""
 
     @abstractmethod
+    def bring(
+        self, box: BoxObservation, stamp: float, velocity: tuple[float, float], read: Callable[[], PlaceTarget | None]
+    ) -> SkillResult:
+        """벨트에서 집어 받침 위로 가져간다. 가는 동안 `read`가 놓을 자리를 주면 내려놓지 않고 바로 거기에 놓는다.
+
+        결과 status: placed(읽혀서 놓았다), landed(읽히지 않아 받침에 놓았다), 그 밖은 `MovingPicker.pick_moving`의 실패와 같다.
+        """
+
+    @abstractmethod
     def can_roll(self, box: BoxObservation, switch: bool = False) -> bool:
         """받침 위의 그 박스를 굴릴 수 있는가. `switch`의 뜻은 `roll`과 같다."""
 
     @abstractmethod
-    def roll(self, box: BoxObservation, switch: bool = False) -> SkillResult:
+    def roll(self, box: BoxObservation, switch: bool = False, read: Callable[[], PlaceTarget | None] | None = None) -> SkillResult:
         """받침 위의 박스를 한 번 굴린다. `box`는 `FlipStation.look`이 준 것이다.
+
+        기울이는 동안 아랫면이 카메라 쪽을 본다. 그때 `read`가 놓을 자리를 주면 놓지 않고 바로 거기로 가져간다(status: placed).
 
         `switch`가 거짓이면 벨트와 나란한 쪽의 두 면을 집고 굴린다(거듭하면 같은 축으로 계속 굴러 네 면이 차례로 위로 온다).
         참이면 다른 두 면을 집고, 박스를 수직축 둘레로 90° 돌린 뒤 굴린다(지금까지 집고 있던 두 면 가운데 하나가 위로 온다).
@@ -189,11 +211,13 @@ class MovingPicker(ABC):
         fallback: PlaceTarget,
         regrasp: bool = False,
         show_all: bool = False,
+        glance: Callable[[], bool] | None = None,
     ) -> SkillResult:
         """바코드가 위에서 읽히지 않는 박스를 집어 판독 자리에 들어 보이고, 읽힌 목적지에 놓는다.
 
         자세마다 `read`를 부른다. `read`는 놓을 자리를 알면 그 자리를, 아니면 None을 돌려준다. 끝내 모르면 `fallback`에 놓는다.
         `regrasp`가 참이면 그 전에 `fallback`에 잠깐 내려놓고 다른 방향으로 다시 잡아 한 번 더 보인다(손가락이 가린 면을 보이려는 것).
+        `glance`를 주면 자세를 바꾸는 도중에도 묻는다. 참이면(지나가다 읽혔다) 멈추지 않고 바로 놓으러 간다.
         `show_all`이 참이면 놓을 자리를 안 뒤에도 남은 자세를 모두 보이고, 마지막에 `read`가 준 자리에 놓는다
         (모든 면의 파손을 보려는 것. 보는 동안 놓을 자리가 불량 받침으로 바뀔 수 있다).
         결과 status는 `pick_moving`의 것과 같다. detail에 읽힌 때(`read:<자세 번호>`, `read:regrasp:<자세 번호>`)나 `unread`를 적는다.
@@ -203,6 +227,9 @@ class MovingPicker(ABC):
     @abstractmethod
     def wait(self, duration: float) -> None:
         """그 시간만큼 기다린다."""
+
+    def rest(self) -> None:
+        """할 일이 없을 때 팔을 대기 자세로 치운다. 집고 놓을 때마다 대기 자세로 돌아가는 구현이면 할 일이 없다."""
 
 
 class MovingPusher(ABC):

@@ -107,7 +107,7 @@ class FakeProductLine(FakeScanLine, ProductDesk):
     def identify(self, box_id):
         return (self.product_of[box_id], 0.9) if any(i == box_id for i, _ in self.looked) else (None, 0.0)
 
-    def pick_show_place(self, box, stamp, velocity, station, read, fallback, regrasp=False, show_all=False):
+    def pick_show_place(self, box, stamp, velocity, station, read, fallback, regrasp=False, show_all=False, glance=None):
         def poses():  # 놓을 자리를 알 때까지 자세를 바꿔 가며 보인다
             for _ in range(self.poses):
                 target = read()
@@ -244,6 +244,16 @@ def test_damaged_barcode_is_identified_by_look_if_the_product_is_known(cfg):
     result, conveyor, _ = run_products(faulty, [(2, "top", "barcode"), (8, "top", "barcode"), (2, "bottom", "barcode")])
     assert [result.records[i].outcome for i in range(3)] == [UNREAD] * 3
     assert [result.records[i].identified for i in range(3)] == [2, None, 2]  # 8번은 DB에 없는 상품이다. 모른다고 해야 맞다
+
+
+def test_new_product_is_registered_on_the_flip_plate():
+    flip = load_config("conveyor", {"conveyor": {"defect": {"enabled": False}, "scan": {"hidden": "flip"}}})
+    result, conveyor, desk = run_products(flip, [(8, "top", ""), (3, "bottom", ""), (8, "side", "")])
+    assert [result.records[i].outcome for i in range(3)] == [PLACED] * 3
+    assert [result.records[i].registered for i in range(3)] == [True, True, False]  # 받침 카메라로 찍어 등록하고, 다시 온 것은 안다
+    assert conveyor.database.added == [8, 3]
+    # 어두운 벨트를 배경으로 어두운 상품을 찍은 한 장은 색 차이가 작아 일부만 잡힌다
+    assert np.mean(desk.label_ious) > 0.9 and min(desk.label_ious) > 0.6
 
 
 def test_line_without_registration_expects_new_products_on_the_exception_pad():

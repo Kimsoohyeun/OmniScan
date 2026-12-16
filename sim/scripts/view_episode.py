@@ -172,7 +172,14 @@ def view_conveyor(args, parser) -> int:
                 how = "다시 잡아 보여 읽음" if "regrasp" in detail else "들어 보여 읽음" if detail.startswith("read") else "들어 보였지만 못 읽음" if detail == "unread" else "들어 보이려 함"
                 print(f"  {event['t']:6.1f}초  박스 {event['box']} ({how}) → {where}: {status} ({event['duration']:.1f}초){tail}", flush=True)
             elif event.get("how") == "flip":  # 뒤집기 받침에서 굴렸다
-                how = f"받침에서 {detail.split(':')[1]}번 굴린 뒤" if detail.startswith("flip:") else "굴려도 못 읽음" if detail in ("unread", "unreadable") else "받침으로 옮기려 함"
+                if detail == "flip:hand":
+                    how = "받침으로 가져가며 읽음"
+                elif detail.endswith(":tilt"):
+                    how = "받침에서 기울이며 읽음"
+                elif detail == "flip:0":
+                    how = "받침에 놓자마자 읽음"
+                else:
+                    how = f"받침에서 {detail.split(':')[1]}번 굴려 읽음" if detail.startswith("flip:") else "굴려도 못 읽음" if detail in ("unread", "unreadable") else "받침으로 옮기려 함"
                 print(f"  {event['t']:6.1f}초  박스 {event['box']} ({how}) → {where}: {status} ({event['duration']:.1f}초){tail}", flush=True)
             else:
                 why = {"unreadable": " (바코드가 보이는데 읽히지 않음)", "cannot_flip": " (받침에서 굴릴 수 없는 박스)"}.get(detail, "")

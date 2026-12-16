@@ -792,14 +792,16 @@ def _add_conveyor_line(cfg: Config, body, table_z: float, friction: float) -> No
     scan = line.get("scan") or {}
     scan = scan if scan.get("enabled") else {}
     # 판독 자리의 카메라는 들어 보여 읽는 설정에서만 둔다. 받침에서 굴려 읽는 설정에서는 그 자리에 뒤집기 받침이 온다.
-    station = {} if flip_config(cfg) is not None else scan.get("station") or {}
+    flip = flip_config(cfg)
+    station = (scan.get("station") if flip is None else flip) or {}
     for name, cam in station.get("cameras", {}).items():
         look = np.array([float(v) for v in cam.look])
         look = look / np.linalg.norm(look)
         if abs(look[2]) > 0.9:  # 위나 아래를 본다
             xyaxes = [1.0, 0.0, 0.0, 0.0, -float(np.sign(look[2])), 0.0]
-        else:  # 옆을 본다. 영상의 위쪽이 +z다
-            xyaxes = [float(look[1]), -float(look[0]), 0.0, 0.0, 0.0, 1.0]
+        else:  # 옆이나 비스듬히 본다. 영상의 오른쪽이 수평이고 위쪽이 +z에 가깝다
+            right = np.array([look[1], -look[0], 0.0]) / math.hypot(look[0], look[1])
+            xyaxes = [*(float(v) for v in right), *(float(v) for v in np.cross(right, look))]
         body.add_camera(name=scan_camera_name(name), pos=[float(v) for v in cam.position], xyaxes=xyaxes, fovy=float(cam.get("fovy") or 45.0))
         marker = np.array([float(v) for v in cam.position]) - look * 0.012
         visual(body, f"scan_marker_{name}", box_type, list(marker), [0.01, 0.01, 0.01], [0.15, 0.15, 0.18, 1])
