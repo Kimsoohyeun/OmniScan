@@ -32,7 +32,7 @@ from omniscan_sim.conveyor_task import LineParams, run_line, summarize
 from omniscan_sim.paths import REPO_DIR, out_dir
 from omniscan_sim.push_policy import make_policy
 from omniscan_sim.sim_backend import SimWorld
-from omniscan_sim.sim_conveyor import generate_stream, make_line
+from omniscan_sim.sim_conveyor import barcode_toward, generate_stream, make_line
 
 from run_episode import parse_overrides
 
@@ -57,7 +57,14 @@ ERROR_PARTS = (  # (이름, 켜 두는 설정 값들)
     ("층만", ("layer_error_rate",)),
 )
 ERROR_KEYS = tuple(key for _, keys in ERROR_PARTS for key in keys)
-SUMMARY_KEYS = ("fed", "placed", "misplaced", "missed", "missed_too_wide", "lost", "unaccounted", "pick_attempts", "pick_failures", "pushes", "duration")
+SUMMARY_KEYS = (
+    "fed", "placed", "misplaced", "missed", "missed_too_wide", "lost", "unread", "read_on_belt", "read_in_hand",
+    "unaccounted", "pick_attempts", "pick_failures", "pushes", "duration",
+)
+# 바코드 읽기: 바코드가 위로 놓여 들어오는 비율을 바꿔 가며. 나머지는 아래:긴 옆면:끝면 = 4:3:3으로 나눈다.
+SWEEP_SCAN_UP = (0.9, 0.7, 0.5, 0.3)
+TOWARD = ("up", "down", "long_side", "end")
+TOWARD_NAMES = {"up": "위", "down": "아래", "long_side": "긴 옆면", "end": "끝면"}
 
 
 def run_one(job: dict) -> dict:
@@ -100,6 +107,10 @@ def run_one(job: dict) -> dict:
                 # 들어온 모양: 다른 박스 위에 겹쳐 떨어졌다(top), 그런 박스를 얹고 있다(base), 따로 들어왔다(alone)
                 "shape": "top" if item.box_id in conveyor.stacked_on else "base" if item.box_id in bases else "alone",
                 "pushes_on": result.pushes_on.get(item.box_id, 0),
+                # 바코드: 들어올 때 향한 쪽(정답), 읽힌 곳(belt, hand:<카메라>), 들어 보였을 때의 기록
+                "barcode_toward": barcode_toward(world.specs[item.box_id].barcode_face, bool(conveyor._on_side[item.box_id])),
+                "read_where": conveyor.read_at[item.box_id][1] if item.box_id in conveyor.read_at else "",
+                "show_detail": record.show_detail if record else "",
             })
         statuses: dict[str, int] = {}
         for event in result.events:
@@ -114,6 +125,15 @@ def run_one(job: dict) -> dict:
         "push_statuses": {status: sum(1 for e in result.events if e["kind"] == "push" and e["status"] == status) for status in sorted({e["status"] for e in result.events if e["kind"] == "push"})},
         "kinds": {kind: [sum(1 for b in boxes if b["kind"] == kind), sum(1 for b in boxes if b["kind"] == kind and b["outcome"] == "placed")] for kind in sorted({b["kind"] for b in boxes})},
         "perception_errors": dict(getattr(cell.perception, "counts", {})),  # 씌운 인지 오차의 수(오차를 켰을 때만)
+        "scan": conveyor.scan,
+        "toward": {t: {
+            "fed": sum(1 for b in boxes if b["barcode_toward"] == t),
+            "placed": sum(1 for b in boxes if b["barcode_toward"] == t and b["outcome"] == "placed"),
+            "unread": sum(1 for b in boxes if b["barcode_toward"] == t and b["outcome"] == "unread"),
+            "belt": sum(1 for b in boxes if b["barcode_toward"] == t and b["read_where"] == "belt"),
+            "hand": sum(1 for b in boxes if b["barcode_toward"] == t and b["read_where"].startswith("hand")),
+            "regrasp": sum(1 for b in boxes if b["barcode_toward"] == t and "regrasp" in b["show_detail"]),
+        } for t in TOWARD},
         "wall_seconds": round(time.perf_counter() - started, 1), "boxes": boxes,
     }
 
@@ -168,6 +188,29 @@ def error_table(groups: dict[str, list[dict]]) -> str:
     return "\n\n씌운 인지 오차의 수(장면마다 센다. 같은 박스가 여러 번 세진다)\n\n" + "\n".join(head + lines)
 
 
+def scan_table(groups: dict[str, list[dict]]) -> str:
+    """바코드가 향한 쪽별로 읽힌 곳과 결과. 읽기를 따진 조건이 없으면 빈 글이다."""
+    lines = []
+    for label, rows in groups.items():
+        if not rows[0].get("scan"):
+            continue
+        for t in TOWARD:
+            total = {key: sum(row["toward"][t][key] for row in rows) for key in ("fed", "placed", "unread", "belt", "hand", "regrasp")}
+            if not total["fed"]:
+                continue
+            lines.append(
+                f"| {label} | {TOWARD_NAMES[t]} | {total['fed']} | {total['belt']} | {total['hand']} ({total['regrasp']}) | "
+                f"{total['placed']} ({100 * total['placed'] / total['fed']:.1f}%) | {total['unread']} |"
+            )
+    if not lines:
+        return ""
+    head = [
+        "| 조건 | 바코드가 향한 쪽 | 들어온 수 | 벨트 위에서 읽힘 | 들어 보여 읽힘 (그중 다시 잡은 뒤) | 바르게 놓음 | 못 읽어 예외 받침 |",
+        "|---|---|---|---|---|---|---|",
+    ]
+    return "\n\n바코드가 향한 쪽별 결과(향한 쪽은 들어올 때의 정답 자세로 나눈 것이다. 겹쳐 들어와 가려졌다가 나중에 읽힌 것도 벨트 위에서 읽힌 것에 든다)\n\n" + "\n".join(head + lines)
+
+
 def shape_table(groups: dict[str, list[dict]]) -> str:
     """들어온 모양별로 바르게 놓은 비율."""
     lines = [
@@ -184,15 +227,15 @@ def shape_table(groups: dict[str, list[dict]]) -> str:
 
 def table(groups: dict[str, list[dict]]) -> str:
     lines = [
-        "| 조건 | 벨트 속도 | 평균 간격 | 들어온 수 | 바르게 놓음 | 자리 벗어남 | 놓침 (그중 너무 넓어 집을 수 없는 것) | 집으려다 잃음 | 집기 실패(시도) | 시간당 들어온 수 | 시간당 놓은 수 | 한 개 평균 시간 |",
-        "|---|---|---|---|---|---|---|---|---|---|---|---|",
+        "| 조건 | 벨트 속도 | 평균 간격 | 들어온 수 | 바르게 놓음 | 자리 벗어남 | 놓침 (그중 너무 넓어 집을 수 없는 것) | 집으려다 잃음 | 못 읽어 예외 받침 | 집기 실패(시도) | 시간당 들어온 수 | 시간당 놓은 수 | 한 개 평균 시간 |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|---|",
     ]
     for label, rows in groups.items():
         a = aggregate(rows)
         cycle = "-" if a["cycle_time"] is None else f"{a['cycle_time']:.1f}초"
         lines.append(
             f"| {label} | {rows[0]['speed'] * 1000:.0f}mm/s | {rows[0]['mean_interval']:g}초 | {a['fed']} | "
-            f"{a['placed']} ({100 * a['placed_ratio']:.1f}%) | {a['misplaced']} | {a['missed']} ({a['missed_too_wide']}) | {a['lost']} | "
+            f"{a['placed']} ({100 * a['placed_ratio']:.1f}%) | {a['misplaced']} | {a['missed']} ({a['missed_too_wide']}) | {a['lost']} | {a['unread']} | "
             f"{a['pick_failures']} ({a['pick_attempts']}) | {a['fed_per_hour']:.0f} | {a['throughput_per_hour']:.0f} | {cycle} |"
         )
     return "\n".join(lines)
@@ -203,7 +246,7 @@ def main() -> int:
     parser.add_argument("--config", default="conveyor")
     parser.add_argument("--seeds", type=int, default=10, help="시드 수")
     parser.add_argument("--first-seed", type=int, default=0, help="첫 시드. 고치면서 본 시드(0~19)와 다른 시드로 재려면 100처럼 준다")
-    parser.add_argument("--sweep", choices=("mode", "load", "speed_error", "perception", "perception_parts"), default=None, help="mode: 처리 방식 비교. load: 벨트 속도와 들어오는 간격을 바꿔 가며. speed_error: 팔이 아는 벨트 속도의 오차를 바꿔 가며. perception: 인지 오차의 크기를 바꿔 가며. perception_parts: 인지 오차를 종류별로 하나씩만 켜서")
+    parser.add_argument("--sweep", choices=("mode", "load", "speed_error", "perception", "perception_parts", "scan"), default=None, help="scan: 바코드가 위로 놓여 들어오는 비율을 바꿔 가며. mode: 처리 방식 비교. load: 벨트 속도와 들어오는 간격을 바꿔 가며. speed_error: 팔이 아는 벨트 속도의 오차를 바꿔 가며. perception: 인지 오차의 크기를 바꿔 가며. perception_parts: 인지 오차를 종류별로 하나씩만 켜서")
     parser.add_argument("--set", dest="overrides", action="append", default=[], help="설정 덮어쓰기. 예: conveyor.speed=0.05")
     parser.add_argument("--tag", default=None, help="결과 폴더 이름")
     parser.add_argument("--workers", type=int, default=min(6, os.cpu_count() or 1))
@@ -222,6 +265,15 @@ def main() -> int:
             overrides = json.loads(json.dumps(base))
             set_by_path(overrides, "conveyor.speed_error", error)
             conditions.append((f"속도를 {100 * error:+.0f}% 다르게 안다", overrides))
+    elif args.sweep == "scan":
+        off = json.loads(json.dumps(base))
+        set_by_path(off, "conveyor.scan.enabled", False)
+        conditions.append(("읽기를 따지지 않음(모두 위, 목적지를 미리 앎)", off))
+        for up in SWEEP_SCAN_UP:
+            overrides = json.loads(json.dumps(base))
+            for key, share in (("up", up), ("down", 0.4 * (1 - up)), ("long_side", 0.3 * (1 - up)), ("end", 0.3 * (1 - up))):
+                set_by_path(overrides, f"conveyor.scan.faces.{key}", round(share, 4))
+            conditions.append((f"바코드가 위로 {100 * up:.0f}%", overrides))
     elif args.sweep == "perception":
         for scale in SWEEP_ERROR_SCALES:
             overrides = json.loads(json.dumps(base))
@@ -278,6 +330,7 @@ def main() -> int:
         + f"\n\n행방을 모르는 박스(위 표의 어디에도 들지 않는다): {sum(row['unaccounted'] for row in rows)}개"
         + "\n\n들어온 모양별로 바르게 놓은 수\n\n"
         + shape_table(groups)
+        + scan_table(groups)
         + kind_table(groups)
         + error_table(groups)
         + "\n\n집기 결과별 횟수\n\n"

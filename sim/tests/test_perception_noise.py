@@ -251,7 +251,7 @@ def test_line_with_perception_error_still_accounts_for_every_box():
     specs, feed = generate_stream(cfg, 3)
     with SimWorld(cfg, specs) as world:
         cell, conveyor, _ = make_line(world, feed, seed=3)
-        assert isinstance(cell.perception, NoisyPerception)
+        assert isinstance(cell.perception.inner, NoisyPerception)  # 그 위에 바코드를 읽는 층이 씌워져 있다
         result = run_line(cell, LineParams.from_config(cfg), policy=make_policy("rule", cfg, 3))
         summary = summarize(result, conveyor.fed_at, conveyor.fell_at)
         assert cell.perception.counts["seen"] > 0
