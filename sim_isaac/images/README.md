@@ -12,5 +12,9 @@
 | [line_cell_overview.jpg](line_cell_overview.jpg) | 일렬 배치 셀 전체: Arm 1(노랑), Arm 2(주황), 턴테이블, 12° 경사 뒤집기 받침, 검사 카메라 받침, 짧은 손가락 | flow_line.py 기본 더미, 턱 충돌 상자 수정 코드(8cebc2c) | 84f7481+수정 | 2026-12-15 | 49KB |
 | [line_lined_up_top.jpg](line_lined_up_top.jpg) | Arm 1이 더미를 벨트 위에 한 줄로 늘어놓은 뒤 위에서 본 모습 | flow_line.py 기본 더미, 8cebc2c | 84f7481+수정 | 2026-12-15 | 40KB |
 | [inspect_wet_stain_found.jpg](inspect_wet_stain_found.jpg) | 검사 카메라로 본 끝면에서 얼룩 파손을 찾은 결과. 빨간 곳이 등록 사진과 다른 자리(32.4%) | trials seed 8 pile1, 8cebc2c | 84f7481+수정 | 2026-12-15 | 11KB |
-| [trials_success_rate.png](trials_success_rate.png) | 무작위 더미 20개(박스 98개)에서 기대한 곳으로 간 비율: 64% → 80% → 95% → 98% (시뮬레이션) | trials.py report, PR #21의 세 코드와 8cebc2c | 4300d95+수정 | 2026-12-15 | 65KB |
+| [trials_success_rate.png](trials_success_rate.png) | 무작위 더미 20개(박스 98개)에서 기대한 곳으로 간 비율: 64% → 80% → 95% → 98% → 100% (시뮬레이션, 마지막은 seed 3개만 다시 실행해 합친 값) | trials.py report, PR #21의 세 코드, 8cebc2c, 얼룩 A안 | 97173eb+수정 | 2026-12-15 | 101KB |
 | [wet_stain_under_label.jpg](wet_stain_under_label.jpg) | 40×25mm 바코드 면에서 얼룩의 85%가 라벨 밑에 그려져 보이지 않던 문제 (A안으로 고치기 전 시험 박스) | box_model.py 텍스처, seed 10 pile2와 같은 상품·면 | 84f7481+수정 | 2026-12-15 | 82KB |
+| [line_overview_still.png](line_overview_still.png) | 일렬 배치 셀 전체 흐름: Arm 1이 더미를 벨트 위에 한 줄로 늘어놓고 Arm 2가 스캔 지점에서 판정 (시뮬레이션) (대표 정지 화면) | flow_line 기본 더미, f5e2899 | f5e2899 | 2026-12-15 | 78KB |
+| [perception_pile_overlay.jpg](perception_pile_overlay.jpg) | 상부 RGB-D 인지 결과: 2층 더미에서 Mask R-CNN 분할 마스크와 깊이 추정 윗면 사각형·종류·층을 겹쳐 표시, 초록 선은 정답 (시뮬레이션) | trials.py --perception model seed 10 step 1 | 41bfed4+수정 | 2026-12-16 | 41KB |
+| [perception_unstacked_overlay.jpg](perception_unstacked_overlay.jpg) | 상부 RGB-D 인지 결과: Arm 1이 2층 박스를 내려놓은 뒤 드러난 아래 박스까지 6개 모두 분할·분류한 화면, 초록 선은 정답 (시뮬레이션) | trials.py --perception model seed 10 step 2 | 41bfed4+수정 | 2026-12-16 | 43KB |
+| [rgbd_perception_modes.png](rgbd_perception_modes.png) | 상부 RGB-D 인지 세 모드(gt/mask/model) 20배치 비교: 성공률과 계획 위치 오차 | trials.py --perception gt\|mask\|model, 코드 2d58402 | 2d58402 | 2026-12-16 | 102KB |

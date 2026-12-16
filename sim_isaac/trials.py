@@ -12,14 +12,16 @@
 
 정답 (기대하는 마지막 처리)
   DB 상품, 파손 없음 → normal (벨트 끝으로)      바코드를 가린 DB 상품 → barcode_damage 트레이
-  DB 상품, 파손 있음 → item_damage 트레이          바코드를 가린 신상품 → hold (판단 보류 트레이)
-  신상품 → 등록한 뒤 다시 올려 normal              끝면 바코드 → 턴테이블에서 읽어 정정한 뒤 다시 올려 normal
+  DB 상품, 파손 있음 → item_damage 트레이        바코드를 가린 신상품 → hold (판단 보류 트레이)
+    (단, 바코드 면의 wet 얼룩으로 바코드가 안 읽히면 barcode_damage 트레이)
+  신상품 → 등록한 뒤 다시 올려 normal            끝면 바코드 → 턴테이블에서 읽어 정정한 뒤 다시 올려 normal
   긴 박스(150mm)가 예외면 → 사람 호출 (턴테이블에 들어가지 않는다)
 """
 
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import math
 import os
@@ -28,17 +30,20 @@ import sys
 import time
 from pathlib import Path
 
+import cv2
 import numpy as np
 import yaml
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from box_model import FACES, barcode_scale, face_size_mm  # noqa: E402
+from box_model import FACES, MODULE_MM, _draw_face, barcode_scale, ean13, face_size_mm  # noqa: E402
 from config import load_config  # noqa: E402
 
 OUT = HERE / "out" / "trials"
 FACE_WEIGHTS = {"top": 0.3, "bottom": 0.16, "side": 0.2, "side2": 0.2, "front": 0.07, "back": 0.07}
 DAMAGES = ("torn", "crushed", "wet")
+WRIST_PX_PER_BAR = 4.7  # 손목 카메라(140mm, hfov 66도, 가로 2592px)의 막대당 픽셀 수 (0.33mm 기준)
+_DETECTOR = cv2.barcode.BarcodeDetector()
 
 
 def corners(xy, size, yaw_deg) -> np.ndarray:
@@ -135,11 +140,16 @@ def _make_pile(rng: np.random.Generator, seed: int, cfg: dict) -> list[dict]:
     return entries
 
 
-def write_config(seed: int) -> Path:
+def trials_dir(perception: str = "gt") -> Path:
+    return OUT if perception == "gt" else HERE / "out" / f"trials_{perception}"
+
+
+def write_config(seed: int, perception: str = "gt") -> Path:
     cfg = load_config("workcell_line.yaml")
     pile = make_pile(seed, cfg)
-    OUT.mkdir(parents=True, exist_ok=True)
-    path = OUT / f"workcell_trial_{seed:02d}.yaml"
+    root = trials_dir(perception)
+    root.mkdir(parents=True, exist_ok=True)
+    path = root / f"workcell_trial_{seed:02d}.yaml"
     body = {"base": "workcell_line.yaml", "pile": pile}
     path.write_text(f"# trials.py가 만든 무작위 더미 (seed {seed})\n" + yaml.safe_dump(body, allow_unicode=True, sort_keys=False),
                     encoding="utf-8")
@@ -154,37 +164,79 @@ def seeds_of(text: str) -> list[int]:
     return out
 
 
-def out_dir(seed: int) -> Path:
-    return HERE / "out" / f"flow_trial_{seed:02d}"
+def out_dir(seed: int, perception: str = "gt") -> Path:
+    if perception == "gt":
+        return HERE / "out" / f"flow_trial_{seed:02d}"
+    return trials_dir(perception) / f"flow_{seed:02d}"
 
 
-def run(seeds: list[int], jobs: int) -> None:
+def run(seeds: list[int], jobs: int, perception: str = "gt", weights: str = "") -> None:
     python = sys.executable
+    root = trials_dir(perception)
     queue = list(seeds)
     running: dict[int, tuple[subprocess.Popen, float]] = {}
     while queue or running:
         while queue and len(running) < jobs:
             seed = queue.pop(0)
-            cfg = write_config(seed)
-            log = OUT / f"trial_{seed:02d}.log"
+            cfg = write_config(seed, perception)
+            log = root / f"trial_{seed:02d}.log"
             cmd = [python, str(HERE / "flow_line.py"), "--config", str(cfg.relative_to(HERE)), "--no-movie"]
-            running[seed] = (subprocess.Popen(cmd, stdout=log.open("w"), stderr=subprocess.STDOUT, cwd=OUT), time.time())
-            print(f"[시작] seed {seed}", flush=True)
+            if perception != "gt":
+                cmd += ["--perception", perception, "--out", str(out_dir(seed, perception))]
+            if weights:
+                cmd += ["--weights", weights]
+            running[seed] = (subprocess.Popen(cmd, stdout=log.open("w"), stderr=subprocess.STDOUT, cwd=root), time.time())
+            print(f"[시작] seed {seed} ({perception})", flush=True)
             time.sleep(60)  # 두 실행이 한꺼번에 장면을 만들면 시작이 느려진다
         for seed, (proc, t0) in list(running.items()):
             if proc.poll() is not None:
-                print(f"[끝] seed {seed}: {(time.time() - t0) / 60:.1f}분, 종료 코드 {proc.returncode}", flush=True)
+                print(f"[끝] seed {seed} ({perception}): {(time.time() - t0) / 60:.1f}분, 종료 코드 {proc.returncode}", flush=True)
                 del running[seed]
         time.sleep(10)
 
 
-def expected(entry: dict, known: set) -> str:
+def _valid_ean13(text: str) -> bool:
+    return len(text) == 13 and text.isdigit() and \
+        (10 - sum(int(c) * (3 if i % 2 else 1) for i, c in enumerate(text[:12])) % 10) % 10 == int(text[12])
+
+
+def _decode_barcode(images: list[np.ndarray]) -> str | None:
+    """flow.decode와 같은 EAN-13 디코더. flow.py를 불러오면 Isaac Sim이 뜨므로 같은 로직만 둔다."""
+    for im in images:
+        for scale in (1, 2, 0.5):
+            x = im if scale == 1 else cv2.resize(im, None, fx=scale, fy=scale,
+                                                 interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA)
+            _, texts, kinds, _ = _DETECTOR.detectAndDecodeWithType(cv2.cvtColor(x, cv2.COLOR_RGB2BGR))
+            for text, kind in zip(texts or (), kinds or ()):
+                if kind == "EAN_13" and _valid_ean13(text):
+                    return text
+    return None
+
+
+@functools.lru_cache(maxsize=None)
+def wet_barcode_readable(product: int, size_mm: tuple[float, float, float], face: str) -> bool:
+    """바코드 면에 wet 얼룩이 있을 때 손목 카메라 해상도(막대당 약 4.7px)에서 원래 EAN-13을 읽을 수 있는지 본다."""
+    w_mm, h_mm = face_size_mm(face, list(size_mm))
+    img = np.asarray(_draw_face(product, w_mm, h_mm, True, "wet", product * 7 + len(face)))
+    px_per_mm = WRIST_PX_PER_BAR / MODULE_MM
+    w, h = round(w_mm * px_per_mm), round(h_mm * px_per_mm)
+    interp = cv2.INTER_CUBIC if w > img.shape[1] else cv2.INTER_AREA
+    resized = cv2.resize(img, (w, h), interpolation=interp)
+    return _decode_barcode([resized]) == ean13(product)[0]
+
+
+def expected(entry: dict, known: set, box_types: dict | None = None) -> str:
     """기대하는 마지막 처리."""
     is_known = entry["product"] in known
     if entry["barcode"] == "none":
         final = "barcode_damage" if is_known else "hold"
     elif entry.get("damage") and is_known:
-        final = "item_damage"
+        if entry["damage"] == "wet" and entry.get("damage_face") == entry["barcode"]:
+            types = box_types if box_types is not None else load_config("workcell_line.yaml")["box_types"]
+            readable = wet_barcode_readable(entry["product"], tuple(types[entry["type"]]), entry["barcode"])
+            final = "item_damage" if readable else "barcode_damage"
+        else:
+            final = "item_damage"
     else:
         final = "normal"  # 신상품은 등록한 뒤, 끝면 바코드는 정정한 뒤 다시 올려 normal
     if entry["type"] == "long" and (final != "normal" or not is_known or entry["barcode"] in ("front", "back")):
@@ -192,7 +244,8 @@ def expected(entry: dict, known: set) -> str:
     return final
 
 
-def report(seeds: list[int]) -> None:
+def report(seeds: list[int], perception: str = "gt") -> None:
+    root = trials_dir(perception)
     cfg = load_config("workcell_line.yaml")
     known = {p for p, v in cfg["products"].items() if v["db"]}
     rows, totals = [], {"boxes": 0, "ok": 0, "failed": 0, "dropped": 0, "runs": 0, "crashed": 0}
@@ -207,9 +260,12 @@ def report(seeds: list[int]) -> None:
     work = {k: 0 for k in ("rolls", "roll_fails", "unrollable", "end_reads", "wrist_shots", "inspect_boxes", "inspect_shots", "table_jobs", "reinducted")}
     inspect_s = 0.0
     sim_minutes = []
+    perc = {"calls": 0, "found": 0, "visible": 0, "ghosts": 0, "time_s": [], "render_s": [], "infer_s": [],
+            "planned": 0, "plan_pos": [], "plan_yaw": [], "plan_type_ok": 0, "plan_layer_ok": 0, "confusion": {},
+            "all_boxes": 0, "all_pos": [], "all_yaw": [], "all_type_ok": 0, "all_layer_ok": 0}
     for seed in seeds:
-        path = OUT / f"workcell_trial_{seed:02d}.yaml"
-        folder = out_dir(seed)
+        path = root / f"workcell_trial_{seed:02d}.yaml"
+        folder = out_dir(seed, perception)
         summary = folder / "summary.json"
         if not path.exists():
             continue
@@ -251,6 +307,31 @@ def report(seeds: list[int]) -> None:
             if ev.get("kind") == "재인식":
                 hidden[ev["stage"]][0] += bool(ev["correct"])
                 hidden[ev["stage"]][1] += 1
+            if ev.get("kind") == "인지" and "found" in ev:
+                perc["calls"] += 1
+                perc["found"] += int(ev["found"])
+                perc["visible"] += int(ev["visible"])
+                perc["ghosts"] += int(ev["ghosts"])
+                perc["time_s"].append(float(ev["time_s"]))
+                if "render_s" in ev:
+                    perc["render_s"].append(float(ev["render_s"]))
+                if "infer_s" in ev:
+                    perc["infer_s"].append(float(ev["infer_s"]))
+                for info in (ev.get("boxes") or {}).values():
+                    perc["all_boxes"] += 1
+                    perc["all_pos"].append(float(info["pos_mm"]))
+                    perc["all_yaw"].append(float(info["yaw_deg"]))
+                    perc["all_type_ok"] += bool(info["type_ok"])
+                    perc["all_layer_ok"] += bool(info["layer_ok"])
+            if ev.get("kind") == "인지 계획":
+                perc["planned"] += 1
+                perc["plan_pos"].append(float(ev["pos_mm"]))
+                perc["plan_yaw"].append(float(ev["yaw_deg"]))
+                perc["plan_type_ok"] += bool(ev["type_ok"])
+                perc["plan_layer_ok"] += bool(ev["layer_ok"])
+                if not ev["type_ok"]:
+                    key = f"{ev['gt_type']}->{ev['est_type']}"
+                    perc["confusion"][key] = perc["confusion"].get(key, 0) + 1
         for k in work:
             work[k] += data["stats"].get(k, 0)
         inspect_s += float(data["stats"].get("inspect_s", 0.0))
@@ -261,7 +342,7 @@ def report(seeds: list[int]) -> None:
         boxes = []
         for i, e in enumerate(pile):
             name = f"pile{i}"
-            want = expected(e, known)
+            want = expected(e, known, cfg["box_types"])
             got = last.get(name, {}).get("result", "처리 안 됨")
             ok = got == want
             totals["boxes"] += 1
@@ -274,7 +355,9 @@ def report(seeds: list[int]) -> None:
             by_type.setdefault(e["type"], [0, 0])
             by_type[e["type"]][0] += ok
             by_type[e["type"]][1] += 1
-            if e.get("damage") and e["product"] in known:
+            wet_unreadable = (e.get("damage") == "wet" and e.get("damage_face") == e["barcode"]
+                              and not wet_barcode_readable(e["product"], tuple(cfg["box_types"][e["type"]]), e["barcode"]))
+            if e.get("damage") and e["product"] in known and not wet_unreadable:
                 key = "barcode_face" if e["damage_face"] == e["barcode"] else "other_face"
                 damage_seen[key][0] += first_verdict.get(name) == "item_damage"
                 damage_seen[key][1] += 1
@@ -293,16 +376,48 @@ def report(seeds: list[int]) -> None:
                           "damage_face": e.get("damage_face"), "expected": want, "got": got, "ok": ok, "first_verdict": fv,
                           "note": last.get(name, {}).get("note", "")})
         rows.append({"seed": seed, "boxes": boxes, "stats": data["stats"]})
-    result = {"totals": totals, "by_kind": by_kind, "by_type": by_type, "damage_seen": damage_seen, "verdict_hits": verdict_hits,
+    def _summary(vals: list[float]) -> dict | None:
+        if not vals:
+            return None
+        return {"median": round(float(np.median(vals)), 3), "p95": round(float(np.percentile(vals, 95)), 3), "sum": round(float(sum(vals)), 3)}
+
+    perc_summary = None
+    if perc["calls"]:
+        perc_summary = {
+            "mode": perception,
+            "calls": perc["calls"],
+            "found": perc["found"],
+            "visible": perc["visible"],
+            "ghosts": perc["ghosts"],
+            "time_s": _summary(perc["time_s"]),
+            "render_s": _summary(perc["render_s"]),
+            "infer_s": _summary(perc["infer_s"]),
+            "planned": perc["planned"],
+            "plan_pos_mm": _summary(perc["plan_pos"]),
+            "plan_yaw_deg": _summary(perc["plan_yaw"]),
+            "plan_type_ok": [perc["plan_type_ok"], perc["planned"]],
+            "plan_layer_ok": [perc["plan_layer_ok"], perc["planned"]],
+            "confusion": perc["confusion"],
+            "all_boxes": perc["all_boxes"],
+            "all_pos_mm": _summary(perc["all_pos"]),
+            "all_yaw_deg": _summary(perc["all_yaw"]),
+            "all_type_ok": [perc["all_type_ok"], perc["all_boxes"]],
+            "all_layer_ok": [perc["all_layer_ok"], perc["all_boxes"]],
+        }
+    result = {"perception_mode": perception, "totals": totals, "by_kind": by_kind, "by_type": by_type,
+              "damage_seen": damage_seen, "verdict_hits": verdict_hits,
               "table": {k: (v if not isinstance(v, list) else [round(float(x), 3) for x in v]) for k, v in table.items()},
-              "damage_scores": damage_scores, "hidden": hidden, "minutes": minutes, "sim_minutes": sim_minutes, "work": work, "rows": rows}
+              "damage_scores": damage_scores, "hidden": hidden, "minutes": minutes, "sim_minutes": sim_minutes,
+              "work": work, "perception": perc_summary, "rows": rows}
     name = "report"
-    (OUT / f"{name}.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
+    root.mkdir(parents=True, exist_ok=True)
+    (root / f"{name}.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
 
     def pct(a, b):
         return f"{a}/{b} ({a / b:.0%})" if b else "-"
 
-    lines = [f"# 반복 실행 결과 (시뮬레이션, 두 팔 모두 5축 SO-101, seed {seeds[0]}~{seeds[-1]})", "",
+    mode_tag = f", 인지 {perception}" if perception != "gt" else ""
+    lines = [f"# 반복 실행 결과 (시뮬레이션, 두 팔 모두 5축 SO-101{mode_tag}, seed {seeds[0]}~{seeds[-1]})", "",
              f"- 실행 {totals['runs']}번 (중간에 멈춘 실행 {totals['crashed']}번), 박스 {totals['boxes']}개",
              f"- 박스가 기대한 곳으로 간 비율: {pct(totals['ok'], totals['boxes'])}",
              f"- 처리 실패 {totals['failed']}번, 떨어뜨림 {totals['dropped']}번", ""]
@@ -338,6 +453,24 @@ def report(seeds: list[int]) -> None:
     if hidden["처음 DB"][1]:
         lines += ["", "## 바코드를 가린 박스를 외관만으로 알아보기", "",
                   f"- 처음 DB: {pct(*hidden['처음 DB'])}, 흐름이 끝난 뒤 DB(신상품 등록 후): {pct(*hidden['끝난 뒤 DB'])}"]
+    if perc_summary:
+        ts = perc_summary["time_s"]
+        lines += ["", f"## 상부 RGB-D 인지 ({perception})", "",
+                  f"- 인지 호출 {perc_summary['calls']}회: 찾은 박스 / 보이는 박스 {pct(perc_summary['found'], perc_summary['visible'])}, 유령 {perc_summary['ghosts']}개",
+                  f"- 렌더+추론 시간: 합 {ts['sum']:.1f}초, 1회 중앙값 {ts['median'] * 1000:.0f}ms / 95% {ts['p95'] * 1000:.0f}ms"]
+        if perc_summary["planned"]:
+            pp, py = perc_summary["plan_pos_mm"], perc_summary["plan_yaw_deg"]
+            lines += [f"- 계획에 쓴 박스 ({perc_summary['planned']}회): 위치 오차 중앙값 {pp['median']:.2f}mm / 95% {pp['p95']:.2f}mm, "
+                      f"방향 오차 중앙값 {py['median']:.2f}도 / 95% {py['p95']:.2f}도",
+                      f"- 계획에 쓴 박스 정확도: 종류 맞음 {pct(*perc_summary['plan_type_ok'])}, 층 맞음 {pct(*perc_summary['plan_layer_ok'])}"]
+            if perc_summary["confusion"]:
+                conf = ", ".join(f"{k} {v}회" for k, v in sorted(perc_summary["confusion"].items(), key=lambda x: -x[1]))
+                lines.append(f"- 계획에 쓴 박스 종류 혼동: {conf}")
+        if perc_summary["all_boxes"]:
+            ap, ay = perc_summary["all_pos_mm"], perc_summary["all_yaw_deg"]
+            lines += [f"- 인지된 모든 박스 ({perc_summary['all_boxes']}개): 위치 오차 중앙값 {ap['median']:.2f}mm / 95% {ap['p95']:.2f}mm, "
+                      f"방향 오차 중앙값 {ay['median']:.2f}도 / 95% {ay['p95']:.2f}도, "
+                      f"종류 맞음 {pct(*perc_summary['all_type_ok'])}, 층 맞음 {pct(*perc_summary['all_layer_ok'])}"]
     lines += ["", "## 기대와 다른 박스", "", "| seed | 박스 | 상품 | 크기 | 바코드 | 파손 | 기대 | 결과 | 첫 판정 | 메모 |", "|---|---|---|---|---|---|---|---|---|---|"]
     for r in rows:
         if r.get("crashed"):
@@ -348,7 +481,7 @@ def report(seeds: list[int]) -> None:
                 hurt = f"{b['damage']}({b['damage_face']})" if b["damage"] else "-"
                 lines.append(f"| {r['seed']} | {b['box']} | {b['product']} | {b['type']} | {b['barcode']} | {hurt} | {b['expected']} | "
                              f"{b['got']} | {b['first_verdict']} | {b['note'][:60]} |")
-    (OUT / f"{name}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    (root / f"{name}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print("\n".join(lines[:12]))
 
 
@@ -357,19 +490,22 @@ def main() -> None:
     ap.add_argument("what", choices=["make", "run", "report"])
     ap.add_argument("--seeds", default="0-19")
     ap.add_argument("--jobs", type=int, default=2)
+    ap.add_argument("--perception", choices=("gt", "mask", "model"), default="gt",
+                    help="Stage 1 인지 방식 (gt: out/trials, mask: out/trials_mask, model: out/trials_model)")
+    ap.add_argument("--weights", default="", help="분할 모델 가중치 경로 (model 모드)")
     a = ap.parse_args()
     seeds = seeds_of(a.seeds)
     if a.what == "make":
         for seed in seeds:
-            path = write_config(seed)
+            path = write_config(seed, a.perception)
             pile = yaml.safe_load(path.read_text(encoding="utf-8"))["pile"]
             print(path.name, [f"{e['type']}/p{e['product']}/{e['barcode']}" + (f"/{e['damage']}@{e['damage_face']}" if e.get("damage") else "")
                               + f"/L{e['layer']}" for e in pile])
     elif a.what == "run":
-        run(seeds, a.jobs)
-        report(seeds)
+        run(seeds, a.jobs, a.perception, a.weights)
+        report(seeds, a.perception)
     else:
-        report(seeds)
+        report(seeds, a.perception)
 
 
 if __name__ == "__main__":

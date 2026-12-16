@@ -4,3 +4,9 @@
 
 | 파일 | 설명 | 출처 | 커밋 | 날짜 | 크기 |
 | --- | --- | --- | --- | --- | --- |
+| [line_overview.gif](line_overview.gif) | 일렬 배치 셀 전체 흐름: Arm 1이 더미를 벨트 위에 한 줄로 늘어놓고 Arm 2가 스캔 지점에서 판정 (시뮬레이션) | flow_line 기본 더미, f5e2899 | f5e2899 | 2026-12-15 | 4.75MB |
+| [line_stage1_arm1.gif](line_stage1_arm1.gif) | Stage 1: Arm 1이 겹친 박스를 집고 밀어서 벨트 위에 한 줄로 늘어놓음 (시뮬레이션) | flow_line 기본 더미, f5e2899 | f5e2899 | 2026-12-15 | 3.76MB |
+| [flip_roll_wet_box.gif](flip_roll_wet_box.gif) | Arm 2가 12° 경사 받침에서 박스를 굴려 바코드 면을 위로 올림 (얼룩 파손 박스, 시뮬레이션) | trials seed 10 pile2, f5e2899 | f5e2899 | 2026-12-15 | 1.90MB |
+| [wrist_scan_wet_box.gif](wrist_scan_wet_box.gif) | 손목 카메라로 면마다 바코드를 읽고 등록 사진과 비교해 얼룩 파손(바뀐 자리 7.3%)을 찾음 (시뮬레이션) | trials seed 10 pile2, f5e2899 | f5e2899 | 2026-12-15 | 2.08MB |
+| [turntable_12view.gif](turntable_12view.gif) | 턴테이블 고정 카메라로 12방향 촬영하는 동안 두 팔은 다음 박스를 처리 (시뮬레이션) | trials seed 10 pile2, f5e2899 | f5e2899 | 2026-12-15 | 2.50MB |
+| [rgbd_perception_steps.gif](rgbd_perception_steps.gif) | 위 RGB-D 인지: Arm 1이 한 동작 할 때마다 다시 찍어 박스를 분할하고 종류·층(L0/L1)을 붙인 화면 5단계 (시뮬레이션, 학습한 분할 모델) | trials.py --perception model seed 10, 2d58402 | f5b244a+수정 | 2026-12-16 | 192KB |
