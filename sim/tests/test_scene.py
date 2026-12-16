@@ -86,3 +86,44 @@ def test_arms_at_home_stay_off_the_belt(cfg):
     visible_arm = np.isin(seg, list(arm_geoms)) & on_belt
     assert visible_arm.sum() == 0
     world.close()
+
+
+def test_finger_collision_boxes_sit_on_the_visible_fingers(cfg):
+    """손가락의 충돌 상자는 보이는 손가락 메시와 같은 자리에 있다.
+
+    Isaac Sim 쪽에서 움직이는 턱의 충돌 상자가 보이는 턱에서 19mm 벗어나 있던 적이 있다(모델을 바꿔 읽을 때 생긴 일).
+    MuJoCo 모델에서는 그런 어긋남이 없는지 링크 좌표에서 범위를 견준다.
+    """
+    import mujoco
+
+    with SimWorld.from_density(cfg, "low", 0) as world:
+        model = world.model
+        checked = 0
+        for body in range(model.nbody):
+            name = model.body(body).name
+            if not name.endswith(("_gripper", "_moving_jaw_so101_v1")):
+                continue
+            mesh_lo, mesh_hi, box_lo, box_hi = [], [], [], []
+            for geom in range(model.ngeom):
+                if model.geom_bodyid[geom] != body:
+                    continue
+                rot = np.zeros(9)
+                mujoco.mju_quat2Mat(rot, model.geom_quat[geom])
+                rot = rot.reshape(3, 3)
+                if model.geom_type[geom] == mujoco.mjtGeom.mjGEOM_MESH:
+                    mesh = model.geom_dataid[geom]
+                    points = model.mesh_vert[model.mesh_vertadr[mesh]:model.mesh_vertadr[mesh] + model.mesh_vertnum[mesh]] @ rot.T + model.geom_pos[geom]
+                    if name.endswith("_gripper") and "wrist_roll_follower" not in model.mesh(mesh).name:
+                        continue  # 손목 모터는 손가락이 아니다
+                    mesh_lo.append(points.min(axis=0)), mesh_hi.append(points.max(axis=0))
+                elif model.geom_type[geom] == mujoco.mjtGeom.mjGEOM_BOX and model.geom_contype[geom]:
+                    extent = np.abs(rot) @ model.geom_size[geom]
+                    box_lo.append(model.geom_pos[geom] - extent), box_hi.append(model.geom_pos[geom] + extent)
+            assert mesh_lo and box_lo, name
+            mesh_lo, mesh_hi = np.min(mesh_lo, axis=0), np.max(mesh_hi, axis=0)
+            box_lo, box_hi = np.min(box_lo, axis=0), np.max(box_hi, axis=0)
+            assert np.all(box_lo >= mesh_lo - 0.002) and np.all(box_hi <= mesh_hi + 0.002), name  # 메시 밖으로 나가지 않는다
+            along = int(np.argmax(mesh_hi - mesh_lo))  # 손가락이 뻗은 방향
+            assert abs(box_lo[along] - mesh_lo[along]) < 0.004 and abs(box_hi[along] - mesh_hi[along]) < 0.004, name  # 끝에서 끝까지 덮는다
+            checked += 1
+        assert checked == 4  # 두 팔의 고정 손가락과 움직이는 턱

@@ -375,14 +375,19 @@ class IKPicker(Picker):
                 best = {**pick, **place[1]}
         return best
 
-    def _place_paths(self, touch, pick_yaw: float, grasp: GraspChoice, below: float, target: PlaceTarget, q_start) -> tuple[float, dict] | None:
-        """들어 올린 자리(`touch` 위)에서 놓을 자리까지 옮겨 놓는 경로. (관절 이동량, 경로들)을 돌려준다."""
+    def _place_paths(
+        self, touch, pick_yaw: float, grasp: GraspChoice, below: float, target: PlaceTarget, q_start, lateral: float = 0.0
+    ) -> tuple[float, dict] | None:
+        """들어 올린 자리(`touch` 위)에서 놓을 자리까지 옮겨 놓는 경로. (관절 이동량, 경로들)을 돌려준다.
+
+        `lateral`은 박스 중심이 잡은 자리에서 옆으로(집는 방향을 왼쪽으로 90° 돌린 쪽) 벗어난 거리다. 박스의 끝 쪽을 잡았을 때 쓴다.
+        """
         driver = self.driver
         top = driver.params.approach_height
         best, best_cost = None, math.inf
         for place_yaw in (wrap_angle(target.yaw + grasp.offset), wrap_angle(target.yaw + grasp.offset + math.pi)):
             m = np.array([math.cos(place_yaw), math.sin(place_yaw)])
-            spot = np.array(target.center) - m * (grasp.width / 2.0 - float(self.pick.press))
+            spot = np.array(target.center) - m * (grasp.width / 2.0 - float(self.pick.press)) - lateral * np.array([-m[1], m[0]])
             release_z = target.surface_height + float(self.pick.release_height) + below
             carry = driver.plan_arc([*touch, top], [*spot, top], pick_yaw, place_yaw, q_start)
             lower = carry and driver.plan_line([*spot, top], [*spot, release_z], place_yaw, carry[-1], False)

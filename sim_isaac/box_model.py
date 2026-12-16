@@ -206,7 +206,7 @@ def _barcode_image(product: int, scale: float) -> Image.Image:
 
 
 def _draw_damage(img: Image.Image, kind: str, keep: tuple | None, seed: int) -> None:
-    """겉면 파손을 그린다. keep(바코드 자리)은 피해서, 바코드는 읽히고 외관만 달라지게 한다."""
+    """겉면 파손을 그린다. keep(바코드 자리)에서 가장 먼 모서리 쪽에 둔다."""
     rng = np.random.default_rng(seed)
     w, h = img.size
     m = min(w, h)
@@ -282,10 +282,14 @@ def _draw_face(product: int, w_mm: float, h_mm: float, with_barcode: bool, damag
         bar = _barcode_image(product, scale)
         x0, y0 = (w - bar.width) // 2, (h - bar.height) // 2
         keep = (x0, y0, x0 + bar.width, y0 + bar.height)
-    if damage:
+    if damage and damage != "wet":
         _draw_damage(img, damage, keep, seed)
     if with_barcode:
         img.paste(bar, keep[:2])
+    if damage == "wet":
+        # 실제로 젖은 박스는 바코드 라벨 종이도 함께 젖으므로 wet 얼룩만 라벨 위에 반투명하게 그린다
+        # (torn·crushed는 라벨이 훼손되면 바코드 훼손이라는 다른 분류가 되어 라벨을 피한다)
+        _draw_damage(img, damage, keep, seed)
     return img
 
 
@@ -359,6 +363,14 @@ if __name__ == "__main__":
         raise AssertionError("잘못된 값을 통과시켰다")
     code, bits = ean13(4)
     assert len(code) == 13 and len(bits) == 95
+    # wet 얼룩은 바코드 라벨 위에도 번지고, torn·crushed는 라벨을 피한다
+    ref_40x25 = np.asarray(_draw_face(7, 40, 25, True))
+    bar = _barcode_image(7, barcode_scale(40, 25))
+    x0, y0 = (ref_40x25.shape[1] - bar.width) // 2, (ref_40x25.shape[0] - bar.height) // 2
+    sl = (slice(y0, y0 + bar.height), slice(x0, x0 + bar.width))
+    for k in ("torn", "crushed"):
+        assert np.array_equal(np.asarray(_draw_face(7, 40, 25, True, k, 53))[sl], ref_40x25[sl])
+    assert not np.array_equal(np.asarray(_draw_face(7, 40, 25, True, "wet", 53))[sl], ref_40x25[sl])
     reach = [c.mass_g / (c.mass_g + 10) * (77 - c.size_mm[0]) / 2 for c in items]
     print("통과. 속 물건이 끝까지 쏠렸을 때 무게중심 치우침(mm) 중앙값 / 95% / 최대:",
           np.percentile(reach, [50, 95, 100]).round(1))

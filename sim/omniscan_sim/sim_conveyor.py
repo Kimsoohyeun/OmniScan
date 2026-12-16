@@ -24,10 +24,11 @@ from .config import Config
 from .conveyor_pick import TrackingPicker, TrackingPusher
 from .geometry import quat_to_mat, rects_overlap, support_extent
 from .ik import angle_diff
-from .interfaces import GraspMonitor, Observation, Perception, PlacementJudgement, PlaceTarget
-from .line_interfaces import Belt, LineCell, PalletSlot, PalletStation, Sorter
+from .interfaces import BarcodeFace, GraspMonitor, Observation, Perception, PlacementJudgement, PlaceTarget
+from .line_interfaces import EXCEPTION, Belt, HandScanner, LineCell, PalletSlot, PalletStation, ShowStation, Sorter
 from .perception_gt import GroundTruthPerception
-from .scene import BoxSpec, box_at, conveyor_spawn_x, conveyor_tunnel_x
+from .perception_noise import ErrorParams, NoisyPerception
+from .scene import BARCODE_AXES, BoxSpec, box_at, conveyor_spawn_x, conveyor_tunnel_x, scan_camera_name
 from .sim_backend import SimGraspMonitor, SimWorld
 from .sim_workcell import make_driver, shared_gripper
 
@@ -46,6 +47,7 @@ class FeedItem:
     destination: str
     on_top: bool = False  # 앞 박스 위에 겹쳐 떨어진다(앞 박스가 아직 터널 안에 있을 때)
     offset: tuple[float, float] = (0.0, 0.0)  # 겹쳐 떨어질 때 아래 박스 중심에서 벗어나는 거리
+    kind: str = ""  # 박스 종류의 이름(`conveyor.box_types`에서 뽑았을 때). 기록용
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,39 @@ def resting_pose(size, x: float, y: float, yaw: float, on_side: bool) -> tuple[t
         h = math.sqrt(0.5)
         return (float(x), float(y), size[1] / 2.0 + 0.001), (cz * h, cz * h, sz * h, sz * h)
     return (float(x), float(y), size[2] / 2.0 + 0.001), (cz, 0.0, 0.0, sz)
+
+
+# 바코드 면이 놓인 자세에서 향하는 쪽 → 박스 좌표계의 면 이름. (바로 놓인 박스, 옆으로 누운 박스)
+# 옆으로 누운 박스는 폭 방향(+y)이 위를 향한다. 두 면 가운데 어느 쪽인지는 따로 뽑는다.
+BARCODE_FACES = {
+    "up": (("top",), ("side",)),
+    "down": (("bottom",), ("side_neg",)),
+    "long_side": (("side", "side_neg"), ("top", "bottom")),
+    "end": (("end", "end_neg"), ("end", "end_neg")),
+}
+
+
+UNREAD_COLOR = [0.93, 0.93, 0.93]  # 아직 읽히지 않은 바코드 판의 색(화면 표시용)
+
+
+def barcode_toward(face: str, on_side: bool) -> str:
+    """바코드 면(박스 좌표계의 이름)이 놓인 자세에서 향하는 쪽: up, down, long_side, end."""
+    return next(toward for toward, options in BARCODE_FACES.items() if face in options[1 if on_side else 0])
+
+
+def scan_enabled(cfg: Config) -> bool:
+    """바코드 읽기를 따지는 설정인가."""
+    return bool((cfg.conveyor.get("scan") or {}).get("enabled"))
+
+
+def draw_barcode_face(rng: np.random.Generator, cfg: Config, on_side: bool) -> str:
+    """바코드가 붙은 면(박스 좌표계의 이름)을 뽑는다. 놓인 자세에서 위, 아래, 긴 옆면, 끝면을 향하는 비율은 설정에서 받는다."""
+    faces = cfg.conveyor.scan.faces
+    names = list(BARCODE_FACES)
+    weights = np.array([float(faces.get(name) or 0.0) for name in names])
+    toward = names[int(rng.choice(len(names), p=weights / weights.sum()))]
+    options = BARCODE_FACES[toward][1 if on_side else 0]
+    return options[int(rng.integers(0, len(options)))]
 
 
 def footprint(size, pos, rot) -> tuple[np.ndarray, np.ndarray, float]:
@@ -107,24 +142,40 @@ def draw_arrival(rng: np.random.Generator, cfg: Config, size, on_side: bool, fir
         gap = float(rng.uniform(*burst))
     else:
         short = stack_ratio * sum(stack) / 2.0 + burst_ratio * sum(burst) / 2.0
+        cap = float(line.max_gap_ratio)
         mean = max(0.1, (float(line.mean_interval) - short) / max(1e-6, 1.0 - stack_ratio - burst_ratio))
-        gap = min(float(rng.exponential(mean)), float(line.max_gap_ratio) * mean)
+        mean /= 1.0 - math.exp(-cap)  # 상한에서 자르면 평균이 줄어든다. 그만큼 키워 전체 평균을 맞춘다
+        gap = min(float(rng.exponential(mean)), cap * mean)
     return Arrival(y, yaw, destination, color, gap, on_top, offset)
 
 
 def generate_stream(cfg: Config, seed: int, count: int | None = None) -> tuple[list[BoxSpec], list[FeedItem]]:
     """들어올 박스들과 들어오는 시각. 같은 시드는 같은 흐름을 낸다.
 
-    박스의 자세는 벨트에 놓이는 순간의 것이다. 크기, 놓인 자세, 좌우 위치, 방향, 간격, 목적지, 색을 무작위로 뽑는다.
+    박스의 자세는 벨트에 놓이는 순간의 것이다. 크기(종류), 놓인 자세, 좌우 위치, 방향, 간격, 목적지, 색을 무작위로 뽑는다.
+    크기는 `conveyor.box_types`가 있으면 그 종류 가운데 하나이고, 없으면 `boxes.size_range` 안에서 고르게 뽑는다.
     시각은 "이때부터 들어올 수 있다"는 뜻이다. 터널 안의 자리가 앞 박스와 겹치면 겹치지 않을 때까지 늦게 들어온다.
     """
     line = cfg.conveyor
     rng = np.random.default_rng([9001, int(seed)])
-    ranges = cfg.boxes.size_range
+    scan = scan_enabled(cfg)
+    face_rng = np.random.default_rng([9006, int(seed)])  # 바코드 면은 따로 뽑는다. 읽기를 켜든 끄든 나머지 흐름은 같다
+    types = line.get("box_types")
+    if types:
+        names = list(types)
+        weights = np.array([float(types[name].weight) for name in names])
+        weights = weights / weights.sum()
+    else:
+        ranges = cfg.boxes.size_range
     specs, feed = [], []
     when = float(line.first_delay)
     for box_id in range(int(line.count if count is None else count)):
-        size = tuple(float(rng.uniform(*r)) for r in (ranges.length, ranges.width, ranges.height))
+        if types:  # 정해진 종류 가운데 하나
+            kind = names[int(rng.choice(len(names), p=weights))]
+            size = tuple(float(v) for v in types[kind].size)
+        else:  # 범위 안에서 고르게
+            kind = ""
+            size = tuple(float(rng.uniform(*r)) for r in (ranges.length, ranges.width, ranges.height))
         mass = float(rng.uniform(*cfg.boxes.mass_range))
         on_side = bool(rng.random() < float(line.on_side_ratio))
         arrival = draw_arrival(rng, cfg, size, on_side, first=box_id == 0)
@@ -133,10 +184,11 @@ def generate_stream(cfg: Config, seed: int, count: int | None = None) -> tuple[l
         pos, quat = resting_pose(size, conveyor_spawn_x(cfg), arrival.y, arrival.yaw, on_side)
         specs.append(BoxSpec(
             id=box_id, size=size, mass=mass, pos=pos, quat=quat,
-            barcode_face="side" if on_side else "top",  # 놓였을 때 위를 향하는 면
+            # 읽기를 따지지 않으면 놓였을 때 위를 향하는 면에 둔다. 따지면 여섯 면 가운데 하나다.
+            barcode_face=draw_barcode_face(face_rng, cfg, on_side) if scan else ("side" if on_side else "top"),
             rgba=(*arrival.color, 1.0),
         ))
-        feed.append(FeedItem(box_id, when, arrival.destination, arrival.on_top, arrival.offset))
+        feed.append(FeedItem(box_id, when, arrival.destination, arrival.on_top, arrival.offset, kind))
     return specs, feed
 
 
@@ -170,6 +222,8 @@ class SimConveyor(Belt, Sorter):
         self._pending: tuple | None = None  # 끝없는 흐름에서, 뽑아 놓고 자리가 나기를 기다리는 박스
         self.stacked_on: dict[int, int] = {}  # 겹쳐 떨어진 박스 번호 → 그 아래 박스 번호
         self.is_placed = None  # 몸체가 팔레트에 놓인 것으로 기록됐는지 알려 주는 함수. `make_line`이 넣는다
+        self.scan = scan_enabled(world.cfg)  # 바코드를 읽어야 목적지를 안다
+        self.read_at: dict[int, tuple[float, str]] = {}  # 박스 번호 → (읽힌 시각, 읽힌 곳: belt 또는 hand:<카메라>)
         self._off_since: dict[int, float] = {}
         # 몸체마다 놓이는 자세(바로, 옆으로)는 처음 정한 대로 둔다. 바코드 판이 위를 향하게 하려는 것이다.
         self._on_side = {i: abs(quat_to_mat(np.array(world.specs[i].quat))[2, 1]) > 0.5 for i in world.box_ids}
@@ -195,7 +249,16 @@ class SimConveyor(Belt, Sorter):
         self.world.belt_speed = self._base_speed * float(np.clip(ratio, 0.05, 1.5))
 
     def destination(self, box_id: int) -> str | None:
+        if self.scan and box_id not in self.read_at:
+            return None  # 아직 바코드를 읽지 못했다
         return self.destinations.get(box_id)
+
+    def mark_read(self, box_id: int, where: str) -> None:
+        """그 박스의 바코드가 읽혔다고 적는다. 모르는 번호(잘못 찾은 것)는 무시한다."""
+        if box_id in self.destinations and box_id not in self.read_at:
+            self.read_at[box_id] = (self.now(), where)
+            color = [float(v) for v in self.line.pallets[self.destinations[box_id]].color]
+            self.world.model.geom_rgba[self.world.barcode_geom[self.body_of[box_id]], :3] = color  # 화면에 읽혔다는 표시
 
     # ---- 상태 ----
     def now(self) -> float:
@@ -230,8 +293,12 @@ class SimConveyor(Belt, Sorter):
         return found
 
     def _label(self, body: int, destination: str) -> None:
-        """바코드 판을 목적지 색으로 칠한다. 화면에서 어디로 갈 박스인지 보이게 하려는 것이다."""
-        self.world.model.geom_rgba[self.world.barcode_geom[body], :3] = [float(v) for v in self.line.pallets[destination].color]
+        """바코드 판을 목적지 색으로 칠한다. 화면에서 어디로 갈 박스인지 보이게 하려는 것이다.
+
+        바코드를 읽어야 목적지를 아는 설정에서는 읽히기 전까지 흰색으로 둔다(`mark_read`가 칠한다).
+        """
+        color = UNREAD_COLOR if self.scan else [float(v) for v in self.line.pallets[destination].color]
+        self.world.model.geom_rgba[self.world.barcode_geom[body], :3] = color
 
     def _spawn_clear(self, body: int, pos, quat) -> bool:
         """그 자세로 놓아도 벨트 위의 다른 박스와 겹치지 않는가."""
@@ -373,6 +440,78 @@ class SerialPerception(Perception):
         return replace(obs, boxes=tuple(replace(box, id=serial_of[box.id]) for box in obs.boxes))
 
 
+class ScanningPerception(Perception):
+    """상단 판독 카메라의 흉내: 인지 결과에서 바코드 면이 위로 보이는 박스는 그때 읽힌 것으로 적는다.
+
+    "위로 보인다"는 인지가 판단한 것이다(바코드 면이 위를 향하고, 판이 정해진 비율 넘게 보인다).
+    박스를 못 찾은 장면에서는 읽히지 않는다. 디코딩이 실패하는 경우는 넣지 않았다.
+    """
+
+    def __init__(self, inner: Perception, conveyor: SimConveyor):
+        self.inner, self.conveyor = inner, conveyor
+
+    @property
+    def counts(self) -> dict:
+        """안쪽 인지가 센 오차의 수(오차를 켰을 때만 있다)."""
+        return getattr(self.inner, "counts", {})
+
+    def observe(self) -> Observation:
+        obs = self.inner.observe()
+        for box in obs.boxes:
+            if box.barcode_face == BarcodeFace.TOP:
+                self.conveyor.mark_read(box.id, "belt")
+        return obs
+
+
+class SimHandScanner(HandScanner):
+    """판독 자리의 카메라들. 팔이 든 박스의 바코드 판이 카메라에 충분히 보이면 읽힌 것으로 본다.
+
+    카메라마다 장면을 그려, 바코드 판이 보이는 픽셀 수를 그 박스만 있을 때의 픽셀 수로 나눈다(손가락이 가린 만큼 준다).
+    바코드 면이 카메라를 비스듬히 보면 읽지 못한다. 디코딩은 하지 않는다.
+    """
+
+    MIN_PIXELS = 200  # 판이 이보다 작게 보이면 읽지 못한다
+
+    def __init__(self, world: SimWorld, conveyor: SimConveyor, station: Config):
+        self.world, self.conveyor = world, conveyor
+        self.min_visible = float(station.min_visible)
+        self.min_cos = math.cos(math.radians(float(station.max_angle)))
+        self.cameras = {name: np.array([float(v) for v in cam.position]) for name, cam in station.cameras.items()}
+        self.checks: list[dict] = []  # 읽으려 한 기록(확인용)
+
+    def visible(self, body: int, camera: str) -> tuple[float, float]:
+        """그 카메라에 바코드 판이 보이는 비율과, 판이 카메라를 마주 보는 정도(법선과 카메라 쪽 방향의 cos)."""
+        world = self.world
+        normal = world.box_rot(body) @ np.array(BARCODE_AXES[world.specs[body].barcode_face])
+        axis = int(np.argmax(np.abs(BARCODE_AXES[world.specs[body].barcode_face])))
+        center = world.box_pos(body) + normal * world.specs[body].size[axis] / 2.0
+        toward = self.cameras[camera] - center
+        facing = float(normal @ toward / np.linalg.norm(toward))
+        if facing < self.min_cos:
+            return 0.0, facing
+        name = scan_camera_name(camera)
+        plate = world.barcode_geom[body]
+        alone = world.render_solo_geom_ids(name, body) == plate
+        solo = int(alone.sum())
+        if solo < self.MIN_PIXELS or alone[0].any() or alone[-1].any() or alone[:, 0].any() or alone[:, -1].any():
+            return 0.0, facing  # 너무 작게 보이거나, 영상 가장자리에 걸려 일부가 잘렸다
+        return int((world.render_geom_ids(name) == plate).sum()) / solo, facing
+
+    def read(self, box_id: int) -> bool:
+        if box_id in self.conveyor.read_at:
+            return True
+        body = self.conveyor.body_of.get(box_id)
+        if body is None or box_id not in self.conveyor.destinations:
+            return False
+        for camera in self.cameras:
+            ratio, facing = self.visible(body, camera)
+            self.checks.append({"box": box_id, "camera": camera, "visible": round(ratio, 3), "facing": round(facing, 3)})
+            if ratio >= self.min_visible:
+                self.conveyor.mark_read(box_id, f"hand:{camera}")
+                return True
+        return False
+
+
 class SerialGraspMonitor(GraspMonitor):
     """끝없는 흐름에서 들린 박스의 id를 몸체 번호에서 박스 번호로 바꾼다."""
 
@@ -404,9 +543,13 @@ class SimPalletStation(PalletStation):
             self.slots[name] = [
                 PalletSlot(name, index, PlaceTarget((float(x), float(y)), yaw)) for index, (x, y) in enumerate(pallet.slots)
             ]
+        pad = line.scan.get("exception") if scan_enabled(world.cfg) else None
+        if pad:  # 끝내 읽지 못한 박스를 두는 자리. 다음에 쓸 때 사람이 치웠다고 본다
+            self.slots[EXCEPTION] = [PalletSlot(EXCEPTION, 0, PlaceTarget((float(pad.center[0]), float(pad.center[1])), math.radians(float(pad.yaw))))]
         self.filled: dict[str, dict[int, int]] = {name: {} for name in self.slots}  # 자리 번호 → 박스
-        self.shipped: dict[str, int] = {name: 0 for name in self.slots}  # 바꿔 나간 팔레트에 실린 박스 수
+        self.shipped: dict[str, int] = {name: 0 for name in self.slots if name != EXCEPTION}  # 바꿔 나간 팔레트에 실린 박스 수
         self.exchanges = 0
+        self.exceptions_cleared = 0  # 예외 받침에서 치운 박스 수
 
     def next_slot(self, destination: str) -> PalletSlot | None:
         slots = self.slots.get(destination)
@@ -417,8 +560,11 @@ class SimPalletStation(PalletStation):
             for box_id in filled.values():
                 if box_id not in self.world.removed:
                     self.world.remove_box(box_id)
-            self.shipped[destination] += len(filled)
-            self.exchanges += 1
+            if destination == EXCEPTION:  # 예외 받침을 비우는 것은 팔레트 교체로 세지 않는다
+                self.exceptions_cleared += len(filled)
+            else:
+                self.shipped[destination] += len(filled)
+                self.exchanges += 1
             filled.clear()
         return next(slot for slot in slots if slot.index not in filled)
 
@@ -432,7 +578,11 @@ class SimPalletStation(PalletStation):
         up_axis = int(np.argmax(np.abs(rot[2, :])))
         tilt = math.acos(float(np.clip(abs(rot[2, up_axis]), 0.0, 1.0)))
         position_error = float(np.linalg.norm(pos[:2] - np.array(slot.target.center)))
-        yaw_error = abs(angle_diff(math.atan2(rot[1, 0], rot[0, 0]), slot.target.yaw, math.pi))
+        # 방향은 바닥에 닿은 면의 변으로 잰다(인지가 박스의 방향을 정하는 방식과 같다). 세워져 놓인 박스는 길이 축이
+        # 위를 향하므로 길이 축으로는 잴 수 없다. 바닥에 닿은 면이 정사각형이면 90° 돌아가도 같은 자세다.
+        _, half, lying_yaw = footprint(world.specs[box_id].size, pos, rot)
+        period = math.pi / 2.0 if abs(half[0] - half[1]) < 0.0005 else math.pi
+        yaw_error = abs(angle_diff(lying_yaw, slot.target.yaw, period))
         problems = []
         if pos[2] < FALL_Z or tilt > math.radians(15.0):
             problems.append("normal")
@@ -449,10 +599,11 @@ class SimPalletStation(PalletStation):
         return sum(len(filled) for filled in self.filled.values())
 
 
-def make_line(world: SimWorld, feed: list[FeedItem], endless_seed: int | None = None) -> tuple[LineCell, SimConveyor, SimPalletStation]:
+def make_line(world: SimWorld, feed: list[FeedItem], endless_seed: int | None = None, seed: int = 0) -> tuple[LineCell, SimConveyor, SimPalletStation]:
     """시뮬레이션 세계를 컨베이어 라인의 작업 논리가 쓰는 `LineCell`로 묶는다.
 
     `endless_seed`를 주면 `feed` 대신 박스가 끝없이 들어온다(장면의 박스 몸체를 돌려 쓴다).
+    설정에 인지 오차(`conveyor.perception_error`)가 켜져 있으면 인지 결과에 오차를 씌운다. `seed`는 그 오차의 시드다.
     """
     conveyor = SimConveyor(world, feed, endless_seed)
     perception: Perception = GroundTruthPerception(world)
@@ -461,8 +612,26 @@ def make_line(world: SimWorld, feed: list[FeedItem], endless_seed: int | None = 
     conveyor.is_placed = lambda body: any(body in filled.values() for filled in pallets.filled.values())
     if conveyor.endless:
         perception, monitor = SerialPerception(perception, conveyor), SerialGraspMonitor(monitor, conveyor)
+    errors = ErrorParams.from_config(world.cfg)
+    if errors is not None:
+        types = [spec.size for spec in (world.cfg.conveyor.get("box_types") or {}).values()]
+        perception = NoisyPerception(perception, errors, seed, types)
+    scanner, station = None, None
+    if conveyor.scan:  # 바코드를 읽어야 목적지를 안다: 벨트 위에서는 상단 카메라로, 안 읽히면 팔이 판독 자리에 들어 보여서
+        perception = ScanningPerception(perception, conveyor)
+        station_cfg = world.cfg.conveyor.scan.get("station")
+        if station_cfg:
+            scanner = SimHandScanner(world, conveyor, station_cfg)
+            station = ShowStation(
+                center=(float(station_cfg.center[0]), float(station_cfg.center[1])),
+                yaws=tuple(math.radians(float(v)) for v in station_cfg.yaws),
+                dwell=float(station_cfg.dwell),
+            )
     driver = make_driver(world, "arm1")  # 한 팔이 밀기와 집기를 모두 한다. 구동기를 함께 쓴다
     picker = TrackingPicker(driver, world.clock, world.cfg, monitor, shared_gripper())
     pusher = TrackingPusher(driver, world.clock, world.cfg)
-    cell = LineCell(clock=world.clock, perception=perception, belt=conveyor, sorter=conveyor, pallets=pallets, picker=picker, pusher=pusher)
+    cell = LineCell(
+        clock=world.clock, perception=perception, belt=conveyor, sorter=conveyor, pallets=pallets, picker=picker, pusher=pusher,
+        scanner=scanner, station=station,
+    )
     return cell, conveyor, pallets

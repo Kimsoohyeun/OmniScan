@@ -11,6 +11,8 @@
   python sim/scripts/view_episode.py --config conveyor --count 12      # 12개만 들어오고 끝난다
   python sim/scripts/view_episode.py --config conveyor --belt-length 1.2    # 벨트를 상류 쪽으로 더 길게
   python sim/scripts/view_episode.py --config conveyor --no-push --no-slow  # 밀지 않고, 벨트도 늦추지 않고(비교용)
+  python sim/scripts/view_episode.py --config conveyor --no-scan            # 바코드 읽기를 따지지 않고(전의 동작)
+  python sim/scripts/view_episode.py --config conveyor --perception-error 4 # 인지 오차를 잰 값의 4배로 씌워서
 
 창에서 마우스 왼쪽 끌기는 돌리기, 오른쪽 끌기는 옮기기, 휠은 확대다. 스페이스는 일시 정지가 아니다(계산은 이 스크립트가 한다).
 창을 닫으면 그 자리에서 멈춘다. 화면에 보이는 것은 시뮬레이션이며 실제 장비의 동작이 아니다.
@@ -111,6 +113,12 @@ def view_conveyor(args, parser) -> int:
         set_by_path(overrides, "conveyor.task.push", False)
     if args.no_slow:
         set_by_path(overrides, "conveyor.task.slow_ratio", None)
+    if args.no_scan:
+        set_by_path(overrides, "conveyor.scan.enabled", False)
+    if args.perception_error is not None:
+        if args.perception_error < 0:
+            parser.error("--perception-error는 0 이상이어야 한다")
+        set_by_path(overrides, "conveyor.perception_error.scale", float(args.perception_error))
     cfg = load_config(args.config, overrides)
     line = cfg.conveyor
     sx = cfg.surface.x_range
@@ -120,11 +128,18 @@ def view_conveyor(args, parser) -> int:
     params = LineParams.from_config(cfg)
     slow_note = "늦추지 않는다" if params.slow_ratio is None else f"혼잡하면 {100 * params.slow_ratio:.0f}%로 늦춘다"
     print(f"집을 수 없는 박스: {'밀어서 떼어 놓는다' if params.push else '밀지 않는다'}. 벨트: {slow_note}.")
+    error_scale = float((line.get("perception_error") or {}).get("scale") or 0.0)
+    if error_scale > 0:
+        print(f"인지 오차: Isaac Sim 쪽 렌더 영상에서 잰 값의 {error_scale:g}배를 씌운다(박스를 못 찾음, 잘못 찾음, 위치·방향·크기·층을 잘못 앎).")
+    if bool((line.get("scan") or {}).get("enabled")):
+        print("바코드: 위로 보이면 벨트 위에서 읽는다(판이 목적지 색으로 바뀐다). 안 보이면 팔이 집어 벨트 건너편 판독 자리에 들어 보인다. 끝내 못 읽으면 예외 받침에 놓는다.")
+    else:
+        print("바코드: 읽기를 따지지 않는다(목적지를 처음부터 안다).")
     print("시뮬레이션 화면이다. 실제 장비의 동작이 아니다. 벨트 속도와 간격은 가정한 값이다. 창을 닫으면 멈춘다.", flush=True)
     names = {"placed": "놓음", "no_window": "집을 시간이 없음", "late": "늦음", "grasp_failed": "집기 실패", "double_pick": "두 개가 함께 들림", "dropped": "옮기다 놓침"}
     push_names = {"pushed": "밀었음", "stalled": "밀다가 막힘", "blocked": "내려가다 걸림", "no_window": "밀 시간이 없음", "late": "늦음"}
     reasons = {"blocked": "옆 박스에 막힘", "tilted": "기울어짐"}
-    tally = {"placed": 0, "misplaced": 0, "failed": 0, "pushes": 0}
+    tally = {"placed": 0, "misplaced": 0, "failed": 0, "pushes": 0, "unread": 0}
     line_state: dict = {}
 
     def running_total(now: float) -> str:
@@ -132,7 +147,7 @@ def view_conveyor(args, parser) -> int:
         attempted = line_state["attempted"]
         missed = sum(1 for box in conveyor.fell_at if box not in attempted)
         rate = 3600.0 * tally["placed"] / now if now > 0 else 0.0
-        return f"들어옴 {len(conveyor.fed_at)}, 바르게 놓음 {tally['placed']}, 자리 벗어남 {tally['misplaced']}, 집기 실패 {tally['failed']}, 놓침 {missed}, 밀기 {tally['pushes']}회, 시간당 {rate:.0f}개"
+        return f"들어옴 {len(conveyor.fed_at)}, 바르게 놓음 {tally['placed']}, 자리 벗어남 {tally['misplaced']}, 못 읽어 예외 받침 {tally['unread']}, 집기 실패 {tally['failed']}, 놓침 {missed}, 밀기 {tally['pushes']}회, 시간당 {rate:.0f}개"
 
     def show(event: dict) -> None:
         if event["kind"] == "pick":
@@ -140,16 +155,24 @@ def view_conveyor(args, parser) -> int:
             status = names.get(event["status"], event["status"])
             if event["status"] != "placed":
                 tally["failed"] += 1
-            print(f"  {event['t']:6.1f}초  박스 {event['box']} → 팔레트 {event['destination']} {event['slot'] + 1}번 자리: {status} ({event['duration']:.1f}초) {event.get('detail') or ''}".rstrip(), flush=True)
+            detail = event.get("detail") or ""
+            if event.get("shown"):  # 집어서 판독 자리에 들어 보였다
+                how = "다시 잡아 보여 읽음" if "regrasp" in detail else "들어 보여 읽음" if detail.startswith("read") else "들어 보였지만 못 읽음" if detail == "unread" else "들어 보이려 함"
+                where = f"팔레트 {event['destination']} {event['slot'] + 1}번 자리" if event["destination"] else "예외 받침"
+                tail = "" if event["status"] == "placed" else f" {detail}"
+                print(f"  {event['t']:6.1f}초  박스 {event['box']} ({how}) → {where}: {status} ({event['duration']:.1f}초){tail}", flush=True)
+            else:
+                print(f"  {event['t']:6.1f}초  박스 {event['box']} → 팔레트 {event['destination']} {event['slot'] + 1}번 자리: {status} ({event['duration']:.1f}초) {detail}".rstrip(), flush=True)
         elif event["kind"] == "push":
             tally["pushes"] += 1
             why = reasons.get(event["reason"], event["reason"])
             print(f"  {event['t']:6.1f}초  박스 {event['stuck']}을(를) 집을 수 없어({why}) 박스 {event['box']}을(를) 밀었다: {push_names.get(event['status'], event['status'])} ({event['duration']:.1f}초)", flush=True)
         elif event["kind"] == "belt":
-            print(f"  {event['t']:6.1f}초  벨트를 {'늦춘다(팔 앞이 혼잡하다)' if event['slow'] else '원래 속도로 되돌린다'}", flush=True)
+            why = "바코드가 한 번에 읽히지 않아 동작이 길어진다" if event.get("why") == "show" else "팔 앞이 혼잡하다"
+            print(f"  {event['t']:6.1f}초  벨트를 {f'늦춘다({why})' if event['slow'] else '원래 속도로 되돌린다'}", flush=True)
         elif event["kind"] == "judge":
-            tally["placed" if event["success"] else "misplaced"] += 1
-            if not event["success"]:
+            tally["unread" if event.get("unread") else "placed" if event["success"] else "misplaced"] += 1
+            if not event["success"] and not event.get("unread"):
                 print(f"  {event['t']:6.1f}초  박스 {event['box']}: 자리에서 벗어남 ({event['detail']})", flush=True)
             if endless and (tally["placed"] + tally["misplaced"]) % 5 == 0:
                 print(f"  --- {event['t']:.0f}초까지: {running_total(event['t'])}", flush=True)
@@ -158,7 +181,7 @@ def view_conveyor(args, parser) -> int:
         with mujoco.viewer.launch_passive(world.model, world.data, show_left_ui=False, show_right_ui=False) as viewer:
             viewer.cam.lookat[:] = ((sx[0] + sx[1]) / 2.0, -0.04, 0.03)
             viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = 0.55 + 0.9 * (sx[1] - sx[0]), -115.0, -32.0
-            cell, conveyor, pallets = make_line(world, feed, args.seed if endless else None)
+            cell, conveyor, pallets = make_line(world, feed, args.seed if endless else None, seed=args.seed)
             line_state.update(conveyor=conveyor, attempted=set())
             world.step_hooks.append(follow(world, viewer, max(0.05, args.speed)))
             try:
@@ -193,6 +216,8 @@ def main() -> int:
     parser.add_argument("--belt-length", type=float, default=None, help="벨트 길이(m). 하류 끝은 그대로 두고 상류 쪽으로 늘인다. conveyor 설정에서만 쓴다")
     parser.add_argument("--no-push", action="store_true", help="집을 수 없는 박스를 밀지 않는다. conveyor 설정에서만 쓴다")
     parser.add_argument("--no-slow", action="store_true", help="혼잡해도 벨트를 늦추지 않는다. conveyor 설정에서만 쓴다")
+    parser.add_argument("--no-scan", action="store_true", help="바코드 읽기를 따지지 않는다(모두 위를 향해 들어오고 목적지를 처음부터 안다). conveyor 설정에서만 쓴다")
+    parser.add_argument("--perception-error", type=float, default=None, help="인지 오차의 배수. 1이 Isaac Sim 쪽에서 잰 값, 0은 오차 없음. conveyor 설정에서만 쓴다")
     args = parser.parse_args()
 
     overrides: dict = {}

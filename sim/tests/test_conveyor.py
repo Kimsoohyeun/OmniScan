@@ -16,7 +16,7 @@ from omniscan_sim.push_policy import make_policy
 from omniscan_sim.scene import BELT_JOINT, box_at, conveyor_spawn_x, conveyor_tunnel_x
 from omniscan_sim.sim_backend import SimWorld
 from omniscan_sim.geometry import quat_to_mat, rect_corners
-from omniscan_sim.sim_conveyor import STRAY_TIME, FeedItem, draw_arrival, footprint, generate_stream, make_line, resting_pose
+from omniscan_sim.sim_conveyor import BARCODE_FACES, STRAY_TIME, UNREAD_COLOR, FeedItem, barcode_toward, draw_arrival, footprint, generate_stream, make_line, resting_pose
 
 SPEED = 0.03
 
@@ -375,10 +375,10 @@ def test_stream_is_reproducible(cfg):
 def test_stream_is_irregular_in_timing_pose_size_and_color(cfg):
     """박스가 제멋대로 들어온다: 몰려 오기도 하고 길게 비기도 하며, 위치·방향·크기·자세·색이 제각각이다."""
     line = cfg.conveyor
-    specs, feed = generate_stream(cfg, 0, count=400)
+    specs, feed = generate_stream(cfg, 0, count=1500)
     gaps = np.diff([item.time for item in feed])
     bursts = gaps <= line.burst_gap[1]
-    assert gaps.mean() == pytest.approx(float(line.mean_interval), rel=0.15)  # 평균은 설정한 값 근처
+    assert gaps.mean() == pytest.approx(float(line.mean_interval), rel=0.1)  # 평균은 설정한 값 근처
     assert 0.4 < bursts.mean() < 0.65  # 겹치거나 붙어 들어오는 것(지수분포의 짧은 간격도 조금 든다)
     on_top = np.mean([item.on_top for item in feed])  # 앞 박스 위에 겹쳐 떨어지는 것. 옆으로 누운 박스는 겹치지 않는다
     assert on_top == pytest.approx(float(line.stack_ratio) * (1.0 - float(line.on_side_ratio)), abs=0.06)
@@ -395,18 +395,35 @@ def test_stream_is_irregular_in_timing_pose_size_and_color(cfg):
         assert np.abs(corners[:, 1]).max() <= half_width - float(line.edge_margin) + 1e-9  # 벨트 밖으로 나가지 않는다
         side = abs(rot[2, 1]) > 0.5
         assert spec.pos[2] == pytest.approx((spec.size[1] if side else spec.size[2]) / 2.0 + 0.001)  # 벨트에 닿아 있다
-        assert spec.barcode_face == ("side" if side else "top")  # 바코드 판이 위를 향한다
+        assert barcode_toward(spec.barcode_face, side) in BARCODE_FACES  # 바코드 면은 여섯 면 가운데 하나다(읽기를 끄면 위를 향한다: test_conveyor_scan)
         assert item.destination in line.pallets and list(spec.rgba[:3]) in [list(map(float, c)) for c in line.colors]
         ys.append(spec.pos[1]), yaws.append(yaw), on_side.append(side)
     assert min(ys) < -0.04 and max(ys) > 0.04  # 벨트 폭을 넓게 쓴다
     assert np.ptp(yaws) > math.radians(300)
     assert np.mean(on_side) == pytest.approx(float(line.on_side_ratio), abs=0.07)
-    sizes = np.array([spec.size for spec in specs])
-    for column, key in enumerate(("length", "width", "height")):
-        lo, hi = cfg.boxes.size_range[key]
-        assert lo <= sizes[:, column].min() < lo + 0.2 * (hi - lo) and hi - 0.2 * (hi - lo) < sizes[:, column].max() <= hi
+    types = {name: tuple(float(v) for v in kind.size) for name, kind in line.box_types.items()}
+    assert all(types[item.kind] == spec.size for spec, item in zip(specs, feed))  # 정해 둔 종류 가운데 하나다
+    counts = {name: sum(item.kind == name for item in feed) for name in types}
+    assert all(0.5 * len(feed) / len(types) < n < 1.5 * len(feed) / len(types) for n in counts.values()), counts  # 고르게 섞인다
     assert len({spec.rgba for spec in specs}) == len(line.colors)
     assert {item.destination for item in feed} == set(line.pallets)
+
+
+def test_stream_uses_the_same_box_types_as_the_isaac_line_cell(cfg):
+    """박스 종류는 Isaac Sim 일렬 배치와 같다(긴 박스는 뺐다). 기준 박스는 80×40×40mm다."""
+    types = {name: [round(1000 * float(v)) for v in kind.size] for name, kind in cfg.conveyor.box_types.items()}
+    assert types == {"small": [50, 40, 40], "standard": [80, 40, 40], "cube": [40, 40, 40], "flat": [60, 40, 25], "mini": [45, 30, 30], "tiny": [40, 30, 25]}
+    assert all(max(size) <= 1000 * float(cfg.grasp.max_width) + 15 and min(size[:2]) <= 1000 * float(cfg.grasp.max_width) for size in types.values())
+
+
+def test_stream_falls_back_to_size_range_without_box_types():
+    plain = load_config("conveyor", {"conveyor": {"box_types": None}})
+    specs, feed = generate_stream(plain, 0, count=60)
+    sizes = np.array([spec.size for spec in specs])
+    for column, key in enumerate(("length", "width", "height")):
+        lo, hi = plain.boxes.size_range[key]
+        assert lo <= sizes[:, column].min() and sizes[:, column].max() <= hi and np.ptp(sizes[:, column]) > 0.5 * (hi - lo)
+    assert all(item.kind == "" for item in feed)
 
 
 def test_resting_pose_lays_box_flat_or_on_its_side():
@@ -689,7 +706,8 @@ def test_belt_reports_speed_with_configured_error(cfg):
 
 
 def test_too_fast_belt_sends_boxes_to_reject_bin(cfg):
-    fast = load_config("conveyor", {"conveyor": {"speed": 0.2, "count": 2, "mean_interval": 3.0}})
+    """벨트를 늦추지 않으면, 닿는 구간을 지나는 시간이 집는 시간보다 짧은 속도에서는 모두 놓친다."""
+    fast = load_config("conveyor", {"conveyor": {"speed": 0.2, "count": 2, "mean_interval": 3.0, "task": {"slow_ratio": None}}})
     specs, feed = generate_stream(fast, 0)
     with SimWorld(fast, specs) as world:
         cell, conveyor, pallets = make_line(world, feed)
@@ -734,6 +752,37 @@ def test_pallet_judge_rejects_wrong_spot_and_wrong_direction(cfg):
             assert not judgement.success and problem in judgement.detail
 
 
+def test_pallet_judge_measures_direction_by_the_face_the_box_rests_on(cfg):
+    """세워져 놓인 박스는 길이 축이 위를 향한다. 방향은 바닥에 닿은 면의 변으로 잰다. 정사각형이면 90° 돌아가도 같다."""
+    import mujoco
+
+    def standing(yaw):  # 길이 축(x)을 위로 세우고, 그때 수평인 폭 축(y)을 yaw 방향으로 돌린다
+        tip = np.array([math.cos(math.pi / 4), 0.0, -math.sin(math.pi / 4), 0.0])
+        turn = np.array([math.cos((yaw - math.pi / 2) / 2), 0.0, 0.0, math.sin((yaw - math.pi / 2) / 2)])
+        quat = np.zeros(4)
+        mujoco.mju_mulQuat(quat, turn, tip)
+        return tuple(quat)
+
+    tiny, cube = (0.040, 0.030, 0.025), (0.040, 0.040, 0.040)
+    specs = [box_at(0, tiny, conveyor_spawn_x(cfg), 0.0, mass=0.03), box_at(1, cube, conveyor_spawn_x(cfg), 0.04, mass=0.05)]
+    with SimWorld(cfg, specs) as world:
+        cell, conveyor, pallets = make_line(world, [])
+        slot = pallets.next_slot("A")
+        x, y = slot.target.center
+        z = slot.target.surface_height + 0.020 + 0.001
+        for yaw_off, ok in ((0.0, True), (math.pi / 2, False)):
+            world.put_box(0, (x, y, z), standing(slot.target.yaw + yaw_off))
+            world.step(300)
+            assert abs(world.box_rot(0)[2, 0]) > 0.99  # 길이 축이 위를 향한 채로 서 있다
+            judgement = pallets.judge(0, slot)
+            assert judgement.success == ok and ("yaw" in judgement.detail) == (not ok)
+        world.put_box(0, (5.0, 1.0, 0.1), (1.0, 0.0, 0.0, 0.0))
+        turned = box_at(1, cube, x, y, yaw=slot.target.yaw + math.pi / 2)
+        world.put_box(1, (x, y, slot.target.surface_height + 0.021), turned.quat)
+        world.step(300)
+        assert pallets.judge(1, slot).success
+
+
 def test_endless_stream_keeps_feeding_by_reusing_box_bodies(cfg):
     """끝없는 흐름: 박스 몸체 6개로 그보다 많은 박스를 처리한다. 박스 번호는 겹치지 않는다."""
     busy = load_config("conveyor", {"conveyor": {"count": 6, "speed": 0.08, "mean_interval": 4.5, "task": {"time_limit": 90.0}}})
@@ -751,7 +800,8 @@ def test_endless_stream_keeps_feeding_by_reusing_box_bodies(cfg):
         assert all(r.destination == conveyor.destination(r.box_id) for r in placed)
         assert pallets.exchanges >= 1  # 찬 팔레트가 나가야 몸체가 돌아온다
         for body in world.active_boxes():  # 바코드 판의 색은 지금 맡은 박스의 목적지 색이다
-            color = busy.conveyor.pallets[conveyor.destination(conveyor.serial_of[body])].color
+            serial = conveyor.serial_of[body]  # 읽히기 전에는 흰색이다
+            color = busy.conveyor.pallets[conveyor.destinations[serial]].color if serial in conveyor.read_at else UNREAD_COLOR
             assert world.model.geom_rgba[world.barcode_geom[body], :3] == pytest.approx([float(v) for v in color], abs=1e-6)
         summary = summarize(result, conveyor.fed_at, conveyor.fell_at)
         assert summary["placed"] == len(placed) and summary["misplaced"] == 0
