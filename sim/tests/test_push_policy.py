@@ -107,7 +107,7 @@ def test_useless_and_reversing_pushes_are_filtered():
     assert _reverses(back_other, chained) and not _reverses(unrelated, chained) and not _reverses(back_other, record)
 
 
-@pytest.mark.parametrize("module", ["task.py", "push_policy.py", "metrics.py", "interfaces.py", "geometry.py", "grasp_model.py", "conveyor_task.py", "line_interfaces.py"])
+@pytest.mark.parametrize("module", ["task.py", "push_policy.py", "metrics.py", "interfaces.py", "geometry.py", "grasp_model.py", "conveyor_task.py", "line_interfaces.py", "perception_noise.py"])
 def test_task_logic_does_not_import_mujoco(module):
     """작업 논리는 장비를 모른다: mujoco와 시뮬레이션 구현을 import하지 않는다."""
     source = (Path(__file__).resolve().parent.parent / "omniscan_sim" / module).read_text(encoding="utf-8")

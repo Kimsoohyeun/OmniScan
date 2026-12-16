@@ -11,13 +11,16 @@
      집거나 밀고 나면 처음부터 다시 본다(배치가 달라지므로).
   4. 할 것이 없으면 잠깐 기다렸다 다시 본다.
   5. 들어올 박스가 없고 벨트가 비면 끝낸다.
+
+인지가 박스를 잠깐 놓칠 때를 위해, 보이지 않게 된 박스를 얼마 동안 잊지 않는다(`BoxMemory`, 설정으로 켠다).
+분할 모델이 한두 장면 박스를 놓쳐도 벨트가 실어 간 자리에 있다고 본다.
 """
 
 from __future__ import annotations
 
 import math
 
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable
 
 from .config import Config
@@ -46,6 +49,7 @@ class LineParams:
     work_window: tuple[float, float] = (-0.30, 0.24)  # 팔이 일하는 구간(벨트 진행 방향 좌표). 이 안에서만 혼잡을 따지고 민다
     settle_wait: float = 0.15  # 벨트 속도를 바꾼 뒤 다시 보기까지 기다리는 시간
     slow_horizon: float = 18.0  # 이 시간(두 개를 처리할 시간) 안에 구간을 빠져나갈 박스가 둘 이상이면 혼잡하다고 본다
+    track_memory: float = 0.0  # 보이지 않게 된 박스를 이 시간(초)까지는 벨트가 실어 간 자리에 있다고 본다. 0이면 기억하지 않는다
 
     @classmethod
     def from_config(cls, cfg: Config) -> "LineParams":
@@ -63,6 +67,7 @@ class LineParams:
             work_window=tuple(float(v) for v in (task.get("work_window") or (-0.30, 0.24))),
             settle_wait=float(task.get("settle_wait") or 0.15),
             slow_horizon=float(task.get("slow_horizon") or 18.0),
+            track_memory=float(task.get("track_memory") or 0.0),
         )
 
 
@@ -117,6 +122,48 @@ def congested(obs: Observation, done: set[int], zone: tuple[float, float], count
     return sum(1 for b in todo if count_zone[0] <= b.position[0] <= count_zone[1]) >= 2
 
 
+class BoxMemory:
+    """잠깐 보이지 않은 박스를 잊지 않는다.
+
+    분할 모델은 같은 박스를 어떤 장면에서는 찾고 어떤 장면에서는 놓친다. 놓친 순간에 그 박스가 없다고 보면
+    혼잡한데 벨트를 다시 빠르게 돌리거나, 먼저 나갈 박스를 두고 뒤의 박스를 집으러 간다.
+    그래서 마지막으로 본 모습을 `hold`초 동안 간직하고, 그동안은 벨트가 실어 간 자리에 그대로 있다고 본다.
+    팔이 건드린 박스는 자리가 바뀌었을 수 있으므로 `forget`으로 지운다.
+    """
+
+    def __init__(self, hold: float, x_max: float):
+        self.hold, self.x_max = hold, x_max
+        self._kept: dict[int, tuple[BoxObservation, float, float]] = {}  # 박스 → (지금 자리로 옮긴 마지막 모습, 마지막으로 본 시각, 옮긴 시각)
+
+    def update(self, obs: Observation, velocity: tuple[float, float], keep: Callable[[int], bool]) -> Observation:
+        """이번에 본 것을 기억하고, 보이지 않는 박스 가운데 아직 기억하는 것을 더해서 돌려준다.
+
+        `velocity`는 지난번에 부른 뒤로 벨트가 돈 속도다. `keep`이 거짓인 박스(끝난 박스, 목적지를 모르는 박스)는 기억하지 않는다.
+        """
+        seen = {box.id for box in obs.boxes}
+        extra = []
+        for box_id, (box, last_seen, moved_at) in list(self._kept.items()):
+            if box_id in seen:
+                continue
+            dt = obs.stamp - moved_at
+            moved = replace(box, position=(box.position[0] + velocity[0] * dt, box.position[1] + velocity[1] * dt, box.position[2]))
+            if obs.stamp - last_seen > self.hold or moved.position[0] > self.x_max or not keep(box_id):
+                del self._kept[box_id]
+                continue
+            self._kept[box_id] = (moved, last_seen, obs.stamp)
+            extra.append(moved)
+        for box in obs.boxes:
+            if keep(box.id):
+                self._kept[box.id] = (box, obs.stamp, obs.stamp)
+            else:
+                self._kept.pop(box.id, None)
+        return replace(obs, boxes=obs.boxes + tuple(extra)) if extra else obs
+
+    def forget(self, ids) -> None:
+        for box_id in ids:
+            self._kept.pop(box_id, None)
+
+
 def run_line(
     cell: LineCell,
     params: LineParams,
@@ -148,12 +195,20 @@ def run_line(
         record = result.records.get(box_id)
         return record is not None and (record.outcome in (PLACED, MISPLACED, NO_DESTINATION) or record.attempts >= params.max_attempts)
 
+    memory = BoxMemory(params.track_memory, params.work_window[1] + 0.02) if params.track_memory > 0 else None
+
+    def look() -> Observation:
+        seen = cell.perception.observe()
+        if memory is not None:
+            seen = memory.update(seen, cell.belt.velocity(), lambda i: cell.sorter.destination(i) is not None and not given_up(i))
+        return seen
+
     while True:
         if clock.now() - started > params.time_limit:
             result.stop_reason = "time_limit"
             break
         loop_started = clock.now()
-        obs = cell.perception.observe()
+        obs = look()
         if params.slow_ratio is not None:
             done = {b.id for b in obs.boxes if given_up(b.id)}
             want = congested(obs, done, params.work_window, count_zone)
@@ -162,7 +217,7 @@ def run_line(
                 cell.belt.set_speed_ratio(params.slow_ratio if slow else 1.0)
                 log("belt", slow=slow)
                 cell.picker.wait(params.settle_wait)  # 박스가 새 속도를 따라간 뒤에 다시 본다
-                obs = cell.perception.observe()
+                obs = look()
         velocity = cell.belt.velocity()
         for box in obs.boxes:
             if box.graspable:
@@ -191,7 +246,7 @@ def run_line(
 
         # 2) 집을 수 없는 박스를 미는 것은 확실하지 않은 일이다. 지금 집을 것이 없거나, 집을 박스가 오기까지
         #    밀 시간이 남을 때만 한다. 가장 하류의 무더기부터 본다.
-        action, stuck = None, None
+        action, stuck, cluster = None, None, set()
         if pushing and (pick is None or pick[3] >= params.push_slack):
             proposals = None
             for box in downstream_first([b for b in obs.boxes if not b.graspable], velocity):
@@ -215,7 +270,7 @@ def run_line(
                     None,
                 )
                 if action is not None:
-                    stuck = box
+                    stuck, cluster = box, near
                     break
 
         acted = True
@@ -224,6 +279,8 @@ def run_line(
             result.pushes += 1
             result.pushes_on[action.target_id] = result.pushes_on.get(action.target_id, 0) + 1
             log("push", box=action.target_id, stuck=stuck.id, reason=stuck.reason, status=outcome.status, duration=round(outcome.duration, 3))
+            if memory is not None:
+                memory.forget(cluster)  # 밀린 박스들은 자리가 바뀌었다
         elif pick is not None:
             box, slot, destination, _ = pick
             record = result.records.get(box.id)
@@ -234,6 +291,8 @@ def run_line(
             outcome = cell.picker.pick_moving(box, obs.stamp, velocity, slot.target)
             record.last_status = outcome.status
             record.finished_at = round(clock.now() - started, 3)
+            if memory is not None:
+                memory.forget((box.id, *outcome.extra_ids))  # 집었거나 건드린 박스는 자리가 바뀌었다
             log("pick", box=box.id, destination=destination, slot=slot.index, status=outcome.status, detail=outcome.detail, duration=round(outcome.duration, 3))
             if outcome.status == "placed":
                 judgement = cell.pallets.judge(box.id, slot)

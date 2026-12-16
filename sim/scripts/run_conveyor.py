@@ -8,6 +8,8 @@
   python sim/scripts/run_conveyor.py --sweep mode            # 바로 집기만 / 밀기 추가 / 벨트 늦추기만 / 밀기 + 벨트 늦추기
   python sim/scripts/run_conveyor.py --sweep load            # 벨트 속도와 들어오는 간격을 바꿔 가며 (한계 찾기)
   python sim/scripts/run_conveyor.py --sweep speed_error     # 팔이 아는 벨트 속도가 실제와 다를 때
+  python sim/scripts/run_conveyor.py --sweep perception      # 인지 오차를 없음 / 잰 값 / 2배 / 4배로 키워 가며
+  python sim/scripts/run_conveyor.py --sweep perception_parts  # 인지 오차를 종류별로 하나씩만 켜서(4배)
   python sim/scripts/run_conveyor.py --seeds 3 --set conveyor.speed=0.05 --tag fast
   python sim/scripts/run_conveyor.py --seeds 20 --first-seed 100 --tag unseen   # 고치면서 보지 않은 시드로
 결과는 sim/out/conveyor/<tag>/ 에 쌓인다. 모든 값은 시뮬레이션 값이고, 벨트 속도와 간격은 가정한 값이다.
@@ -45,6 +47,16 @@ SWEEP_MODES = (  # (이름, conveyor.task에 덮어쓸 값)
 SHAPES = ("alone", "base", "top")
 SHAPE_NAMES = {"alone": "따로", "base": "겹침의 아래", "top": "겹침의 위"}
 SWEEP_SPEED_ERRORS = (-0.20, -0.10, -0.05, -0.02, 0.0, 0.02, 0.05, 0.10, 0.20)  # 팔이 아는 속도의 오차(비율)
+SWEEP_ERROR_SCALES = (0.0, 1.0, 2.0, 4.0)  # 인지 오차의 배수. 1이 Isaac Sim 쪽에서 잰 값
+PARTS_SCALE = 4.0  # 종류별로 볼 때의 배수
+ERROR_PARTS = (  # (이름, 켜 두는 설정 값들)
+    ("못 찾음만", ("miss_rate",)),
+    ("잘못 찾음만", ("false_rate",)),
+    ("위치·방향만", ("position_sigma", "yaw_sigma")),
+    ("크기(종류)만", ("size_error_rate",)),
+    ("층만", ("layer_error_rate",)),
+)
+ERROR_KEYS = tuple(key for _, keys in ERROR_PARTS for key in keys)
 SUMMARY_KEYS = ("fed", "placed", "misplaced", "missed", "missed_too_wide", "lost", "unaccounted", "pick_attempts", "pick_failures", "pushes", "duration")
 
 
@@ -55,7 +67,7 @@ def run_one(job: dict) -> dict:
     specs, feed = generate_stream(cfg, job["seed"])
     started = time.perf_counter()
     with SimWorld(cfg, specs) as world:
-        cell, conveyor, pallets = make_line(world, feed)
+        cell, conveyor, pallets = make_line(world, feed, seed=job["seed"])
         result = run_line(cell, LineParams.from_config(cfg), policy=make_policy("rule", cfg, job["seed"]))
         summary = summarize(result, conveyor.fed_at, conveyor.fell_at)
         bases = set(conveyor.stacked_on.values())
@@ -101,6 +113,7 @@ def run_one(job: dict) -> dict:
         "shapes": {shape: [sum(1 for b in boxes if b["shape"] == shape), sum(1 for b in boxes if b["shape"] == shape and b["outcome"] == "placed")] for shape in SHAPES},
         "push_statuses": {status: sum(1 for e in result.events if e["kind"] == "push" and e["status"] == status) for status in sorted({e["status"] for e in result.events if e["kind"] == "push"})},
         "kinds": {kind: [sum(1 for b in boxes if b["kind"] == kind), sum(1 for b in boxes if b["kind"] == kind and b["outcome"] == "placed")] for kind in sorted({b["kind"] for b in boxes})},
+        "perception_errors": dict(getattr(cell.perception, "counts", {})),  # 씌운 인지 오차의 수(오차를 켰을 때만)
         "wall_seconds": round(time.perf_counter() - started, 1), "boxes": boxes,
     }
 
@@ -141,6 +154,20 @@ def kind_table(groups: dict[str, list[dict]]) -> str:
     return "\n\n박스 종류별로 바르게 놓은 수\n\n" + "\n".join(lines)
 
 
+def error_table(groups: dict[str, list[dict]]) -> str:
+    """씌운 인지 오차의 수. 오차를 켠 조건이 없으면 빈 글이다."""
+    names = (("seen", "본 횟수(박스×장면)"), ("missed", "못 찾음"), ("false", "잘못 찾음"), ("size", "크기를 잘못 앎"), ("layer", "층을 잘못 앎"))
+    lines = []
+    for label, rows in groups.items():
+        total = {key: sum(row["perception_errors"].get(key, 0) for row in rows) for key, _ in names}
+        if total["seen"]:
+            lines.append(f"| {label} | " + " | ".join(str(total[key]) for key, _ in names) + " |")
+    if not lines:
+        return ""
+    head = ["| 조건 | " + " | ".join(name for _, name in names) + " |", "|---|" + "---|" * len(names)]
+    return "\n\n씌운 인지 오차의 수(장면마다 센다. 같은 박스가 여러 번 세진다)\n\n" + "\n".join(head + lines)
+
+
 def shape_table(groups: dict[str, list[dict]]) -> str:
     """들어온 모양별로 바르게 놓은 비율."""
     lines = [
@@ -176,7 +203,7 @@ def main() -> int:
     parser.add_argument("--config", default="conveyor")
     parser.add_argument("--seeds", type=int, default=10, help="시드 수")
     parser.add_argument("--first-seed", type=int, default=0, help="첫 시드. 고치면서 본 시드(0~19)와 다른 시드로 재려면 100처럼 준다")
-    parser.add_argument("--sweep", choices=("mode", "load", "speed_error"), default=None, help="mode: 처리 방식 비교. load: 벨트 속도와 들어오는 간격을 바꿔 가며. speed_error: 팔이 아는 벨트 속도의 오차를 바꿔 가며")
+    parser.add_argument("--sweep", choices=("mode", "load", "speed_error", "perception", "perception_parts"), default=None, help="mode: 처리 방식 비교. load: 벨트 속도와 들어오는 간격을 바꿔 가며. speed_error: 팔이 아는 벨트 속도의 오차를 바꿔 가며. perception: 인지 오차의 크기를 바꿔 가며. perception_parts: 인지 오차를 종류별로 하나씩만 켜서")
     parser.add_argument("--set", dest="overrides", action="append", default=[], help="설정 덮어쓰기. 예: conveyor.speed=0.05")
     parser.add_argument("--tag", default=None, help="결과 폴더 이름")
     parser.add_argument("--workers", type=int, default=min(6, os.cpu_count() or 1))
@@ -195,6 +222,19 @@ def main() -> int:
             overrides = json.loads(json.dumps(base))
             set_by_path(overrides, "conveyor.speed_error", error)
             conditions.append((f"속도를 {100 * error:+.0f}% 다르게 안다", overrides))
+    elif args.sweep == "perception":
+        for scale in SWEEP_ERROR_SCALES:
+            overrides = json.loads(json.dumps(base))
+            set_by_path(overrides, "conveyor.perception_error.scale", scale)
+            conditions.append(("인지 오차 없음" if scale == 0 else f"인지 오차 {scale:g}배", overrides))
+    elif args.sweep == "perception_parts":
+        for name, keep in ERROR_PARTS:
+            overrides = json.loads(json.dumps(base))
+            set_by_path(overrides, "conveyor.perception_error.scale", PARTS_SCALE)
+            for key in ERROR_KEYS:
+                if key not in keep:
+                    set_by_path(overrides, f"conveyor.perception_error.{key}", 0.0)
+            conditions.append((f"{name} ({PARTS_SCALE:g}배)", overrides))
     elif args.sweep == "load":
         for interval in SWEEP_INTERVALS:
             for speed in SWEEP_SPEEDS:
@@ -232,12 +272,14 @@ def main() -> int:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
     text = (
         "# 움직이는 컨베이어 라인 시뮬레이션 지표\n\n"
-        "시뮬레이션 값이다. 벨트 속도와 박스가 들어오는 방식은 가정한 값이고, 인지는 정답 자세를 쓴다.\n\n"
+        "시뮬레이션 값이다. 벨트 속도와 박스가 들어오는 방식은 가정한 값이다. 인지는 정답 자세를 쓰고, "
+        "인지 오차를 켠 조건에서는 그 위에 오차를 씌운다(오차의 크기는 Isaac Sim 쪽 렌더 영상에서 잰 값의 배수다).\n\n"
         + table(groups)
         + f"\n\n행방을 모르는 박스(위 표의 어디에도 들지 않는다): {sum(row['unaccounted'] for row in rows)}개"
         + "\n\n들어온 모양별로 바르게 놓은 수\n\n"
         + shape_table(groups)
         + kind_table(groups)
+        + error_table(groups)
         + "\n\n집기 결과별 횟수\n\n"
         + "\n".join(f"- {label}: {json.dumps(aggregate(rows_)['statuses'], ensure_ascii=False)}" for label, rows_ in groups.items())
         + "\n"

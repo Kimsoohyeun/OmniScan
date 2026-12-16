@@ -22,6 +22,8 @@ from .primitives import ArmDriver, IKPicker
 
 
 REACH_MAX = 0.29  # 어깨 회전축에서 그리퍼 끝까지 닿는 가장 먼 수평 거리보다 조금 큰 값. 먼저 거르는 데만 쓴다
+WIDER_THAN_SEEN = 0.04  # 잡은 그리퍼 각도가 본 폭에서 예상한 각도보다 이만큼(rad) 넘게 벌어져 있으면 박스가 본 것보다 넓은 것이다
+RELEASE_EXTRA = 0.03  # 그때 놓으면서 더 벌리는 여유(rad)
 
 
 @dataclass(frozen=True)
@@ -129,6 +131,7 @@ class TrackingPicker(IKPicker, MovingPicker):
         open_angle = self._open_for(grasp.width, box.top_height - finger_z)
         if open_angle is None:
             return None
+        hold_angle = self.gripper.angle_to_clear(grasp.width, box.top_height - finger_z)  # 본 폭의 박스를 잡았을 때의 각도
         center_seen = np.array(box.position[:2])
         now = self.clock.now()
         one_way = box.grasp_yaw is not None and not box.grasp_reversible
@@ -162,7 +165,7 @@ class TrackingPicker(IKPicker, MovingPicker):
                     continue  # 그 시각까지 박스 위에 가 있을 수 없다. 더 늦은 시각을 찾는다
                 plan = {
                     "start": start, "above": above, "path": path, "close_at": close_at, "lift_at": lift_at,
-                    "yaw": pick_yaw, "width": grasp.width, "open": open_angle,
+                    "yaw": pick_yaw, "width": grasp.width, "open": open_angle, "hold": hold_angle,
                 }
                 if target is None:
                     return plan
@@ -253,7 +256,13 @@ class TrackingPicker(IKPicker, MovingPicker):
             return finish(False, "dropped", "옮기다가 놓쳤다")
         driver.follow(plan["lower"], carry_speed)
         driver.settle()
-        arm.set_gripper(open_angle, float(self.pick.open_time))
+        # 놓을 때 벌리는 각도는 본 폭에서 정한 것이다. 박스가 본 것보다 넓으면(잡은 각도가 예상보다 벌어져 있다)
+        # 그 각도로는 박스가 손가락에 끼인 채 끌려 나온다. 그때는 잡은 각도에서 같은 만큼 더 벌린다.
+        release = open_angle
+        held = float(arm.gripper_position())
+        if plan["hold"] is not None and held - plan["hold"] > WIDER_THAN_SEEN:
+            release = min(float(self.gripper.angles[-1]), held + (open_angle - plan["hold"]) + RELEASE_EXTRA)
+        arm.set_gripper(max(open_angle, release), float(self.pick.open_time))
         driver.follow(plan["back"], 0.05)
         driver.follow(plan["rise"])
         return finish(True, "placed")
