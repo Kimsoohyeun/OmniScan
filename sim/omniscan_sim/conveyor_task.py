@@ -14,6 +14,7 @@
 
 바코드를 읽어야 목적지를 안다(`Sorter.destination`). 벨트 위에서 바코드가 위로 보이는 박스는 상단 카메라가 읽는다.
 위에서 읽히지 않는 박스(바코드가 옆이나 아래를 향한다)는 집어서 판독 자리의 카메라에 들어 보이고, 읽힌 목적지에 놓는다.
+판독 자리 대신 뒤집기 받침이 있으면(`LineCell.flip`), 그 박스를 받침에 놓고 한 번씩 굴려 가며 상단 카메라로 읽는다.
 끝내 읽히지 않으면 예외 받침에 놓는다. 다른 박스에 덮여 바코드가 가려진 박스는 위의 박스를 치운 뒤에 읽힌다.
 
 인지가 박스를 잠깐 놓칠 때를 위해, 보이지 않게 된 박스를 얼마 동안 잊지 않는다(`BoxMemory`, 설정으로 켠다).
@@ -28,8 +29,8 @@ from dataclasses import dataclass, field, replace
 from typing import Callable
 
 from .config import Config
-from .interfaces import BarcodeFace, BoxObservation, Observation
-from .line_interfaces import EXCEPTION, LineCell
+from .interfaces import BarcodeFace, BoxObservation, Observation, SkillResult
+from .line_interfaces import DEFECT, EXCEPTION, LineCell
 from .push_policy import PushPolicy
 
 STUCK_REASONS = ("blocked", "tilted")  # 밀어서 나아질 수 있는 "집을 수 없는" 이유
@@ -38,10 +39,11 @@ PLACED = "placed"  # 목적지 팔레트의 자리에 바르게 놓았다
 MISPLACED = "misplaced"  # 놓았지만 자리에서 벗어났다
 PICK_FAILED = "pick_failed"  # 집으려 했지만 끝내 놓지 못했다
 NO_DESTINATION = "no_destination"  # 목적지를 몰라 건드리지 않았다
-UNREAD = "unread"  # 집어서 판독 자리에 들어 보였지만 끝내 바코드를 읽지 못해 예외 받침에 놓았다
+UNREAD = "unread"  # 끝내 바코드를 읽지 못해 예외 받침에 놓았다(들어 보여도 읽히지 않았거나, 위로 보이는데도 읽히지 않았다)
 
 HIDDEN_FACES = (BarcodeFace.SIDE, BarcodeFace.BOTTOM)  # 위에서는 읽을 수 없어, 집어서 들어 보여야 하는 면
 CONFIRM_SIGHTINGS = 2  # 읽히지 않은 박스는 이만큼 거듭 보인 뒤에 믿는다(한 장면에만 나타나는 잘못 찾은 것을 걸러 낸다)
+UNREADABLE_SIGHTINGS = 3  # 바코드가 위로 보이는데 읽히지 않는 박스는 이만큼 거듭 보이고, 아래 시간이 지난 뒤에 훼손으로 본다
 
 
 @dataclass(frozen=True)
@@ -58,11 +60,18 @@ class LineParams:
     settle_wait: float = 0.15  # 벨트 속도를 바꾼 뒤 다시 보기까지 기다리는 시간
     slow_horizon: float = 18.0  # 이 시간(두 개를 처리할 시간) 안에 구간을 빠져나갈 박스가 둘 이상이면 혼잡하다고 본다
     track_memory: float = 0.0  # 보이지 않게 된 박스를 이 시간(초)까지는 벨트가 실어 간 자리에 있다고 본다. 0이면 기억하지 않는다
+    inspect_all: bool = False  # 목적지를 아는 박스도 판독 자리에 들어 보여 모든 면의 파손을 본다(판독 자리가 있을 때)
+    unreadable_wait: float = 2.0  # 바코드가 위로 보이는데 이 시간(초) 넘게 읽히지 않으면 훼손으로 보고 예외 받침에 놓는다
+    flip_max_rolls: int = 6  # 뒤집기 받침에서 박스 하나를 굴리는 횟수의 상한
+    flip_switch_after: int = 3  # 같은 축으로 이만큼 굴려도 읽히지 않으면 박스를 돌려 다른 축으로 굴린다
+    flip_settle: float = 0.3  # 굴린 뒤 받침을 다시 보기까지 기다리는 시간(초)
+    flip_belt_ratio: float | None = None  # 받침에서 굴리는 동안의 벨트 속도 비율. None이면 slow_ratio와 같다
 
     @classmethod
     def from_config(cls, cfg: Config) -> "LineParams":
         task = cfg.conveyor.task
         slow = task.get("slow_ratio")
+        flip = (cfg.conveyor.get("scan") or {}).get("flip") or {}
         return cls(
             idle_wait=float(task.idle_wait),
             max_attempts=int(task.max_attempts),
@@ -76,6 +85,12 @@ class LineParams:
             settle_wait=float(task.get("settle_wait") or 0.15),
             slow_horizon=float(task.get("slow_horizon") or 18.0),
             track_memory=float(task.get("track_memory") or 0.0),
+            inspect_all=str((cfg.conveyor.get("defect") or {}).get("inspect") or "seen") == "all" and bool((cfg.conveyor.get("defect") or {}).get("enabled")),
+            unreadable_wait=float(task.get("unreadable_wait") or 2.0),
+            flip_max_rolls=int(flip.get("max_rolls") or 6),
+            flip_switch_after=int(flip.get("switch_after") or 3),
+            flip_settle=float(flip.get("settle") or 0.3),
+            flip_belt_ratio=None if flip.get("belt_ratio") is None else float(flip["belt_ratio"]),
         )
 
 
@@ -91,8 +106,11 @@ class LineRecord:
     slot: int | None = None
     position_error: float | None = None
     yaw_error: float | None = None
-    read_by: str = ""  # 바코드를 읽은 곳: belt(벨트 위 상단 카메라), hand(집어서 들어 보임), 읽지 못했으면 빈 값. 읽기를 따지지 않으면 빈 값
-    show_detail: str = ""  # 들어 보였을 때 읽힌 자세(`read:<번호>`, `read:regrasp:<번호>`) 또는 `unread`
+    read_by: str = ""  # 바코드를 읽은 곳: belt(벨트 위 상단 카메라), hand(집어서 들어 보임), plate(뒤집기 받침에서 굴린 뒤), 읽지 못했으면 빈 값. 읽기를 따지지 않으면 빈 값
+    show_detail: str = ""  # 들어 보였을 때 읽힌 자세(`read:<번호>`, `read:regrasp:<번호>`), 받침에서 읽혔을 때 `flip:<굴린 횟수>`, 못 읽었으면 `unread`, `unreadable`, `cannot_flip`
+    shown: bool = False  # 판독 자리에 들어 보였다(읽으려고, 또는 모든 면의 파손을 보려고)
+    rolls: int = 0  # 뒤집기 받침에서 굴린 횟수
+    defect_seen: str = ""  # 파손을 찾은 때: belt(집기 전에 벨트 위에서), hand(들어 보이는 동안), plate(받침에서 굴리는 동안). 찾지 못했으면 빈 값
     started_at: float | None = None  # 집기 시작한 시각
     finished_at: float | None = None  # 놓고 대기 자세로 돌아온 시각
 
@@ -197,6 +215,7 @@ def run_line(
     started = clock.now()
     pushing = params.push and policy is not None and cell.pusher is not None
     slow = False
+    ratio = 1.0  # 지금 벨트에 지령한 속도 비율
     # 박스 수를 세는 구간: 원래 속도로 `slow_horizon` 안에 일하는 구간을 빠져나갈 박스까지. 벨트가 빠를수록 상류로 길어진다.
     nominal = cell.belt.velocity()
     reach_back = math.hypot(nominal[0], nominal[1]) * params.slow_horizon
@@ -215,21 +234,114 @@ def run_line(
     memory = BoxMemory(params.track_memory, params.work_window[1] + 0.02) if params.track_memory > 0 else None
     # 판독 자리가 있으면 위에서 읽히지 않는 박스를 집어서 들어 보인다. 없으면 목적지를 모르는 박스는 건드리지 않는다.
     hand_scan = cell.scanner is not None and cell.station is not None
+    # 뒤집기 받침이 있으면 그런 박스를 받침에 놓고 굴려 가며 읽는다.
+    flipping = cell.flip is not None and cell.flipper is not None
+    reads = hand_scan or flipping  # 위에서 읽히지 않는 박스를 읽을 방법이 있다
+    plate_left: int | None = None  # 받침에 남겨 둔 박스(굴리다가, 또는 받침에서 집다가 실패했다). 다음 바퀴에 다시 해 본다
+    plate_blocked = False  # 받침에 치우지 못한 박스가 있다. 더는 받침을 쓰지 않는다
     sightings: dict[int, int] = {}  # 박스 → 인지에 잡힌 횟수
+    unread_top: dict[int, float] = {}  # 박스 → 바코드가 위로 보이는데 읽히지 않은 채로 처음 보인 시각
 
     def known(box_id: int) -> bool:
         """처리할 박스로 믿는가: 목적지를 알거나, 아직 읽지 못했어도 거듭 보였다."""
         if cell.sorter.destination(box_id) is not None:
             return True
-        return hand_scan and sightings.get(box_id, 0) >= CONFIRM_SIGHTINGS
+        return reads and sightings.get(box_id, 0) >= CONFIRM_SIGHTINGS
 
     def look() -> Observation:
         seen = cell.perception.observe()
         for box in seen.boxes:
             sightings[box.id] = sightings.get(box.id, 0) + 1
+            if reads and box.barcode_face == BarcodeFace.TOP and cell.sorter.destination(box.id) is None:
+                unread_top.setdefault(box.id, seen.stamp)
+            else:
+                unread_top.pop(box.id, None)
         if memory is not None:
             seen = memory.update(seen, cell.belt.velocity(), lambda i: known(i) and not given_up(i))
         return seen
+
+    def slow_down(why: str, to: float | None = None) -> None:
+        """팔이 한 박스에 오래 매인다. 그동안 뒤따르는 박스가 일하는 구간을 지나가 버리지 않게 벨트를 늦춘다.
+        `to`를 주면 혼잡할 때보다 더 늦춘다. 동작이 끝나면 혼잡 판단이 다시 정한다."""
+        nonlocal slow, slow_from, ratio
+        if params.slow_ratio is None:
+            return
+        target = params.slow_ratio if to is None else min(to, params.slow_ratio)
+        if slow and ratio <= target:
+            return
+        if memory is not None:
+            memory.advance(clock.now(), cell.belt.velocity())
+        if not slow:
+            slow, slow_from = True, clock.now()
+        ratio = target
+        cell.belt.set_speed_ratio(target)
+        log("belt", slow=True, why=why)
+
+    def flip_until_read(box_id: int, record: LineRecord, spare) -> tuple[SkillResult, object, str | None]:
+        """받침 위의 박스를 읽힐 때까지 굴리고, 읽힌 목적지(끝내 못 읽으면 예외 받침)에 놓는다.
+
+        굴릴 때마다 받침을 다시 본다(상단 카메라). (마지막 동작의 결과, 놓은 자리, 목적지)를 돌려준다.
+        먼저 벨트와 나란한 축으로 굴려 옆면과 아랫면을 차례로 올리고, 그래도 읽히지 않으면 박스를 돌려 끝면을 올린다.
+        """
+        after = min(params.flip_switch_after, params.flip_max_rolls)
+        steps = ([False] * after + [True] + [False] * params.flip_max_rolls)[: params.flip_max_rolls]  # 굴릴 때마다 박스를 돌리는가
+        index, fails, note = 0, 0, "unread"
+        slot, destination = spare, None
+        while True:
+            cell.picker.wait(params.flip_settle)
+            seen = next((b for b in cell.flip.look() if b.id == box_id), None)
+            if seen is None:
+                return SkillResult(False, "dropped", 0.0, "받침에서 벗어났다"), spare, None
+            name = cell.sorter.destination(box_id)
+            found = None if name is None else cell.pallets.next_slot(name)
+            if found is not None:
+                slot, destination, note = found, name, f"flip:{record.rolls}"
+                if name == DEFECT:
+                    record.defect_seen = record.defect_seen or "plate"
+                else:
+                    record.read_by = record.read_by or "plate"
+                break
+            if seen.barcode_face == BarcodeFace.TOP:
+                note = "unreadable"  # 바코드가 위로 올라왔는데도 읽히지 않는다. 훼손된 것이다
+                break
+            while index < len(steps) and not cell.flipper.can_roll(seen, steps[index]):
+                # 이 방법으로는 굴릴 수 없다. 아직 박스를 돌리기 전이면 돌려서 굴리는 차례로 건너뛰고, 아니면 그만둔다
+                index = after if index < after else len(steps)
+            if index >= len(steps) or fails >= 2:
+                break
+            slow_down("flip", params.flip_belt_ratio)
+            outcome = cell.flipper.roll(seen, steps[index])
+            log("roll", box=box_id, switch=steps[index], status=outcome.status, detail=outcome.detail, duration=round(outcome.duration, 3))
+            if outcome.status == "rolled":
+                record.rolls += 1
+                index += 1
+            else:
+                fails += 1
+        record.destination = destination
+        outcome = cell.flipper.take(seen, slot.target)
+        return SkillResult(outcome.success, outcome.status, outcome.duration, note if outcome.status == "placed" else outcome.detail, outcome.extra_ids), slot, destination
+
+    def settle_pick(box_id: int, record: LineRecord, outcome: SkillResult, slot, destination: str | None, how: str) -> None:
+        """집어서 놓는 동작이 끝난 뒤의 기록과 판정."""
+        record.last_status = outcome.status
+        record.finished_at = round(clock.now() - started, 3)
+        if memory is not None:
+            memory.forget((box_id, *outcome.extra_ids))  # 집었거나 건드린 박스는 자리가 바뀌었다
+        log(
+            "pick", box=box_id, destination=destination, slot=slot.index, status=outcome.status, detail=outcome.detail,
+            duration=round(outcome.duration, 3), shown=how == "show", how=how,
+        )
+        if outcome.status == "placed":
+            judgement = cell.pallets.judge(box_id, slot)
+            cell.pallets.commit(slot, box_id)
+            record.slot = slot.index
+            record.position_error = round(judgement.position_error, 5)
+            record.yaw_error = round(judgement.yaw_error, 5)
+            if destination is None:
+                record.outcome = UNREAD  # 예외 받침에 놓았다. 사람이 처리한다
+            else:
+                record.outcome = PLACED if judgement.success else MISPLACED
+            log("judge", box=box_id, success=judgement.success, detail=judgement.detail, unread=destination is None)
 
     while True:
         if clock.now() - started > params.time_limit:
@@ -237,14 +349,31 @@ def run_line(
             break
         loop_started = clock.now()
         slow_from = loop_started  # 이번 바퀴에서 벨트가 느리게 돈 시간을 세기 시작하는 시각
+        if plate_left is not None:
+            # 받침에 남겨 둔 박스가 있다. 한 번 더 해 본다. 그래도 안 되면 받침을 더 쓰지 않는다(사람이 치워야 한다).
+            record, spare = result.records[plate_left], cell.pallets.next_slot(EXCEPTION)
+            if spare is not None and record.attempts < params.max_attempts and any(b.id == plate_left for b in cell.flip.look()):
+                record.attempts += 1
+                outcome, slot, destination = flip_until_read(plate_left, record, spare)
+                record.show_detail = outcome.detail if outcome.status == "placed" else record.show_detail
+                settle_pick(plate_left, record, outcome, slot, destination, "flip")
+            if any(b.id == plate_left for b in cell.flip.look()):
+                plate_blocked = True
+                log("plate_blocked", box=plate_left)
+            plate_left = None
+            if slow:
+                result.slow_time += clock.now() - slow_from
+            continue
         obs = look()
         if params.slow_ratio is not None:
             done = {b.id for b in obs.boxes if given_up(b.id)}
             want = congested(obs, done, params.work_window, count_zone)
-            if want != slow:
-                slow = want
-                cell.belt.set_speed_ratio(params.slow_ratio if slow else 1.0)
-                log("belt", slow=slow)
+            target = params.slow_ratio if want else 1.0
+            if want != slow or ratio != target:  # 굴리는 동안 더 늦춰 둔 것도 여기서 되돌린다
+                if want != slow:
+                    log("belt", slow=want)
+                slow, ratio = want, target
+                cell.belt.set_speed_ratio(target)
                 cell.picker.wait(params.settle_wait)  # 박스가 새 속도를 따라간 뒤에 다시 본다
                 obs = look()
         velocity = cell.belt.velocity()
@@ -254,25 +383,43 @@ def run_line(
             elif box.reason != "occluded":  # 터널 안이나 카메라 밖은 세지 않는다
                 result.reasons.setdefault(box.id, set()).add(box.reason)
         # 1) 집을 수 있는 박스: 가장 하류의 것부터, 닿는 범위 안에서 집을 수 있는 첫 박스를 고른다.
-        pick = None  # (박스, 자리, 목적지, 집기 시작까지 남은 시간)
+        pick = None  # (박스, 자리, 목적지, 집기 시작까지 남은 시간, 하는 일: place·show·flip, 예외 받침의 자리)
         for box in downstream_first([b for b in obs.boxes if b.graspable], velocity):
             record = result.records.get(box.id)
             if record is not None and (record.outcome in (PLACED, MISPLACED, UNREAD) or record.attempts >= params.max_attempts):
                 continue
             destination = cell.sorter.destination(box.id)
-            if destination is None and hand_scan:
-                # 아직 바코드를 읽지 못했다. 바코드가 위를 향한 박스는 상단 카메라가 읽을 때까지 둔다(가린 박스를 치우면 읽힌다).
+            if destination is None and reads:
+                # 아직 바코드를 읽지 못했다. 가려진 박스는 상단 카메라가 읽을 때까지 둔다(가린 박스를 치우면 읽힌다).
                 # 옆이나 아래를 향한 박스는 집어서 판독 자리에 들어 보인다. 읽히지 않으면 예외 받침에 놓는다.
+                # 바코드가 위로 다 보이는데도 읽히지 않는 박스는 바코드가 훼손된 것이다. 들어 보일 것 없이 예외 받침에 놓는다.
+                if box.barcode_face == BarcodeFace.TOP:
+                    since = unread_top.get(box.id)
+                    if since is None or obs.stamp - since < params.unreadable_wait or sightings.get(box.id, 0) < UNREADABLE_SIGHTINGS:
+                        continue
+                    spare = cell.pallets.next_slot(EXCEPTION)
+                    delay = None if spare is None else cell.picker.pick_delay(box, obs.stamp, velocity, spare.target)
+                    if delay is None:
+                        result.skipped[box.id] = result.skipped.get(box.id, 0) + 1
+                        continue
+                    pick = (box, spare, None, delay, "place", spare)
+                    break
                 if box.barcode_face not in HIDDEN_FACES or sightings.get(box.id, 0) < CONFIRM_SIGHTINGS:
                     continue
                 spare = cell.pallets.next_slot(EXCEPTION)
                 if spare is None:
                     continue
-                delay = cell.picker.show_delay(box, obs.stamp, velocity, cell.station)
+                if not flipping:
+                    how, delay = "show", cell.picker.show_delay(box, obs.stamp, velocity, cell.station)
+                elif plate_blocked or not cell.flipper.can_flip(box):
+                    # 받침에서 굴릴 수 없는 박스다(집을 면이 그리퍼보다 넓다). 읽을 방법이 없으니 바로 예외 받침에 놓는다
+                    how, delay = "place", cell.picker.pick_delay(box, obs.stamp, velocity, spare.target)
+                else:
+                    how, delay = "flip", cell.picker.pick_delay(box, obs.stamp, velocity, cell.flipper.landing(box))
                 if delay is None:
                     result.skipped[box.id] = result.skipped.get(box.id, 0) + 1
                     continue
-                pick = (box, spare, None, delay)
+                pick = (box, spare, None, delay, how, spare)
                 break
             slot = None if destination is None else cell.pallets.next_slot(destination)
             if slot is None:
@@ -280,11 +427,18 @@ def run_line(
                     result.records[box.id] = LineRecord(box.id, destination, NO_DESTINATION)
                     log("skip", box=box.id, reason=NO_DESTINATION)
                 continue
+            if hand_scan and params.inspect_all and destination != DEFECT:
+                # 목적지는 알지만, 아직 보지 못한 면의 파손을 보려고 판독 자리에 들어 보인다. 그럴 시간이 없으면 바로 놓는다.
+                spare = cell.pallets.next_slot(EXCEPTION)
+                delay = None if spare is None else cell.picker.show_delay(box, obs.stamp, velocity, cell.station)
+                if delay is not None:
+                    pick = (box, slot, destination, delay, "show", spare)
+                    break
             delay = cell.picker.pick_delay(box, obs.stamp, velocity, slot.target)
             if delay is None:
                 result.skipped[box.id] = result.skipped.get(box.id, 0) + 1
                 continue
-            pick = (box, slot, destination, delay)
+            pick = (box, slot, destination, delay, "place", None)
             break
 
         # 2) 집을 수 없는 박스를 미는 것은 확실하지 않은 일이다. 지금 집을 것이 없거나, 집을 박스가 오기까지
@@ -325,63 +479,66 @@ def run_line(
             if memory is not None:
                 memory.forget(cluster)  # 밀린 박스들은 자리가 바뀌었다
         elif pick is not None:
-            box, slot, destination, _ = pick
+            box, slot, destination, _, how, spare = pick
+            shown = how == "show"
             record = result.records.get(box.id)
             if record is None:
                 record = result.records[box.id] = LineRecord(box.id, destination)
             record.attempts += 1
             record.started_at = round(clock.now() - started, 3)
-            shown = destination is None  # 목적지를 모른 채 집는다: 판독 자리에 들어 보이고, 읽힌 목적지에 놓는다
+            record.destination = destination
+            if destination == DEFECT:
+                record.defect_seen = record.defect_seen or "belt"
+            elif destination is not None and reads:
+                record.read_by = record.read_by or "belt"
             if shown:
+                # 판독 자리에 들어 보인다. 목적지를 모르는 박스는 읽으려고, 아는 박스는 모든 면의 파손을 보려고 보인다.
+                # 자세마다 카메라가 본 뒤의 목적지를 다시 묻는다(읽혔으면 팔레트, 파손이 보였으면 불량 받침).
+                unknown = destination is None
                 found: dict = {}
 
                 def read(box_id: int = box.id, found: dict = found):
-                    nonlocal slow, slow_from
-                    if not cell.scanner.read(box_id):
-                        # 한 번에 읽히지 않았다. 자세를 바꾸거나 다시 잡느라 팔이 오래 비운다. 그동안 뒤따르는 박스가
-                        # 일하는 구간을 지나가 버리지 않게 벨트를 늦춘다. 동작이 끝나면 혼잡 판단이 다시 정한다.
-                        if params.slow_ratio is not None and not slow:
-                            if memory is not None:
-                                memory.advance(clock.now(), cell.belt.velocity())
-                            slow, slow_from = True, clock.now()
-                            cell.belt.set_speed_ratio(params.slow_ratio)
-                            log("belt", slow=True, why="show")
-                        return None
+                    cell.scanner.read(box_id)
                     name = cell.sorter.destination(box_id)
-                    read_slot = None if name is None else cell.pallets.next_slot(name)
+                    if name is None:
+                        slow_down("show")  # 한 번에 읽히지 않았다. 자세를 바꾸거나 다시 잡느라 팔이 오래 비운다
+                        return None
+                    read_slot = cell.pallets.next_slot(name)
                     if read_slot is None:
                         return None
                     found["slot"], found["destination"] = read_slot, name
                     return read_slot.target
 
-                outcome = cell.picker.pick_show_place(box, obs.stamp, velocity, cell.station, read, slot.target, regrasp=True)
+                outcome = cell.picker.pick_show_place(
+                    box, obs.stamp, velocity, cell.station, read, spare.target, regrasp=unknown, show_all=params.inspect_all
+                )
+                record.shown = True
                 if found:
                     slot, destination = found["slot"], found["destination"]
-                    record.destination, record.read_by = destination, "hand"
+                    if destination == DEFECT:
+                        record.defect_seen = record.defect_seen or "hand"
+                    elif unknown:
+                        record.read_by = "hand"
+                    record.destination = destination
+                elif not unknown:
+                    slot = spare  # 목적지를 알던 박스인데 놓을 자리를 다시 받지 못했다(일어나지 않아야 한다). 예외 받침에 놓였다
+                    destination = None
                 record.show_detail = outcome.detail if outcome.status == "placed" else record.show_detail
+            elif how == "flip":
+                # 뒤집기 받침에 놓고, 읽힐 때까지 굴린 뒤, 읽힌 목적지에 놓는다.
+                outcome = cell.picker.pick_moving(box, obs.stamp, velocity, cell.flipper.landing(box))
+                if outcome.status == "placed":
+                    log("to_plate", box=box.id, duration=round(outcome.duration, 3))
+                    outcome, slot, destination = flip_until_read(box.id, record, spare)
+                    record.show_detail = outcome.detail if outcome.status == "placed" else record.show_detail
+                    if outcome.status not in ("placed", "dropped"):
+                        plate_left = box.id  # 받침에서 집지 못했다. 박스가 받침에 남아 있다
             else:
                 outcome = cell.picker.pick_moving(box, obs.stamp, velocity, slot.target)
-                if hand_scan:
-                    record.read_by = record.read_by or "belt"
-            record.last_status = outcome.status
-            record.finished_at = round(clock.now() - started, 3)
-            if memory is not None:
-                memory.forget((box.id, *outcome.extra_ids))  # 집었거나 건드린 박스는 자리가 바뀌었다
-            log(
-                "pick", box=box.id, destination=destination, slot=slot.index, status=outcome.status, detail=outcome.detail,
-                duration=round(outcome.duration, 3), shown=shown,
-            )
-            if outcome.status == "placed":
-                judgement = cell.pallets.judge(box.id, slot)
-                cell.pallets.commit(slot, box.id)
-                record.slot = slot.index
-                record.position_error = round(judgement.position_error, 5)
-                record.yaw_error = round(judgement.yaw_error, 5)
                 if destination is None:
-                    record.outcome = UNREAD  # 예외 받침에 놓았다. 사람이 처리한다
-                else:
-                    record.outcome = PLACED if judgement.success else MISPLACED
-                log("judge", box=box.id, success=judgement.success, detail=judgement.detail, unread=destination is None)
+                    # 바로 예외 받침에 놓았다: 바코드가 위로 보이는데 읽히지 않거나, 받침에서 굴릴 수 없는 박스다
+                    record.show_detail = "unreadable" if box.barcode_face == BarcodeFace.TOP else "cannot_flip"
+            settle_pick(box.id, record, outcome, slot, destination, how)
         else:
             acted = False
         if not acted:
@@ -407,9 +564,12 @@ def summarize(result: LineResult, fed: dict[int, float], fell: dict[int, float])
       misplaced         놓았지만 자리에서 벗어난 박스
       missed            한 번도 집으려 하지 못하고 벨트 끝으로 나간 박스
       lost              집으려 했지만 끝내 놓지 못한 박스 (떨어뜨렸거나, 집기에 실패한 뒤 벨트 끝으로 나갔다)
-      unread            집어서 판독 자리에 들어 보였지만 읽지 못해 예외 받침에 놓은 박스
+      unread            끝내 바코드를 읽지 못해 예외 받침에 놓은 박스 (들어 보여도 읽히지 않았거나, 위로 보이는데도 읽히지 않았다)
+      to_defect         파손을 찾아 불량 받침에 놓은 박스 (placed와 misplaced에 들어 있다)
       read_on_belt      벨트 위에서 읽혀 바로 놓은 박스 (놓기를 마친 것만. 읽기를 따지지 않으면 0)
       read_in_hand      집어서 들어 보여 읽힌 뒤 놓은 박스 (놓기를 마친 것만)
+      read_on_plate     뒤집기 받침에서 굴려서 읽힌 뒤 놓은 박스 (놓기를 마친 것만)
+      rolls             뒤집기 받침에서 굴린 횟수
       unaccounted       위의 어디에도 들지 않는 박스 (끝났을 때 아직 벨트 위에 있었거나 행방을 모른다). 0이어야 정상이다
       throughput_per_hour   바르게 놓은 수를 걸린 시간으로 나눠 한 시간으로 환산한 값. 들어오는 양보다 클 수 없다
       cycle_time        집기 시작부터 놓고 대기 자세로 돌아올 때까지의 평균 시간(성공한 것만)
@@ -439,6 +599,9 @@ def summarize(result: LineResult, fed: dict[int, float], fell: dict[int, float])
         "unread": result.count(UNREAD),
         "read_on_belt": sum(r.read_by == "belt" for r in sorted_out),
         "read_in_hand": sum(r.read_by == "hand" for r in sorted_out),
+        "read_on_plate": sum(r.read_by == "plate" for r in sorted_out),
+        "rolls": sum(r.rolls for r in records.values()),
+        "to_defect": sum(r.destination == DEFECT for r in sorted_out),
         "unaccounted": len(fed) - len(done) - len(missed) - len(lost),
         "pick_attempts": attempts,
         "pick_failures": attempts - len(done),

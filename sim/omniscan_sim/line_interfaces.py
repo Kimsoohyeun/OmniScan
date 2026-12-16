@@ -31,17 +31,19 @@ class Belt(ABC):
 
 
 EXCEPTION = "exception"  # 끝내 읽지 못한 박스를 두는 자리의 이름. `PalletStation.next_slot`에 목적지처럼 준다
+DEFECT = "defect"  # 겉면이 파손된 박스(불량품)를 두는 자리의 이름. `Sorter.destination`이 목적지 대신 이 이름을 준다
 
 
 class Sorter(ABC):
     """박스의 목적지를 알려 준다. 바코드를 읽어야 안다.
 
     벨트 위의 박스는 상단 판독 카메라에 바코드 면이 보일 때 읽힌다. 그 전에는 None이다.
+    카메라에 보인 면에서 파손이 발견된 박스는 바코드를 읽었든 아니든 `DEFECT`다.
     """
 
     @abstractmethod
     def destination(self, box_id: int) -> str | None:
-        """목적지 이름. 아직 읽지 못했으면 None."""
+        """목적지 이름. 파손이 발견됐으면 `DEFECT`. 아직 읽지 못했으면 None."""
 
 
 class HandScanner(ABC):
@@ -49,7 +51,10 @@ class HandScanner(ABC):
 
     @abstractmethod
     def read(self, box_id: int) -> bool:
-        """지금 그 박스의 바코드가 어느 카메라에든 읽히는가. 읽히면 그때부터 `Sorter.destination`이 목적지를 안다."""
+        """지금 그 박스의 바코드가 어느 카메라에든 읽히는가. 읽히면 그때부터 `Sorter.destination`이 목적지를 안다.
+
+        이 카메라들에 파손이 보이면 그것도 이때 적는다(읽히지 않았어도 `Sorter.destination`이 `DEFECT`를 준다).
+        """
 
 
 @dataclass(frozen=True)
@@ -59,6 +64,50 @@ class ShowStation:
     center: tuple[float, float]  # 박스의 중심을 두는 자리
     yaws: tuple[float, ...]  # 보이는 자세: 집는 방향의 방향각(rad). 차례로 해 본다
     dwell: float  # 한 자세에서 읽기를 기다리는 시간(초)
+
+
+class FlipStation(ABC):
+    """뒤집기 받침을 보는 눈(상단 카메라). 받침은 벨트 옆의 경사판이고, 팔이 그 위에서 박스를 굴려 다른 면을 위로 올린다."""
+
+    @abstractmethod
+    def look(self) -> tuple[BoxObservation, ...]:
+        """받침 위에 놓인 박스들. 바코드 면이 위로 보이면 그때 읽힌다(그때부터 `Sorter.destination`이 목적지를 안다).
+
+        위를 향한 면에 파손이 보이면 그것도 이때 적는다. 팔이 받침을 가리지 않을 때 부른다.
+        """
+
+
+class Flipper(ABC):
+    """뒤집기 받침 위의 박스를 굴려 다른 면이 위로 오게 하는 기술.
+
+    박스의 마주 보는 두 면을 집고, 그 두 면을 잇는 축 둘레로 박스를 팔 쪽으로 한 번(90°) 굴린다.
+    팔에서 먼 쪽의 옆면이 위로 온다.
+    """
+
+    @abstractmethod
+    def can_flip(self, box: BoxObservation) -> bool:
+        """이 박스를 받침에서 굴릴 방법이 하나라도 있는가(치수로만 본다). 없으면 받침에 올릴 것 없이 예외로 처리한다."""
+
+    @abstractmethod
+    def landing(self, box: BoxObservation) -> PlaceTarget:
+        """벨트에서 집은 그 박스를 받침에 처음 놓을 자리."""
+
+    @abstractmethod
+    def can_roll(self, box: BoxObservation, switch: bool = False) -> bool:
+        """받침 위의 그 박스를 굴릴 수 있는가. `switch`의 뜻은 `roll`과 같다."""
+
+    @abstractmethod
+    def roll(self, box: BoxObservation, switch: bool = False) -> SkillResult:
+        """받침 위의 박스를 한 번 굴린다. `box`는 `FlipStation.look`이 준 것이다.
+
+        `switch`가 거짓이면 벨트와 나란한 쪽의 두 면을 집고 굴린다(거듭하면 같은 축으로 계속 굴러 네 면이 차례로 위로 온다).
+        참이면 다른 두 면을 집고, 박스를 수직축 둘레로 90° 돌린 뒤 굴린다(지금까지 집고 있던 두 면 가운데 하나가 위로 온다).
+        결과 status: rolled(굴리는 동작을 마쳤다. 면이 바뀌었는지는 다시 봐야 안다), unreachable, grasp_failed
+        """
+
+    @abstractmethod
+    def take(self, box: BoxObservation, target: PlaceTarget) -> SkillResult:
+        """받침 위의 박스를 집어 `target`에 놓는다. 결과 status는 `Picker.pick_and_place`의 것과 같다."""
 
 
 @dataclass(frozen=True)
@@ -117,11 +166,14 @@ class MovingPicker(ABC):
         read: Callable[[], PlaceTarget | None],
         fallback: PlaceTarget,
         regrasp: bool = False,
+        show_all: bool = False,
     ) -> SkillResult:
         """바코드가 위에서 읽히지 않는 박스를 집어 판독 자리에 들어 보이고, 읽힌 목적지에 놓는다.
 
-        자세마다 `read`를 부른다. `read`는 읽혔으면 놓을 자리를, 아니면 None을 돌려준다. 끝내 읽히지 않으면 `fallback`에 놓는다.
+        자세마다 `read`를 부른다. `read`는 놓을 자리를 알면 그 자리를, 아니면 None을 돌려준다. 끝내 모르면 `fallback`에 놓는다.
         `regrasp`가 참이면 그 전에 `fallback`에 잠깐 내려놓고 다른 방향으로 다시 잡아 한 번 더 보인다(손가락이 가린 면을 보이려는 것).
+        `show_all`이 참이면 놓을 자리를 안 뒤에도 남은 자세를 모두 보이고, 마지막에 `read`가 준 자리에 놓는다
+        (모든 면의 파손을 보려는 것. 보는 동안 놓을 자리가 불량 받침으로 바뀔 수 있다).
         결과 status는 `pick_moving`의 것과 같다. detail에 읽힌 때(`read:<자세 번호>`, `read:regrasp:<자세 번호>`)나 `unread`를 적는다.
         """
         return SkillResult(False, "unsupported", 0.0, "들어 보이는 동작이 없다")
@@ -159,3 +211,5 @@ class LineCell:
     pusher: MovingPusher | None = None
     scanner: HandScanner | None = None  # 집은 박스를 들어 보이는 판독 카메라. 없으면 위에서 읽히지 않는 박스를 건드리지 않는다
     station: ShowStation | None = None
+    flip: FlipStation | None = None  # 뒤집기 받침. 있으면(`flipper`와 함께) 위에서 읽히지 않는 박스를 받침에서 굴려 읽는다
+    flipper: Flipper | None = None

@@ -21,21 +21,23 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from .config import Config
+from .conveyor_flip import FlippingPicker
 from .conveyor_pick import TrackingPicker, TrackingPusher
 from .geometry import quat_to_mat, rects_overlap, support_extent
 from .ik import angle_diff
-from .interfaces import BarcodeFace, GraspMonitor, Observation, Perception, PlacementJudgement, PlaceTarget
-from .line_interfaces import EXCEPTION, Belt, HandScanner, LineCell, PalletSlot, PalletStation, ShowStation, Sorter
+from .interfaces import BarcodeFace, BoxObservation, GraspMonitor, HeightMap, Observation, Perception, PlacementJudgement, PlaceTarget
+from .line_interfaces import DEFECT, EXCEPTION, Belt, FlipStation, HandScanner, LineCell, PalletSlot, PalletStation, ShowStation, Sorter
 from .perception_gt import GroundTruthPerception
 from .perception_noise import ErrorParams, NoisyPerception
-from .scene import BARCODE_AXES, BoxSpec, box_at, conveyor_spawn_x, conveyor_tunnel_x, scan_camera_name
-from .sim_backend import SimGraspMonitor, SimWorld
+from .scene import BARCODE_AXES, BoxSpec, box_at, conveyor_spawn_x, conveyor_tunnel_x, flip_plate, scan_camera_name
+from .sim_backend import HIDDEN_GROUP, SimGraspMonitor, SimWorld
 from .sim_workcell import make_driver, shared_gripper
 
 FALL_Z = -0.012  # 박스 중심이 이보다 낮으면 벨트나 팔레트에서 떨어진 것이다
 END_MARGIN = 0.012  # 박스 중심이 벨트 끝을 이만큼 넘으면 끝으로 나간 것이다
 CARRY_Z = 0.075  # 그리퍼가 들고 옮기는 박스의 중심은 이보다 높다. 벨트 위에 겹쳐 놓인 박스의 중심은 이보다 낮다
 STRAY_TIME = 8.0  # 벨트 옆으로 나간 박스가 이 시간 넘게 그대로면 잃은 것으로 센다
+PLATE_TIME = 240.0  # 뒤집기 받침 위에서는 굴리는 동안 머문다. 이 시간 넘게 그대로면 잃은 것으로 센다
 
 
 @dataclass(frozen=True)
@@ -48,6 +50,7 @@ class FeedItem:
     on_top: bool = False  # 앞 박스 위에 겹쳐 떨어진다(앞 박스가 아직 터널 안에 있을 때)
     offset: tuple[float, float] = (0.0, 0.0)  # 겹쳐 떨어질 때 아래 박스 중심에서 벗어나는 거리
     kind: str = ""  # 박스 종류의 이름(`conveyor.box_types`에서 뽑았을 때). 기록용
+    defect: str = ""  # 불량의 종류: 빈 값(정상), item(겉면 파손), barcode(바코드 훼손. 읽히지 않는다)
 
 
 @dataclass(frozen=True)
@@ -83,6 +86,8 @@ BARCODE_FACES = {
 
 
 UNREAD_COLOR = [0.93, 0.93, 0.93]  # 아직 읽히지 않은 바코드 판의 색(화면 표시용)
+DAMAGED_BARCODE_COLOR = [0.42, 0.40, 0.38]  # 훼손돼 읽히지 않는 바코드 판의 색(화면 표시용)
+DAMAGE_FACES = tuple(BARCODE_AXES)  # 파손 자국이 있을 수 있는 면(여섯 면 모두)
 
 
 def barcode_toward(face: str, on_side: bool) -> str:
@@ -93,6 +98,25 @@ def barcode_toward(face: str, on_side: bool) -> str:
 def scan_enabled(cfg: Config) -> bool:
     """바코드 읽기를 따지는 설정인가."""
     return bool((cfg.conveyor.get("scan") or {}).get("enabled"))
+
+
+def defect_enabled(cfg: Config) -> bool:
+    """불량품(겉면 파손, 바코드 훼손)을 섞어 넣는 설정인가."""
+    return bool((cfg.conveyor.get("defect") or {}).get("enabled"))
+
+
+def draw_defect(rng: np.random.Generator, cfg: Config) -> tuple[str, str, tuple[int, int]]:
+    """박스 하나의 (불량의 종류, 파손 자국을 둘 면, 그 면의 모서리)를 뽑는다. 정상이어도 면과 모서리는 뽑는다(쓰지 않는다).
+
+    바코드 훼손은 바코드 읽기를 따지는 설정에서만 뜻이 있다. 따지지 않으면 정상으로 친다.
+    """
+    defect = cfg.conveyor.defect
+    draw = float(rng.random())
+    face = DAMAGE_FACES[int(rng.integers(0, len(DAMAGE_FACES)))]
+    corner = (1 if rng.random() < 0.5 else -1, 1 if rng.random() < 0.5 else -1)
+    item = float(defect.item_rate)
+    barcode = float(defect.barcode_rate) if scan_enabled(cfg) else 0.0
+    return ("item" if draw < item else "barcode" if draw < item + barcode else ""), face, corner
 
 
 def draw_barcode_face(rng: np.random.Generator, cfg: Config, on_side: bool) -> str:
@@ -160,6 +184,8 @@ def generate_stream(cfg: Config, seed: int, count: int | None = None) -> tuple[l
     rng = np.random.default_rng([9001, int(seed)])
     scan = scan_enabled(cfg)
     face_rng = np.random.default_rng([9006, int(seed)])  # 바코드 면은 따로 뽑는다. 읽기를 켜든 끄든 나머지 흐름은 같다
+    defects = defect_enabled(cfg)
+    defect_rng = np.random.default_rng([9007, int(seed)])  # 불량도 따로 뽑는다. 켜든 끄든 나머지 흐름은 같다
     types = line.get("box_types")
     if types:
         names = list(types)
@@ -182,13 +208,15 @@ def generate_stream(cfg: Config, seed: int, count: int | None = None) -> tuple[l
         if box_id > 0:
             when += arrival.gap
         pos, quat = resting_pose(size, conveyor_spawn_x(cfg), arrival.y, arrival.yaw, on_side)
+        defect, damage_face, damage_corner = draw_defect(defect_rng, cfg) if defects else ("", None, (1, 1))
         specs.append(BoxSpec(
             id=box_id, size=size, mass=mass, pos=pos, quat=quat,
             # 읽기를 따지지 않으면 놓였을 때 위를 향하는 면에 둔다. 따지면 여섯 면 가운데 하나다.
             barcode_face=draw_barcode_face(face_rng, cfg, on_side) if scan else ("side" if on_side else "top"),
             rgba=(*arrival.color, 1.0),
+            damage_face=damage_face, damage_corner=damage_corner,
         ))
-        feed.append(FeedItem(box_id, when, arrival.destination, arrival.on_top, arrival.offset, kind))
+        feed.append(FeedItem(box_id, when, arrival.destination, arrival.on_top, arrival.offset, kind, defect))
     return specs, feed
 
 
@@ -224,11 +252,19 @@ class SimConveyor(Belt, Sorter):
         self.is_placed = None  # 몸체가 팔레트에 놓인 것으로 기록됐는지 알려 주는 함수. `make_line`이 넣는다
         self.scan = scan_enabled(world.cfg)  # 바코드를 읽어야 목적지를 안다
         self.read_at: dict[int, tuple[float, str]] = {}  # 박스 번호 → (읽힌 시각, 읽힌 곳: belt 또는 hand:<카메라>)
+        self.defect = defect_enabled(world.cfg)  # 불량품이 섞여 들어온다
+        self.defects: dict[int, str] = {item.box_id: item.defect for item in self.feed if item.defect}  # 박스 번호 → 불량의 종류(정답)
+        self.defect_found: dict[int, tuple[float, str]] = {}  # 박스 번호 → (파손을 찾은 시각, 찾은 곳: belt 또는 hand:<카메라>)
+        self._defect_rng = np.random.default_rng([9008, int(endless_seed)]) if self.endless and self.defect else None
         self._off_since: dict[int, float] = {}
+        plate = flip_plate(world.cfg)  # 뒤집기 받침. 이 위의 박스는 팔이 굴리는 중이다
+        self.plate = None if plate is None else (plate[0], plate[1])
         # 몸체마다 놓이는 자세(바로, 옆으로)는 처음 정한 대로 둔다. 바코드 판이 위를 향하게 하려는 것이다.
         self._on_side = {i: abs(quat_to_mat(np.array(world.specs[i].quat))[2, 1]) > 0.5 for i in world.box_ids}
+        for geom in world.damage_geom.values():  # 파손 자국은 파손된 박스가 들어올 때만 보이게 한다
+            world.model.geom_group[geom] = HIDDEN_GROUP
         for item in self.feed:
-            self._label(item.box_id, item.destination)
+            self._label(item.box_id, item.destination, item.defect)
         for box_id in world.box_ids:  # 들어오기 전까지는 치워 둔다
             world.remove_box(box_id)
         world.step_hooks.append(self._hook)
@@ -249,12 +285,26 @@ class SimConveyor(Belt, Sorter):
         self.world.belt_speed = self._base_speed * float(np.clip(ratio, 0.05, 1.5))
 
     def destination(self, box_id: int) -> str | None:
+        if box_id in self.defect_found:
+            return DEFECT  # 겉면의 파손이 보였다. 바코드를 읽었든 아니든 불량 받침으로 간다
         if self.scan and box_id not in self.read_at:
             return None  # 아직 바코드를 읽지 못했다
         return self.destinations.get(box_id)
 
+    def mark_defect(self, box_id: int, where: str) -> None:
+        """그 박스의 겉면에서 파손을 찾았다고 적는다."""
+        if self.defects.get(box_id) == "item" and box_id not in self.defect_found:
+            self.defect_found[box_id] = (self.now(), where)
+
+    def expected(self, box_id: int) -> str | None:
+        """그 박스가 가야 할 곳(정답. 평가에만 쓴다): 겉면 파손은 불량 받침, 바코드 훼손은 예외 받침, 나머지는 목적지 팔레트."""
+        kind = self.defects.get(box_id, "")
+        return DEFECT if kind == "item" else EXCEPTION if kind == "barcode" else self.destinations.get(box_id)
+
     def mark_read(self, box_id: int, where: str) -> None:
-        """그 박스의 바코드가 읽혔다고 적는다. 모르는 번호(잘못 찾은 것)는 무시한다."""
+        """그 박스의 바코드가 읽혔다고 적는다. 모르는 번호(잘못 찾은 것)는 무시한다. 훼손된 바코드는 읽히지 않는다."""
+        if self.defects.get(box_id) == "barcode":
+            return
         if box_id in self.destinations and box_id not in self.read_at:
             self.read_at[box_id] = (self.now(), where)
             color = [float(v) for v in self.line.pallets[self.destinations[box_id]].color]
@@ -280,7 +330,14 @@ class SimConveyor(Belt, Sorter):
         if not off:
             self._off_since.pop(body, None)
             return False
-        return now - self._off_since.setdefault(body, now) > STRAY_TIME
+        return now - self._off_since.setdefault(body, now) > (PLATE_TIME if self.on_plate(pos) else STRAY_TIME)
+
+    def on_plate(self, pos) -> bool:
+        """박스 중심이 뒤집기 받침 위에 있는가(들려 있는 박스는 아니다)."""
+        if self.plate is None:
+            return False
+        (x_lo, x_hi), (y_lo, y_hi) = self.plate
+        return x_lo - 0.01 <= pos[0] <= x_hi + 0.01 and y_lo - 0.005 <= pos[1] <= y_hi + 0.01 and FALL_Z <= pos[2] < CARRY_Z
 
     def on_belt(self) -> list[int]:
         """벨트가 실어 가고 있는 박스. 끝에 걸쳐 아직 떨어지지 않은 박스도 든다."""
@@ -292,13 +349,19 @@ class SimConveyor(Belt, Sorter):
                 found.append(box_id)
         return found
 
-    def _label(self, body: int, destination: str) -> None:
+    def _label(self, body: int, destination: str, defect: str = "") -> None:
         """바코드 판을 목적지 색으로 칠한다. 화면에서 어디로 갈 박스인지 보이게 하려는 것이다.
 
         바코드를 읽어야 목적지를 아는 설정에서는 읽히기 전까지 흰색으로 둔다(`mark_read`가 칠한다).
+        훼손된 바코드는 어둡게 칠하고, 겉면이 파손된 박스는 파손 자국을 보이게 한다.
         """
         color = UNREAD_COLOR if self.scan else [float(v) for v in self.line.pallets[destination].color]
+        if defect == "barcode":
+            color = DAMAGED_BARCODE_COLOR
         self.world.model.geom_rgba[self.world.barcode_geom[body], :3] = color
+        mark = self.world.damage_geom.get(body)
+        if mark is not None:
+            self.world.model.geom_group[mark] = 0 if defect == "item" else HIDDEN_GROUP
 
     def _spawn_clear(self, body: int, pos, quat) -> bool:
         """그 자세로 놓아도 벨트 위의 다른 박스와 겹치지 않는가."""
@@ -413,7 +476,10 @@ class SimConveyor(Belt, Sorter):
         self.body_of[serial], self.serial_of[body] = body, serial
         self.destinations[serial] = arrival.destination
         world.model.geom_rgba[world.box_geom[body], :3] = arrival.color
-        self._label(body, arrival.destination)
+        defect = draw_defect(self._defect_rng, world.cfg)[0] if self._defect_rng is not None else ""
+        if defect:
+            self.defects[serial] = defect
+        self._label(body, arrival.destination, defect)
         self.fed_at[serial] = now
         if self._stack_base is not None:
             self.stacked_on[serial] = self._stack_base
@@ -440,15 +506,67 @@ class SerialPerception(Perception):
         return replace(obs, boxes=tuple(replace(box, id=serial_of[box.id]) for box in obs.boxes))
 
 
+def patch_view(world: SimWorld, body: int, geom: int, face: str, center, camera: str, camera_pos, min_cos: float, min_pixels: int) -> tuple[float, float]:
+    """박스의 한 면에 붙은 판(바코드 판, 파손 자국)이 그 카메라에 보이는 비율과, 그 면이 카메라를 마주 보는 정도.
+
+    보이는 비율은 판이 보이는 픽셀 수를 그 박스만 있을 때의 픽셀 수로 나눈 값이다(다른 것이 가린 만큼 준다).
+    마주 보는 정도는 면의 법선과 카메라 쪽 방향의 cos다. 비스듬히 보거나, 너무 작게 보이거나, 영상 가장자리에 걸려 잘리면 0이다.
+    """
+    normal = world.box_rot(body) @ np.array(BARCODE_AXES[face])
+    toward = np.asarray(camera_pos, dtype=float) - np.asarray(center, dtype=float)
+    facing = float(normal @ toward / np.linalg.norm(toward))
+    if facing < min_cos:
+        return 0.0, facing
+    alone = world.render_solo_geom_ids(camera, body) == geom
+    solo = int(alone.sum())
+    if solo < min_pixels or alone[0].any() or alone[-1].any() or alone[:, 0].any() or alone[:, -1].any():
+        return 0.0, facing
+    return int((world.render_geom_ids(camera) == geom).sum()) / solo, facing
+
+
+class DamageSpotter:
+    """카메라에 보인 면의 파손 자국을 찾는다(파손 검사의 흉내).
+
+    자국이 있는 면이 카메라를 마주 보고 자국이 정해진 비율 넘게 보이면 찾은 것으로 본다. 손가락이나 다른 박스가 가리면 못 찾는다.
+    판정의 오류(없는 파손을 찾거나, 보이는 파손을 놓치는 것)는 넣지 않았다.
+    """
+
+    def __init__(self, world: SimWorld, conveyor: SimConveyor, defect: Config):
+        self.world, self.conveyor = world, conveyor
+        self.min_visible = float(defect.min_visible)
+        self.min_cos = math.cos(math.radians(float(defect.max_angle)))
+        self.min_pixels = int(defect.min_pixels)
+
+    def look(self, box_id: int, camera: str, camera_pos, where: str) -> bool:
+        """그 카메라로 박스를 본다. 파손을 찾았으면(전에 찾은 것 포함) 참."""
+        conveyor, world = self.conveyor, self.world
+        if box_id in conveyor.defect_found:
+            return True
+        if conveyor.defects.get(box_id) != "item":
+            return False
+        body = conveyor.body_of[box_id]
+        geom = world.damage_geom.get(body)
+        if geom is None or body in world.removed:
+            return False
+        ratio, _ = patch_view(
+            world, body, geom, world.specs[body].damage_face, world.data.geom_xpos[geom], camera, camera_pos, self.min_cos, self.min_pixels
+        )
+        if ratio >= self.min_visible:
+            conveyor.mark_defect(box_id, where)
+            return True
+        return False
+
+
 class ScanningPerception(Perception):
     """상단 판독 카메라의 흉내: 인지 결과에서 바코드 면이 위로 보이는 박스는 그때 읽힌 것으로 적는다.
 
     "위로 보인다"는 인지가 판단한 것이다(바코드 면이 위를 향하고, 판이 정해진 비율 넘게 보인다).
     박스를 못 찾은 장면에서는 읽히지 않는다. 디코딩이 실패하는 경우는 넣지 않았다.
+    `spotter`를 주면 같은 카메라로 위를 향한 면의 파손도 찾는다.
     """
 
-    def __init__(self, inner: Perception, conveyor: SimConveyor):
-        self.inner, self.conveyor = inner, conveyor
+    def __init__(self, inner: Perception, conveyor: SimConveyor, spotter: DamageSpotter | None = None):
+        self.inner, self.conveyor, self.spotter = inner, conveyor, spotter
 
     @property
     def counts(self) -> dict:
@@ -457,9 +575,12 @@ class ScanningPerception(Perception):
 
     def observe(self) -> Observation:
         obs = self.inner.observe()
+        camera = self.conveyor.world.camera
         for box in obs.boxes:
-            if box.barcode_face == BarcodeFace.TOP:
+            if self.conveyor.scan and box.barcode_face == BarcodeFace.TOP:
                 self.conveyor.mark_read(box.id, "belt")
+            if self.spotter is not None and box.id in self.conveyor.defects:
+                self.spotter.look(box.id, camera.name, camera.position, "belt")
         return obs
 
 
@@ -472,8 +593,8 @@ class SimHandScanner(HandScanner):
 
     MIN_PIXELS = 200  # 판이 이보다 작게 보이면 읽지 못한다
 
-    def __init__(self, world: SimWorld, conveyor: SimConveyor, station: Config):
-        self.world, self.conveyor = world, conveyor
+    def __init__(self, world: SimWorld, conveyor: SimConveyor, station: Config, spotter: DamageSpotter | None = None):
+        self.world, self.conveyor, self.spotter = world, conveyor, spotter
         self.min_visible = float(station.min_visible)
         self.min_cos = math.cos(math.radians(float(station.max_angle)))
         self.cameras = {name: np.array([float(v) for v in cam.position]) for name, cam in station.cameras.items()}
@@ -482,34 +603,67 @@ class SimHandScanner(HandScanner):
     def visible(self, body: int, camera: str) -> tuple[float, float]:
         """그 카메라에 바코드 판이 보이는 비율과, 판이 카메라를 마주 보는 정도(법선과 카메라 쪽 방향의 cos)."""
         world = self.world
-        normal = world.box_rot(body) @ np.array(BARCODE_AXES[world.specs[body].barcode_face])
-        axis = int(np.argmax(np.abs(BARCODE_AXES[world.specs[body].barcode_face])))
+        face = world.specs[body].barcode_face
+        normal = world.box_rot(body) @ np.array(BARCODE_AXES[face])
+        axis = int(np.argmax(np.abs(BARCODE_AXES[face])))
         center = world.box_pos(body) + normal * world.specs[body].size[axis] / 2.0
-        toward = self.cameras[camera] - center
-        facing = float(normal @ toward / np.linalg.norm(toward))
-        if facing < self.min_cos:
-            return 0.0, facing
-        name = scan_camera_name(camera)
-        plate = world.barcode_geom[body]
-        alone = world.render_solo_geom_ids(name, body) == plate
-        solo = int(alone.sum())
-        if solo < self.MIN_PIXELS or alone[0].any() or alone[-1].any() or alone[:, 0].any() or alone[:, -1].any():
-            return 0.0, facing  # 너무 작게 보이거나, 영상 가장자리에 걸려 일부가 잘렸다
-        return int((world.render_geom_ids(name) == plate).sum()) / solo, facing
+        return patch_view(
+            world, body, world.barcode_geom[body], face, center, scan_camera_name(camera), self.cameras[camera], self.min_cos, self.MIN_PIXELS
+        )
 
     def read(self, box_id: int) -> bool:
-        if box_id in self.conveyor.read_at:
-            return True
         body = self.conveyor.body_of.get(box_id)
         if body is None or box_id not in self.conveyor.destinations:
             return False
+        if self.spotter is not None and box_id in self.conveyor.defects:  # 같은 카메라들로 보이는 면의 파손도 찾는다
+            for camera, position in self.cameras.items():
+                if self.spotter.look(box_id, scan_camera_name(camera), position, f"hand:{camera}"):
+                    break
+        if box_id in self.conveyor.read_at:
+            return True
         for camera in self.cameras:
             ratio, facing = self.visible(body, camera)
             self.checks.append({"box": box_id, "camera": camera, "visible": round(ratio, 3), "facing": round(facing, 3)})
             if ratio >= self.min_visible:
                 self.conveyor.mark_read(box_id, f"hand:{camera}")
-                return True
+                if box_id in self.conveyor.read_at:  # 훼손된 바코드는 보여도 읽히지 않는다
+                    return True
         return False
+
+
+class SimFlipStation(FlipStation):
+    """뒤집기 받침을 보는 상단 카메라. 받침 위의 박스를 정답 자세로 알려 주고, 바코드 면이 위로 보이면 읽힌 것으로 적는다.
+
+    벨트 위의 인지(`GroundTruthPerception`)와 같은 기준을 쓴다(바코드 면이 위를 향하고 판이 정해진 비율 넘게 보인다).
+    인지 오차(`conveyor.perception_error`)는 받침 위의 박스에는 씌우지 않는다.
+    """
+
+    def __init__(self, world: SimWorld, conveyor: SimConveyor, spotter: "DamageSpotter | None" = None):
+        self.world, self.conveyor, self.spotter = world, conveyor, spotter
+        self._describe = GroundTruthPerception(world)._describe
+        self._nothing = HeightMap(points=np.zeros((0, 3)), owner=np.zeros(0, dtype=int))
+
+    def look(self) -> tuple[BoxObservation, ...]:
+        world, conveyor = self.world, self.conveyor
+        camera = world.camera
+        frame, geom_ids = camera.capture_with_geoms()
+        found = []
+        for body in world.active_boxes():
+            if not conveyor.on_plate(world.box_pos(body)):
+                continue
+            solo_ids = world.render_solo_geom_ids(camera.name, body)
+            solo = int((solo_ids >= 0).sum())
+            solo_barcode = int((solo_ids == world.barcode_geom[body]).sum())
+            occlusion = 1.0 - int((frame.segmentation == body).sum()) / solo if solo > 0 else 1.0
+            ratio = int((geom_ids == world.barcode_geom[body]).sum()) / solo_barcode if solo_barcode > 0 else 0.0
+            serial = conveyor.serial_of[body]
+            box = replace(self._describe(body, max(0.0, occlusion), ratio, False, self._nothing), id=serial)
+            if conveyor.scan and box.barcode_face == BarcodeFace.TOP:
+                conveyor.mark_read(serial, "plate")
+            if self.spotter is not None and serial in conveyor.defects:
+                self.spotter.look(serial, camera.name, camera.position, "plate")
+            found.append(box)
+        return tuple(found)
 
 
 class SerialGraspMonitor(GraspMonitor):
@@ -546,10 +700,14 @@ class SimPalletStation(PalletStation):
         pad = line.scan.get("exception") if scan_enabled(world.cfg) else None
         if pad:  # 끝내 읽지 못한 박스를 두는 자리. 다음에 쓸 때 사람이 치웠다고 본다
             self.slots[EXCEPTION] = [PalletSlot(EXCEPTION, 0, PlaceTarget((float(pad.center[0]), float(pad.center[1])), math.radians(float(pad.yaw))))]
+        tray = line.defect.get("tray") if defect_enabled(world.cfg) else None
+        if tray:  # 겉면이 파손된 박스를 두는 자리. 예외 받침처럼 다음에 쓸 때 사람이 치웠다고 본다
+            self.slots[DEFECT] = [PalletSlot(DEFECT, 0, PlaceTarget((float(tray.center[0]), float(tray.center[1])), math.radians(float(tray.yaw))))]
         self.filled: dict[str, dict[int, int]] = {name: {} for name in self.slots}  # 자리 번호 → 박스
-        self.shipped: dict[str, int] = {name: 0 for name in self.slots if name != EXCEPTION}  # 바꿔 나간 팔레트에 실린 박스 수
+        self.shipped: dict[str, int] = {name: 0 for name in self.slots if name not in (EXCEPTION, DEFECT)}  # 바꿔 나간 팔레트에 실린 박스 수
         self.exchanges = 0
         self.exceptions_cleared = 0  # 예외 받침에서 치운 박스 수
+        self.defects_cleared = 0  # 불량 받침에서 치운 박스 수
 
     def next_slot(self, destination: str) -> PalletSlot | None:
         slots = self.slots.get(destination)
@@ -562,6 +720,8 @@ class SimPalletStation(PalletStation):
                     self.world.remove_box(box_id)
             if destination == EXCEPTION:  # 예외 받침을 비우는 것은 팔레트 교체로 세지 않는다
                 self.exceptions_cleared += len(filled)
+            elif destination == DEFECT:
+                self.defects_cleared += len(filled)
             else:
                 self.shipped[destination] += len(filled)
                 self.exchanges += 1
@@ -616,22 +776,29 @@ def make_line(world: SimWorld, feed: list[FeedItem], endless_seed: int | None = 
     if errors is not None:
         types = [spec.size for spec in (world.cfg.conveyor.get("box_types") or {}).values()]
         perception = NoisyPerception(perception, errors, seed, types)
-    scanner, station = None, None
+    scanner, station, flip = None, None, None
+    flipping = flip_plate(world.cfg) is not None  # 위에서 읽히지 않는 박스를 뒤집기 받침에서 굴려 읽는다(판독 자리는 쓰지 않는다)
+    # 불량품이 섞여 들어오면 카메라에 보이는 면의 파손을 찾는다(벨트 위에서는 상단 카메라로, 들어 보일 때는 판독 카메라로).
+    spotter = DamageSpotter(world, conveyor, world.cfg.conveyor.defect) if conveyor.defect else None
+    if spotter is not None and not conveyor.scan:
+        perception = ScanningPerception(perception, conveyor, spotter)
     if conveyor.scan:  # 바코드를 읽어야 목적지를 안다: 벨트 위에서는 상단 카메라로, 안 읽히면 팔이 판독 자리에 들어 보여서
-        perception = ScanningPerception(perception, conveyor)
+        perception = ScanningPerception(perception, conveyor, spotter)
         station_cfg = world.cfg.conveyor.scan.get("station")
-        if station_cfg:
-            scanner = SimHandScanner(world, conveyor, station_cfg)
+        if flipping:
+            flip = SimFlipStation(world, conveyor, spotter)
+        elif station_cfg:
+            scanner = SimHandScanner(world, conveyor, station_cfg, spotter)
             station = ShowStation(
                 center=(float(station_cfg.center[0]), float(station_cfg.center[1])),
                 yaws=tuple(math.radians(float(v)) for v in station_cfg.yaws),
                 dwell=float(station_cfg.dwell),
             )
     driver = make_driver(world, "arm1")  # 한 팔이 밀기와 집기를 모두 한다. 구동기를 함께 쓴다
-    picker = TrackingPicker(driver, world.clock, world.cfg, monitor, shared_gripper())
+    picker = (FlippingPicker if flip is not None else TrackingPicker)(driver, world.clock, world.cfg, monitor, shared_gripper())
     pusher = TrackingPusher(driver, world.clock, world.cfg)
     cell = LineCell(
         clock=world.clock, perception=perception, belt=conveyor, sorter=conveyor, pallets=pallets, picker=picker, pusher=pusher,
-        scanner=scanner, station=station,
+        scanner=scanner, station=station, flip=flip, flipper=picker if flip is not None else None,
     )
     return cell, conveyor, pallets

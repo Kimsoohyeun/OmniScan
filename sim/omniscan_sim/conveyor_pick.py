@@ -371,6 +371,7 @@ class TrackingPicker(IKPicker, MovingPicker):
         read: Callable[[], PlaceTarget | None],
         fallback: PlaceTarget,
         regrasp: bool = False,
+        show_all: bool = False,
     ) -> SkillResult:
         started = self.clock.now()
         plan = self._plan_moving(box, stamp, velocity, station)
@@ -390,6 +391,7 @@ class TrackingPicker(IKPicker, MovingPicker):
         def show(first: tuple[int, float, list[np.ndarray]] | None, yaw_now: float, tag: str) -> tuple[PlaceTarget | None, float, str]:
             """자세를 차례로 보인다. (읽혀서 놓을 자리 또는 None, 지금 집는 방향, 읽힌 때의 표시)."""
             order = [(first[0], first[1])] + [item for item in self._show_order(station, first[1]) if item[0] != first[0]] if first else self._show_order(station, yaw_now)
+            found, note = None, "unread"
             for step, (index, yaw) in enumerate(order):
                 path = first[2] if first and step == 0 else self._turn(driver.tip(), self._show_tip(station, yaw, width), yaw_now, yaw, driver.q)
                 if path is None:
@@ -399,8 +401,12 @@ class TrackingPicker(IKPicker, MovingPicker):
                 arm.wait(station.dwell)
                 target = read()
                 if target is not None:
-                    return target, yaw_now, f"read:{tag}{index}"
-            return None, yaw_now, "unread"
+                    if found is None:
+                        note = f"read:{tag}{index}"
+                    found = target
+                    if not show_all:
+                        break  # 놓을 자리를 알았다. 모든 면을 볼 것이 아니면 남은 자세는 보이지 않는다
+            return found, yaw_now, note
 
         target, yaw_now, note = show(plan["show"], plan["yaw"], "")
         if lost():

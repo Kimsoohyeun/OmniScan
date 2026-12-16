@@ -88,6 +88,16 @@ class ArmDriver:
         )
         return result.q if result.success else None
 
+    def solve_tilted(self, point, tilt: float, q_init: np.ndarray | None = None, roll: float = 0.0) -> np.ndarray | None:
+        """작업면 좌표의 점에 그리퍼 끝을 두고 도구 축을 수직에서 `tilt`만큼 바깥쪽으로 기울인 관절각. 닿지 않으면 None.
+
+        기울이는 방향은 팔이 뻗은 쪽으로 정해진다(`ArmKinematics.solve_tilted`).
+        """
+        if not self.tool_y_range[0] <= point[1] <= self.tool_y_range[1]:
+            return None
+        result = self.kin.solve_tilted(self.mount.to_base(point), tilt, roll, q_init, max_iter=120)
+        return result.q if result.success else None
+
     def _chain(self, points, yaws, q_init, yaw_symmetric: bool) -> list[np.ndarray] | None:
         path, q = [], q_init
         for point, yaw in zip(points, yaws):
