@@ -30,6 +30,11 @@ def layout_of(cfg: Config) -> str:
     return str(cfg.get("layout") or LAYOUT_BELT)
 
 
+def scan_camera_name(name: str) -> str:
+    """판독 자리 카메라의 장면 안 이름."""
+    return f"scan_{name}"
+
+
 def arm_names(cfg: Config) -> tuple[str, ...]:
     """설정에 있는 팔. `null`로 지운 팔은 장면에 두지 않는다."""
     return tuple(name for name in ARM_NAMES if cfg.arms.get(name))
@@ -38,6 +43,8 @@ BARCODE_AXES = {  # 바코드 판이 붙는 면의 법선 (박스 좌표계)
     "bottom": (0.0, 0.0, -1.0),
     "side": (0.0, 1.0, 0.0),
     "end": (1.0, 0.0, 0.0),
+    "side_neg": (0.0, -1.0, 0.0),
+    "end_neg": (-1.0, 0.0, 0.0),
 }
 PARKING_X = 5.0  # 치운 박스를 옮겨 두는 곳(시야 밖)
 
@@ -680,7 +687,8 @@ def _add_conveyor_line(cfg: Config, body, table_z: float, friction: float) -> No
     for end, x_end in (("in", sx[0]), ("out", sx[1])):
         visual(body, f"belt_roller_{end}", cylinder, [x_end, cy, -roller_r], [roller_r, half_y], [0.3, 0.31, 0.33, 1], quat=[0.7071068, 0.7071068, 0.0, 0.0])
 
-    # 스캔 터널: 박스가 여기서 나온다. 안에서 바코드를 읽어 목적지를 안다고 본다. 덮개가 상단 카메라를 가린다.
+    # 스캔 터널: 박스가 여기서 나온다. 덮개가 상단 카메라를 가린다. 바코드 읽기를 따지는 설정(`conveyor.scan.enabled`)에서는
+    # 입구 덮개일 뿐이고 바코드는 나온 뒤에 읽는다. 따지지 않는 설정에서는 이 안에서 읽어 목적지를 안다고 본다.
     # 옆벽과 뒷벽은 박스와 닿는다. 겹쳐 떨어진 박스가 굴러도 벨트 밖으로 나가지 않게 하는 가드다.
     tunnel = line.tunnel
     tx, height = conveyor_tunnel_x(cfg), float(tunnel.height)
@@ -706,6 +714,27 @@ def _add_conveyor_line(cfg: Config, body, table_z: float, friction: float) -> No
         )
         for index, slot in enumerate(pallet.slots):
             visual(body, f"pallet_{name}_slot{index}", box_type, [float(slot[0]), float(slot[1]), 0.0002], [0.022, 0.042, 0.0002], [*[float(v) for v in pallet.color], 1])
+
+    # 판독 자리: 팔이 집은 박스를 들어 보이는 카메라들. 보이기만 하는 표식과 렌더링용 카메라다.
+    # 예외 받침: 끝내 읽지 못한 박스를 두는 자리이자, 다시 잡으려고 잠깐 내려놓는 자리. 윗면이 벨트 윗면과 같은 높이다.
+    # 바코드 읽기를 따지지 않는 설정에서는 둘 다 두지 않는다(전의 장면과 같다).
+    scan = line.get("scan") or {}
+    scan = scan if scan.get("enabled") else {}
+    for name, cam in (scan.get("station") or {}).get("cameras", {}).items():
+        look = np.array([float(v) for v in cam.look])
+        look = look / np.linalg.norm(look)
+        if abs(look[2]) > 0.9:  # 위나 아래를 본다
+            xyaxes = [1.0, 0.0, 0.0, 0.0, -float(np.sign(look[2])), 0.0]
+        else:  # 옆을 본다. 영상의 위쪽이 +z다
+            xyaxes = [float(look[1]), -float(look[0]), 0.0, 0.0, 0.0, 1.0]
+        body.add_camera(name=scan_camera_name(name), pos=[float(v) for v in cam.position], xyaxes=xyaxes, fovy=float(cam.get("fovy") or 45.0))
+        marker = np.array([float(v) for v in cam.position]) - look * 0.012
+        visual(body, f"scan_marker_{name}", box_type, list(marker), [0.01, 0.01, 0.01], [0.15, 0.15, 0.18, 1])
+    pad = scan.get("exception")
+    if pad:
+        px, py = float(pad.center[0]), float(pad.center[1])
+        hx, hy = float(pad.size[0]) / 2.0, float(pad.size[1]) / 2.0
+        body.add_geom(name="exception_pad", type=box_type, pos=[px, py, table_z / 2.0], size=[hx, hy, -table_z / 2.0], friction=[friction, 0.005, 0.0001], rgba=[0.5, 0.2, 0.2, 1])
 
     # 놓친 박스 수거함: 벨트 끝 아래. 탁자 위에 낮은 벽을 둘러 떨어진 박스가 흩어지지 않게 한다.
     bin_cfg = line.reject_bin
