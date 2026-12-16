@@ -124,6 +124,22 @@ conveyor:
       center: [0.082, -0.135]
       size: [0.044, 0.095]
       yaw: 90
+  products:                  # 상품 DB와 신상품 등록. Isaac Sim 일렬 배치(sim_isaac)의 상품 구성을 따랐다(긴 박스인 1번은 뺐다)
+    enabled: true            # false면 상품을 따지지 않는다(읽힌 바코드는 모두 아는 상품이고, 박스는 한 가지 색이다)
+    new_share: 0.3           # 가정. 신상품이 있는 종류(standard, small, tiny)의 박스가 신상품일 확률. 전체로는 15%쯤이다
+    register: true           # 신상품을 판독 자리에서 찍어 등록한다. false면 등록하지 않고 예외 받침에 놓는다
+    min_photos: 6            # 등록에 필요한 사진 수. 판독 자리에서 자세 하나에 카메라 셋이 한 장씩 찍는다
+    match: 0.8               # 외관이 이만큼 비슷하면(0~1) 같은 상품으로 본다
+    catalog:                 # type: 박스 종류. db: 처음부터 DB에 있는가. base, accent: 바탕색과 띠의 색. bands: 띠의 자리(변을 0~1로)
+      - {id: 0, type: standard, db: true, base: [0.72, 0.55, 0.36], accent: [0.15, 0.30, 0.65], bands: [[0.0, 0.2], [0.8, 1.0]]}
+      - {id: 2, type: small, db: true, base: [0.80, 0.66, 0.47], accent: [0.70, 0.15, 0.15], bands: [[0.0, 0.25]]}
+      - {id: 3, type: standard, db: false, base: [0.62, 0.45, 0.28], accent: [0.85, 0.65, 0.10], bands: [[0.0, 0.15], [0.45, 0.55], [0.85, 1.0]]}
+      - {id: 4, type: cube, db: true, base: [0.30, 0.42, 0.33], accent: [0.85, 0.80, 0.60], bands: [[0.0, 0.2], [0.8, 1.0]]}
+      - {id: 5, type: flat, db: true, base: [0.86, 0.84, 0.80], accent: [0.10, 0.45, 0.45], bands: [[0.0, 0.3]]}
+      - {id: 6, type: mini, db: true, base: [0.55, 0.30, 0.25], accent: [0.90, 0.75, 0.55], bands: [[0.7, 1.0]]}
+      - {id: 7, type: tiny, db: true, base: [0.45, 0.47, 0.50], accent: [0.85, 0.35, 0.10], bands: [[0.0, 0.2], [0.8, 1.0]]}
+      - {id: 8, type: small, db: false, base: [0.35, 0.28, 0.45], accent: [0.80, 0.70, 0.85], bands: [[0.0, 0.25], [0.75, 1.0]]}
+      - {id: 9, type: tiny, db: false, base: [0.72, 0.55, 0.36], accent: [0.20, 0.50, 0.20], bands: [[0.0, 0.3]]}
   first_delay: 1.0           # 시작한 뒤 첫 박스가 들어올 때까지
   # 박스는 제멋대로 들어온다. 간격, 좌우 위치, 방향, 크기, 놓인 자세, 색이 모두 무작위다. 값은 가정이다.
   mean_interval: 10.0        # 박스가 들어오는 간격의 평균(초). 몰려 들어오는 것까지 합쳐 대략 이 값이 된다
