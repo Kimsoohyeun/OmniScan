@@ -388,6 +388,7 @@ pile2는 받침을 옮기기 전에도 단독 시험에서는 넘어갔고 전�
 
 ![상부 RGB-D 인지: 2층 더미](images/perception_pile_overlay.jpg)
 ![상부 RGB-D 인지: 위층 제거 후 6개 검출](images/perception_unstacked_overlay.jpg)
+![상부 RGB-D 인지: Arm 1 동작마다 다시 찍은 5단계](gifs/rgbd_perception_steps.gif)
 
 ### 밀기: 푸셔 폭에 따라 박스가 도는 정도
 
