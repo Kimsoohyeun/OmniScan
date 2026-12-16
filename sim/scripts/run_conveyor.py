@@ -71,9 +71,8 @@ SWEEP_DEFECT = (  # (이름, conveyor.defect에 덮어쓸 값)
 )
 SWEEP_FLIP = (  # (이름, conveyor.scan에 덮어쓸 값)
     ("집어서 판독 자리에 들어 보이기", {"hidden": "show"}),
-    ("뒤집기 받침에서 굴리기(6번까지)", {"hidden": "flip"}),
-    ("뒤집기 받침에서 굴리기(3번까지, 끝면은 포기)", {"hidden": "flip", "flip": {"max_rolls": 3}}),
-    ("뒤집기 받침에서 굴리기(6번까지, 굴리는 동안 벨트 20%)", {"hidden": "flip", "flip": {"belt_ratio": None}}),
+    ("뒤집기 받침에서 굴리기", {"hidden": "flip"}),
+    ("뒤집기 받침에서 굴리기(굴리는 동안 벨트 20%)", {"hidden": "flip", "flip": {"belt_ratio": None}}),
 )
 DEFECT_KEYS = ("item", "item_caught", "item_escaped", "barcode", "barcode_caught", "barcode_to_pallet", "good", "good_correct", "good_to_defect", "good_to_exception")
 # 바코드 읽기: 바코드가 위로 놓여 들어오는 비율을 바꿔 가며. 나머지는 아래:긴 옆면:끝면 = 4:3:3으로 나눈다.

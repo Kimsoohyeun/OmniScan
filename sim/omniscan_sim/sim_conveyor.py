@@ -593,8 +593,9 @@ class SimHandScanner(HandScanner):
 
     MIN_PIXELS = 200  # 판이 이보다 작게 보이면 읽지 못한다
 
-    def __init__(self, world: SimWorld, conveyor: SimConveyor, station: Config, spotter: DamageSpotter | None = None):
+    def __init__(self, world: SimWorld, conveyor: SimConveyor, station: Config, spotter: DamageSpotter | None = None, where: str = "hand"):
         self.world, self.conveyor, self.spotter = world, conveyor, spotter
+        self.where = where  # 읽힌 곳의 이름: hand(판독 자리) 또는 plate(뒤집기 받침)
         self.min_visible = float(station.min_visible)
         self.min_cos = math.cos(math.radians(float(station.max_angle)))
         self.cameras = {name: np.array([float(v) for v in cam.position]) for name, cam in station.cameras.items()}
@@ -617,7 +618,7 @@ class SimHandScanner(HandScanner):
             return False
         if self.spotter is not None and box_id in self.conveyor.defects:  # 같은 카메라들로 보이는 면의 파손도 찾는다
             for camera, position in self.cameras.items():
-                if self.spotter.look(box_id, scan_camera_name(camera), position, f"hand:{camera}"):
+                if self.spotter.look(box_id, scan_camera_name(camera), position, f"{self.where}:{camera}"):
                     break
         if box_id in self.conveyor.read_at:
             return True
@@ -625,16 +626,16 @@ class SimHandScanner(HandScanner):
             ratio, facing = self.visible(body, camera)
             self.checks.append({"box": box_id, "camera": camera, "visible": round(ratio, 3), "facing": round(facing, 3)})
             if ratio >= self.min_visible:
-                self.conveyor.mark_read(box_id, f"hand:{camera}")
+                self.conveyor.mark_read(box_id, f"{self.where}:{camera}")
                 if box_id in self.conveyor.read_at:  # 훼손된 바코드는 보여도 읽히지 않는다
                     return True
         return False
 
 
 class SimFlipStation(FlipStation):
-    """뒤집기 받침을 보는 상단 카메라. 받침 위의 박스를 정답 자세로 알려 주고, 바코드 면이 위로 보이면 읽힌 것으로 적는다.
+    """뒤집기 받침을 보는 카메라들. 받침 위의 박스를 정답 자세로 알려 주고, 바코드 판이 보이면 읽힌 것으로 적는다.
 
-    벨트 위의 인지(`GroundTruthPerception`)와 같은 기준을 쓴다(바코드 면이 위를 향하고 판이 정해진 비율 넘게 보인다).
+    읽는 기준은 판독 자리의 카메라(`SimHandScanner`)와 같다. 손가락이나 팔이 가린 만큼 덜 보인다.
     인지 오차(`conveyor.perception_error`)는 받침 위의 박스에는 씌우지 않는다.
     """
 
@@ -642,6 +643,26 @@ class SimFlipStation(FlipStation):
         self.world, self.conveyor, self.spotter = world, conveyor, spotter
         self._describe = GroundTruthPerception(world)._describe
         self._nothing = HeightMap(points=np.zeros((0, 3)), owner=np.zeros(0, dtype=int))
+        self.scanner = SimHandScanner(world, conveyor, world.cfg.conveyor.scan.flip, spotter, "plate")
+        self._faces: dict[int, set[str]] = {}  # 박스 번호 → 카메라가 마주 본 면들
+
+    def read(self, box_id: int) -> bool:
+        return self.scanner.read(box_id)
+
+    def seen_all(self, box_id: int) -> bool:
+        return len(self._faces.get(box_id, ())) == len(BARCODE_AXES)
+
+    def _note_faces(self, serial: int, body: int) -> None:
+        """받침에 놓인 박스의 어느 면을 카메라가 보았는지 적는다(자세로 따진다. 바코드가 어느 면에 있는지는 쓰지 않는다)."""
+        world, seen = self.world, self._faces.setdefault(serial, set())
+        half = np.array(world.specs[body].size) / 2.0
+        for face, axis in BARCODE_AXES.items():
+            normal = world.box_rot(body) @ np.array(axis)
+            center = world.box_pos(body) + normal * float(half @ np.abs(axis))
+            for position in self.scanner.cameras.values():
+                toward = position - center
+                if float(normal @ toward / np.linalg.norm(toward)) >= self.scanner.min_cos:
+                    seen.add(face)
 
     def look(self) -> tuple[BoxObservation, ...]:
         world, conveyor = self.world, self.conveyor
@@ -658,10 +679,9 @@ class SimFlipStation(FlipStation):
             ratio = int((geom_ids == world.barcode_geom[body]).sum()) / solo_barcode if solo_barcode > 0 else 0.0
             serial = conveyor.serial_of[body]
             box = replace(self._describe(body, max(0.0, occlusion), ratio, False, self._nothing), id=serial)
-            if conveyor.scan and box.barcode_face == BarcodeFace.TOP:
-                conveyor.mark_read(serial, "plate")
-            if self.spotter is not None and serial in conveyor.defects:
-                self.spotter.look(serial, camera.name, camera.position, "plate")
+            if conveyor.scan:
+                self.scanner.read(serial)
+            self._note_faces(serial, body)
             found.append(box)
         return tuple(found)
 

@@ -9,7 +9,12 @@
   3. 도구 축을 팔이 뻗은 쪽으로 기울이며 놓을 자리로 옮긴다. 박스의 윗면이 팔 쪽으로 눕는다.
      5자유도 팔은 도구 축을 팔이 뻗은 수직 평면 안에서만 기울일 수 있어서, 굴리는 방향은 늘 팔 쪽이다.
   4. 박스의 팔 쪽 아래 모서리를 받침에 대고 손가락을 벌린다. 박스가 남은 각만큼 넘어가 받침에 눕는다.
-  5. 손가락을 도구 축을 따라 빼고, 그 자리에서 올라가며 도구 축을 세운 뒤 대기 자세로 돌아간다.
+  5. 손가락을 도구 축을 따라 빼고, 그 자리에서 올라가며 도구 축을 세운다. 대기 자세로 돌아가지 않고 다음 동작을 잇는다.
+
+멈추거나 되돌아가지 않게 하려고 이렇게 한다
+  - 받침 카메라가 팔 반대편에 있어, 팔이 비키지 않아도 윗면, 먼 쪽 옆면, 양 끝면이 한꺼번에 보인다.
+  - 남는 두 면(아랫면, 팔 쪽 옆면)은 박스를 90° 돌려 한 번 굴리면 함께 드러난다(아랫면은 먼 쪽으로, 팔 쪽 옆면은 끝으로 간다).
+  - 들고 있는 동안(받침 위로 가져올 때, 기울일 때) 읽히면 내려놓지 않고 바로 목적지로 간다.
 
 앞뒤 면(팔 쪽과 먼 쪽)을 집고 굴리는 방법은 쓰지 않는다. 놓을 때 팔 쪽 손가락이 박스 밑에 깔려, 빼는 동안 박스가
 끌려 나와 결과가 들쭉날쭉했다. 양 끝 면을 집으면 손가락이 박스 밑에 깔리지 않는다. 대신 그 축의 길이가 그리퍼가
@@ -20,6 +25,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass
+from typing import Callable
 
 import numpy as np
 
@@ -250,7 +256,7 @@ class FlippingPicker(TrackingPicker, Flipper):
             wide = self.gripper.angle_to_clear(grip + f.release_extra, hold)
             return {
                 **pick, "up": up, "turn": turned, "tilt": tilted, "lowered": lowered, "back": back, "rise": rise,
-                "width": grip, "open": open_angle, "release": open_angle if wide is None else max(open_angle, wide),
+                "jaw": jaw, "below": below, "width": grip, "open": open_angle, "release": open_angle if wide is None else max(open_angle, wide),
             }
         return None
 
@@ -258,7 +264,64 @@ class FlippingPicker(TrackingPicker, Flipper):
         return self._roll_plan(box, switch) is not None
 
     # ---- 실행 ----
-    def roll(self, box: BoxObservation, switch: bool = False) -> SkillResult:
+    def bring(self, box: BoxObservation, stamp: float, velocity, read: Callable[[], PlaceTarget | None]) -> SkillResult:
+        started = self.clock.now()
+        landing = self.landing(box)
+        plan = self._plan_moving(box, stamp, velocity, landing)
+        if plan is None:
+            return SkillResult(False, "no_window", 0.0, "닿는 범위 안에서 따라가며 집을 시간이 없다")
+        failed = self._grab(box, plan, started)
+        if failed is not None:
+            return failed
+        driver, arm = self.driver, self.driver.arm
+        target = self._carry_reading(plan["carry"], read)
+        driver.settle()
+        if box.id not in self.monitor.raised(float(self.pick.lift_check)) or not self._holding(plan["width"]):
+            arm.set_gripper(plan["open"], float(self.pick.open_time))
+            return self._finish(started, False, "dropped", "옮기다가 놓쳤다")
+        if target is not None:
+            place = self._place_from(driver.tip(), self._yaw_now(), plan["grasp"], plan["below"], target)
+            if place is not None:
+                self._put_down(place, plan["open"], plan["hold"])
+                return self._finish(started, True, "placed", "read:hand")
+            driver.follow(plan["carry"], float(self.pick.carry_speed))  # 여기서 바로 가는 경로가 없다. 받침에 놓고 다시 집는다
+        self._put_down({**plan, "carry": []}, plan["open"], plan["hold"])
+        return SkillResult(True, "landed", self.clock.now() - started)
+
+    def _carry_reading(self, path, read: Callable[[], PlaceTarget | None]) -> PlaceTarget | None:
+        """옮기면서 뒤쪽 절반(받침에 가까운 쪽)에서 읽어 본다. 읽히면 그 자리에서 멈추고 놓을 자리를 돌려준다."""
+        speed = float(self.pick.carry_speed)
+        for index, q in enumerate(path):
+            self.driver.follow([q], speed)
+            if index >= len(path) // 2 and (index % 2 == 0 or index == len(path) - 1):
+                target = read()
+                if target is not None:
+                    return target
+        return None
+
+    def _deliver(self, plan: dict, box: BoxObservation, target: PlaceTarget, hold: float | None) -> bool:
+        """기울여 든 박스를 되세워 `target`에 놓는다. 경로가 없으면 움직이지 않고 거짓을 돌려준다."""
+        driver = self.driver
+        speed = float(self.pick.carry_speed)
+        upright = [*reversed(plan["tilt"][:-1]), plan["turn"][-1]]
+        q = upright[-1]
+        tip, rot = driver.kin.fk(q)
+        tip, yaw = driver.mount.to_world(tip), driver.mount.yaw_to_world(driver.kin.tool_yaw(rot))
+        top = driver.params.approach_height
+        over = np.array([tip[0], min(tip[1], self.flip.y_range[0] - 0.02), top])
+        out = driver.plan_line(tip, over, yaw, q, False)  # 받침의 먼 쪽에서는 높이 들 수 없다. 벨트 쪽으로 물러나며 올라간다
+        if not out:
+            return False
+        grasp = GraspChoice(wrap_angle(box.yaw + (math.pi / 2.0 if plan["jaw"] == 1 else 0.0)), plan["width"], math.pi / 2.0 if plan["jaw"] == 1 else 0.0)
+        place = self._place_paths(over[:2], yaw, grasp, plan["below"], target, out[-1])
+        if place is None:
+            return False
+        driver.follow(upright, self.flip.tilt_speed)
+        driver.follow(out, speed)
+        self._put_down(place[1], plan["open"], hold)
+        return True
+
+    def roll(self, box: BoxObservation, switch: bool = False, read: Callable[[], PlaceTarget | None] | None = None) -> SkillResult:
         started = self.clock.now()
         plan = self._roll_plan(box, switch)
         if plan is None:
@@ -266,7 +329,7 @@ class FlippingPicker(TrackingPicker, Flipper):
         driver, arm = self.driver, self.driver.arm
         speed = float(self.pick.carry_speed)
         arm.set_gripper(plan["open"], float(self.pick.open_time))
-        driver.leave_home(plan["above"])
+        driver.leave(plan["above"])
         driver.follow(plan["down"])
         if driver.tracking_error() > float(self.pick.stall_error):
             self._straight_up(plan["yaw"])
@@ -283,13 +346,18 @@ class FlippingPicker(TrackingPicker, Flipper):
             return self._finish(started, False, "grasp_failed", "들어 올렸는데 박스가 따라오지 않았다")
         driver.follow(plan["turn"], speed)
         driver.follow(plan["tilt"], self.flip.tilt_speed)
+        target = None if read is None else read()  # 기울인 지금 아랫면이 카메라 쪽을 본다
+        if target is not None and self._holding(plan["width"]):
+            hold = self.gripper.angle_to_clear(plan["width"], float(box.size[2]) - plan["below"])
+            if self._deliver(plan, box, target, hold):
+                return self._finish(started, True, "placed", "read:tilt")
         driver.settle()
         driver.follow([plan["lowered"]], 0.05)
         arm.set_gripper(plan["release"], float(self.pick.open_time))
         arm.wait(0.15)  # 박스가 받침에 눕기를 기다린다
         driver.follow(plan["back"], 0.1)
         driver.follow(plan["rise"], speed)
-        return self._finish(started, True, "rolled")
+        return SkillResult(True, "rolled", self.clock.now() - started)  # 대기 자세로 가지 않는다. 다시 보고 바로 다음 동작을 잇는다
 
     def _straight_up(self, yaw: float) -> None:
         """지금 자리에서 곧게 올라간다."""
@@ -320,7 +388,7 @@ class FlippingPicker(TrackingPicker, Flipper):
             reach = float(box.size[1 - axis]) / 2.0 - float(self.grasp.finger_width) / 2.0 - 0.003
             shifts = (0.0,) if axis == radial_axis or reach <= 0.0 else (0.0, reach / 2.0, reach)
             for shift in shifts:
-                held = center + toward * shift
+                held, plans = center + toward * shift, []
                 for yaw in (grasp.yaw, wrap_angle(grasp.yaw + math.pi)):
                     pick = self._pick_on_plate(held, box.top_height, finger_z, width, (yaw,))
                     if pick is None:
@@ -337,7 +405,9 @@ class FlippingPicker(TrackingPicker, Flipper):
                     if place is None:
                         continue
                     hold = self.gripper.angle_to_clear(width, box.top_height - finger_z)
-                    return {**pick, "lift": lift + out[1:], "width": width, "open": open_angle, "hold": hold, **place[1]}
+                    plans.append({**pick, "lift": lift + out[1:], "width": width, "open": open_angle, "hold": hold, **place[1]})
+                if plans:  # 지금 자리에서 빨리 닿는 쪽으로 집는다(손목을 멀리 돌리지 않는다)
+                    return min(plans, key=lambda plan: driver.leave_time(plan["above"]))
         return None
 
     def take(self, box: BoxObservation, target: PlaceTarget) -> SkillResult:
@@ -348,7 +418,7 @@ class FlippingPicker(TrackingPicker, Flipper):
         driver, arm = self.driver, self.driver.arm
         speed = float(self.pick.carry_speed)
         arm.set_gripper(plan["open"], float(self.pick.open_time))
-        driver.leave_home(plan["above"])
+        driver.leave(plan["above"])
         driver.follow(plan["down"])
         if driver.tracking_error() > float(self.pick.stall_error):
             self._straight_up(plan["yaw"])

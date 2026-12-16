@@ -379,7 +379,7 @@ def test_stream_is_irregular_in_timing_pose_size_and_color(cfg):
     gaps = np.diff([item.time for item in feed])
     bursts = gaps <= line.burst_gap[1]
     assert gaps.mean() == pytest.approx(float(line.mean_interval), rel=0.1)  # 평균은 설정한 값 근처
-    assert 0.4 < bursts.mean() < 0.65  # 겹치거나 붙어 들어오는 것(지수분포의 짧은 간격도 조금 든다)
+    assert 0.3 < bursts.mean() < 0.45  # 겹치거나 붙어 들어오는 것(지수분포의 짧은 간격도 조금 든다)
     on_top = np.mean([item.on_top for item in feed])  # 앞 박스 위에 겹쳐 떨어지는 것. 옆으로 누운 박스는 겹치지 않는다
     assert on_top == pytest.approx(float(line.stack_ratio) * (1.0 - float(line.on_side_ratio)), abs=0.06)
     assert not feed[0].on_top and all(abs(v) <= float(line.stack_offset) for item in feed for v in item.offset)
