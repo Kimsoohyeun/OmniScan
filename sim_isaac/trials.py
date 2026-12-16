@@ -3,12 +3,14 @@
 실행: python sim_isaac/trials.py make --seeds 0-19         (더미 설정만 만든다: out/trials/workcell_trial_XX.yaml)
       python sim_isaac/trials.py run --seeds 0-19 --jobs 2  (만들고 돌린다. 한 번에 약 20~40분, 두 개씩 동시에)
       python sim_isaac/trials.py report --seeds 0-19        (끝난 실행의 결과를 모아 out/trials/report.md와 report.json으로)
+      python sim_isaac/trials.py selftest-density           (밀집도별 더미 생성 자체 시험, Isaac 없이 numpy만)
 
 더미 만들기
   - 박스 4~6개. 상품은 products 표에서 고르고 (DB 상품이 많게, 신상품은 실행마다 0~2개), 상품마다 박스 크기는 정해져 있다
   - 바코드 면은 윗면, 바닥면, 긴 옆면 둘, 끝면 둘 중에서 고르고 (끝면은 드물게), 8%는 바코드를 가린다 (none)
   - DB 상품의 20%는 겉면 파손(찢김, 눌림, 얼룩)이 있다. 70%는 바코드 면에, 30%는 다른 면에 둔다
   - 1층은 Arm 1 앞 더미 자리(벨트 시작 쪽)에 겹치지 않게 흩고, 1~2개를 그 위에 얹는다 (2층)
+  - --density low|mid|high를 주면 밀집도 3단계(낮음 3개 >30mm 떨어짐 / 중간 5개 1층 0~3mm 밀착 / 높음 1층 5개 밀착 + 2층 2개)로 만든다
 
 정답 (기대하는 마지막 처리)
   DB 상품, 파손 없음 → normal (벨트 끝으로)      바코드를 가린 DB 상품 → barcode_damage 트레이
@@ -44,6 +46,11 @@ FACE_WEIGHTS = {"top": 0.3, "bottom": 0.16, "side": 0.2, "side2": 0.2, "front": 
 DAMAGES = ("torn", "crushed", "wet")
 WRIST_PX_PER_BAR = 4.7  # 손목 카메라(140mm, hfov 66도, 가로 2592px)의 막대당 픽셀 수 (0.33mm 기준)
 _DETECTOR = cv2.barcode.BarcodeDetector()
+DENSITY_SEED_OFFSET = {"low": 10000, "mid": 20000, "high": 30000}
+DENSITY_COUNTS = {"low": (3, 0), "mid": (5, 0), "high": (5, 2)}  # (1층 박스 수, 2층 박스 수)
+LOW_MIN_GAP_MM = 30.0
+TIGHT_GAP_RANGE_MM = (0.0, 3.0)
+_ARM1_CACHE: dict[str, object] = {}
 
 
 def corners(xy, size, yaw_deg) -> np.ndarray:
@@ -63,15 +70,258 @@ def overlap(p: np.ndarray, q: np.ndarray, margin: float = 0.0) -> bool:
     return True
 
 
-def make_pile(seed: int, cfg: dict) -> list[dict]:
-    """자리가 모자라면 같은 상품 구성으로 놓는 자리만 다시 뽑는다."""
-    rng = np.random.default_rng(1000 + seed)
-    for _ in range(100):
+def _point_seg_dist(pt: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    ab = b - a
+    denom = float(ab @ ab)
+    if denom < 1e-12:
+        return float(np.linalg.norm(pt - a))
+    t = max(0.0, min(1.0, float((pt - a) @ ab) / denom))
+    return float(np.linalg.norm(pt - (a + t * ab)))
+
+
+def poly_dist(p: np.ndarray, q: np.ndarray) -> float:
+    """볼록 다각형 두 개 사이의 최소 거리 (mm). 겹치면 0."""
+    if overlap(p, q, 0.0):
+        return 0.0
+    best = float("inf")
+    for src, dst in ((p, q), (q, p)):
+        for pt in src:
+            for i in range(len(dst)):
+                d = _point_seg_dist(pt, dst[i], dst[(i + 1) % len(dst)])
+                if d < best:
+                    best = d
+    return best
+
+
+def _get_arm1(cfg: dict):
+    """Arm 1 역기구학 객체 (SO-101 URDF가 없으면 None)."""
+    if "arm1" not in _ARM1_CACHE:
         try:
-            return _make_pile(rng, seed, cfg)
+            from so101 import So101, finger_spec
+
+            trim, _ = finger_spec(cfg)
+            _ARM1_CACHE["arm1"] = So101(cfg["arm1"]["axis_xy"], cfg["arm1"]["facing"],
+                                        cfg["plane_height"] + cfg["arm_riser"], finger_trim=trim)
+            _ARM1_CACHE["trim"] = trim
+        except FileNotFoundError:
+            _ARM1_CACHE["arm1"] = None
+            _ARM1_CACHE["trim"] = 0.0
+    return _ARM1_CACHE["arm1"], float(_ARM1_CACHE["trim"])
+
+
+def _entry_to_box(i: int, entry: dict, cfg: dict):
+    from cell_logic import Box
+    from so101 import rot_z
+
+    px, py = cfg.get("pile_zone_xy", (0, 0))
+    z0 = cfg["plane_height"]
+    size = tuple(float(v) for v in cfg["box_types"][entry["type"]])
+    center = np.array([entry["xy"][0] + px, entry["xy"][1] + py, z0 + entry["z"] + size[2] / 2], float)
+    return Box(f"pile{i}", entry["product"], center, rot_z(math.radians(entry["yaw"])), size, entry["barcode"])
+
+
+def _arm1_reaches_alone(entry: dict, cfg: dict) -> bool:
+    """이웃 없이 이 박스 하나를 Arm 1이 집을 수 있는가 (SO-101 모델이 없으면 True)."""
+    arm1, trim = _get_arm1(cfg)
+    if arm1 is None:
+        return True
+    from cell_logic import Tray, grasps
+    from so101 import GRIP_DEPTH, grip_offset
+
+    b = _entry_to_box(0, entry, cfg)
+    tray = Tray(1e4, cfg["plane_height"], cfg["plane_height"])
+    depth = cfg["grasp"]["depth"]
+    tcp_open = grip_offset(b.dims[1] + 12.0, GRIP_DEPTH, trim=trim)
+    tcp_hold = grip_offset(b.dims[1], GRIP_DEPTH, trim=trim)
+    for g in grasps(b, [b], tray, depth, GRIP_DEPTH):
+        if all(arm1.solve_down(g.point + [0, 0, up], g.finger_yaw, tcp) is not None
+               for up, tcp in ((60, tcp_open), (0, tcp_open), (30, tcp_hold))):
+            return True
+    return False
+
+
+def _initial_arm1_graspable(pile: list[dict], cfg: dict) -> list[str]:
+    """처음 상태에서 Arm 1이 바로 집을 수 있는 박스 목록 (flow_line.arm1_grasps와 같은 규칙)."""
+    from cell_logic import Tray, _blocked, grasps, grip_depth, rect
+    from so101 import GRIP_DEPTH, grip_offset
+
+    arm1, trim = _get_arm1(cfg)
+    boxes = [_entry_to_box(i, e, cfg) for i, e in enumerate(pile)]
+    tray = Tray(1e4, cfg["plane_height"], cfg["plane_height"])
+    depth = cfg["grasp"]["depth"]
+    blade_w = float(cfg["arm1"]["pusher"][0])
+    pusher_from_face = (15.0, 31.0)
+    shallow_depths = (14.0, 12.0)
+
+    def plate_free(g, b):
+        f = np.array([math.cos(g.finger_yaw), math.sin(g.finger_yaw)])
+        face = g.point[:2] - f * b.dims[1] / 2
+        mid = face - f * sum(pusher_from_face) / 2
+        plate = rect(mid, np.array([-f[1], f[0]]), f, blade_w / 2, (pusher_from_face[1] - pusher_from_face[0]) / 2)
+        return not _blocked(plate, float(g.point[2] - GRIP_DEPTH), boxes, b.id, tray)
+
+    out = []
+    for b in boxes:
+        base_d = grip_depth(b, depth)
+        depths = [depth, *(d for d in shallow_depths if d < base_d - 0.5)]
+        tcp_open = grip_offset(b.dims[1] + 12.0, GRIP_DEPTH, trim=trim)
+        tcp_hold = grip_offset(b.dims[1], GRIP_DEPTH, trim=trim)
+        ok = False
+        for d in depths:
+            for g in grasps(b, boxes, tray, d, GRIP_DEPTH):
+                if not plate_free(g, b):
+                    continue
+                if arm1 is None or all(arm1.solve_down(g.point + [0, 0, up], g.finger_yaw, tcp) is not None
+                                       for up, tcp in ((60, tcp_open), (0, tcp_open), (30, tcp_hold))):
+                    ok = True
+                    break
+            if ok:
+                break
+        if ok:
+            out.append(b.id)
+    return out
+
+
+def make_pile(seed: int, cfg: dict, density: str | None = None) -> list[dict]:
+    """자리가 모자라면 같은 상품 구성으로 놓는 자리만 다시 뽑는다. density가 없으면 기존 무작위 더미와 같다."""
+    if density is None:
+        rng = np.random.default_rng(1000 + seed)
+        for _ in range(100):
+            try:
+                return _make_pile(rng, seed, cfg)
+            except RuntimeError:
+                continue
+        raise RuntimeError(f"seed {seed}: 더미를 만들지 못했다")
+    if density not in DENSITY_SEED_OFFSET:
+        raise ValueError(f"알 수 없는 밀집도: {density}")
+    rng = np.random.default_rng(DENSITY_SEED_OFFSET[density] + seed)
+    for _ in range(200):
+        try:
+            return _make_pile_density(rng, seed, cfg, density)
         except RuntimeError:
             continue
-    raise RuntimeError(f"seed {seed}: 더미를 만들지 못했다")
+    raise RuntimeError(f"seed {seed} ({density}): 더미를 만들지 못했다")
+
+
+def _sample_entries(rng: np.random.Generator, n: int, cfg: dict) -> list[dict]:
+    """상품·바코드 면·파손·신상품 규칙으로 박스 목록 n개를 뽑는다 (_make_pile과 같은 규칙)."""
+    products = cfg["products"]
+    known = [p for p, v in products.items() if v["db"]]
+    new = [p for p, v in products.items() if not v["db"]]
+    n_new = int(rng.choice([0, 1, 1, 2]))
+    chosen = list(rng.choice(new, size=min(n_new, len(new)), replace=False)) + list(rng.choice(known, size=n - min(n_new, len(new))))
+    rng.shuffle(chosen)
+    entries = []
+    for product in chosen:
+        product = int(product)
+        kind = products[product]["type"]
+        size = cfg["box_types"][kind]
+        faces = [f for f in FACES if barcode_scale(*face_size_mm(f, size)) is not None]
+        w = np.array([FACE_WEIGHTS[f] for f in faces])
+        barcode = "none" if rng.random() < 0.08 else str(rng.choice(faces, p=w / w.sum()))
+        entry = {"type": kind, "product": product, "barcode": barcode}
+        if product in known and barcode != "none" and rng.random() < 0.2:
+            entry["damage"] = str(rng.choice(DAMAGES))
+            entry["damage_face"] = barcode if rng.random() < 0.7 else str(rng.choice([f for f in FACES if f != barcode]))
+        entries.append(entry)
+    return entries
+
+
+def _make_pile_density(rng: np.random.Generator, seed: int, cfg: dict, density: str) -> list[dict]:
+    """밀집도 3단계(low/mid/high) 더미 생성기.
+    - low : 1층 3개, 서로 30mm 넘게 떨어짐
+    - mid : 1층 5개, 새 박스를 이미 놓인 1층 박스의 긴 옆면에 0~3mm 틈으로 밀착
+    - high: mid처럼 붙인 1층 5개 위에 2층 2개 (무게중심 아래 받침, 긴 박스 제외)
+    """
+    n_l0, n_l1 = DENSITY_COUNTS[density]
+    entries = _sample_entries(rng, n_l0 + n_l1, cfg)
+    half_w = cfg["belt"]["width"] / 2
+    upper_pool = [i for i, e in enumerate(entries) if e["type"] != "long"]
+    if len(upper_pool) < n_l1:
+        raise RuntimeError(f"seed {seed} ({density}): 2층에 올릴 수 있는 박스(긴 박스 제외)가 모자란다")
+    rng.shuffle(upper_pool)
+    upper = set(upper_pool[:n_l1])
+    l0_indices = [i for i in range(len(entries)) if i not in upper]
+    # 긴 박스를 먼저 놓아야 150mm 벨트 폭 안에서 밀착·이격 자리를 안정적으로 찾는다
+    l0_order = sorted(l0_indices, key=lambda idx: (-cfg["box_types"][entries[idx]["type"]][0], idx))
+    layer0: list[tuple[np.ndarray, float, np.ndarray, list[float], float]] = []  # (poly, h, xy, size, yaw)
+
+    for rank, i in enumerate(l0_order):
+        e = entries[i]
+        size = cfg["box_types"][e["type"]]
+        for attempt in range(500):
+            if density == "low" or rank == 0:
+                yaw_lim = 35.0 if size[0] > 120 else 90.0
+                yaw = round(float(rng.uniform(-yaw_lim, yaw_lim)), 1)
+                if density == "low":
+                    xy = np.array([round(float(rng.uniform(-70, 80)), 1), round(float(rng.uniform(-45, 45)), 1)])
+                else:
+                    # 밀착 더미의 첫 박스는 가운데 근처에 놓아 양옆으로 4개를 붙일 여유를 둔다
+                    xy = np.array([round(float(rng.uniform(-35, 35)), 1), round(float(rng.uniform(-25, 25)), 1)])
+                poly = corners(xy, size, yaw)
+                if np.abs(poly[:, 1]).max() > half_w - 8 or poly[:, 0].min() < -95 or poly[:, 0].max() > 110:
+                    continue
+                if density == "low" and any(poly_dist(poly, q) <= LOW_MIN_GAP_MM + 0.2 for q, *_ in layer0):
+                    continue
+            else:
+                # 이미 놓인 1층 박스 하나의 긴 옆면에 0~3mm 틈으로 밀착
+                a_poly, _, a_xy, a_size, a_yaw = layer0[int(rng.integers(len(layer0)))]
+                rad = math.radians(a_yaw)
+                u = np.array([math.cos(rad), math.sin(rad)])
+                v = np.array([-math.sin(rad), math.cos(rad)])
+                side = -1.0 if rng.random() < 0.5 else 1.0
+                gap = float(rng.uniform(0.6, 2.4))  # 0.1mm 반올림 뒤에도 (0, 3]mm 안이고 PhysX 초기 겹침이 없게
+                max_shift = max(0.0, (a_size[0] + size[0]) / 2 - 15.0)
+                if attempt < 300:
+                    lim = min(max_shift, 0.35 * min(a_size[0], size[0]))
+                else:
+                    lim = max_shift
+                shift = float(rng.uniform(-lim, lim)) if lim > 0 else 0.0
+                yaw = a_yaw
+                raw_xy = a_xy + side * v * (a_size[1] / 2 + size[1] / 2 + gap) + u * shift
+                xy = np.array([round(float(raw_xy[0]), 1), round(float(raw_xy[1]), 1)])
+                poly = corners(xy, size, yaw)
+                if np.abs(poly[:, 1]).max() > half_w - 8 or poly[:, 0].min() < -95 or poly[:, 0].max() > 110:
+                    continue
+                if any(overlap(poly, q, 0.0) or poly_dist(poly, q) < 0.3 for q, *_ in layer0):
+                    continue
+                if not (0.3 <= poly_dist(poly, a_poly) <= TIGHT_GAP_RANGE_MM[1]):
+                    continue
+            cand = dict(e, xy=[float(xy[0]), float(xy[1])], yaw=float(yaw), layer=0, z=0)
+            if not _arm1_reaches_alone(cand, cfg):
+                continue
+            break
+        else:
+            raise RuntimeError(f"seed {seed} ({density}): 1층에 {e}을 놓을 자리가 없다")
+        e.update(xy=[float(xy[0]), float(xy[1])], yaw=float(yaw), layer=0, z=0)
+        layer0.append((poly, size[2], xy, size, yaw))
+
+    layer1 = []
+    for i in sorted(upper):
+        e = entries[i]
+        size = cfg["box_types"][e["type"]]
+        for _ in range(500):
+            base_poly = layer0[int(rng.integers(len(layer0)))][0]
+            raw_c = base_poly.mean(axis=0) + rng.uniform(-15, 15, 2)
+            center = np.array([round(float(raw_c[0]), 1), round(float(raw_c[1]), 1)])
+            yaw = round(float(rng.uniform(-90, 90)), 1)
+            poly = corners(center, size, yaw)
+            under = [(q, h) for q, h, *_ in layer0 if overlap(poly, q)]
+            if np.abs(poly[:, 1]).max() > half_w - 4 or poly[:, 0].min() < -95 or poly[:, 0].max() > 110 \
+                    or any(overlap(poly, q, 2.0) for q in layer1):
+                continue
+            if not any(overlap(corners(center, (6, 6), 0), q) for q, _ in under):
+                continue
+            z_val = max(h for _, h in under)
+            cand = dict(e, xy=[float(center[0]), float(center[1])], yaw=float(yaw), layer=1, z=z_val)
+            if not _arm1_reaches_alone(cand, cfg):
+                continue
+            break
+        else:
+            raise RuntimeError(f"seed {seed} ({density}): 2층에 {e}을 올릴 자리가 없다")
+        e.update(xy=[float(center[0]), float(center[1])], yaw=float(yaw), layer=1, z=z_val)
+        layer1.append(poly)
+    return entries
 
 
 def _make_pile(rng: np.random.Generator, seed: int, cfg: dict) -> list[dict]:
@@ -193,6 +443,83 @@ def run(seeds: list[int], jobs: int, perception: str = "gt", weights: str = "") 
                 print(f"[끝] seed {seed} ({perception}): {(time.time() - t0) / 60:.1f}분, 종료 코드 {proc.returncode}", flush=True)
                 del running[seed]
         time.sleep(10)
+
+
+def selftest_density() -> None:
+    """밀집도 3단계(low/mid/high) 더미 생성기 자체 시험 (Isaac 없이 numpy만). seed 900~904와 100~119 확인."""
+    cfg = load_config("workcell_line.yaml")
+    half_w = cfg["belt"]["width"] / 2
+    test_seeds = list(range(900, 905)) + list(range(100, 120))
+    arm1, _ = _get_arm1(cfg)
+    arm_note = "Arm 1 IK 포함" if arm1 is not None else "SO-101 URDF 없어 Arm 1 IK 건너뜀"
+
+    # 기존 무작위 더미(density=None)가 깨지지 않았는지 확인
+    legacy = make_pile(0, cfg)
+    assert 4 <= len(legacy) <= 6, f"기본 더미 박스 수 이상: {len(legacy)}"
+
+    # 밀집도별 rng 독립성 확인
+    p_low = make_pile(900, cfg, density="low")
+    p_mid = make_pile(900, cfg, density="mid")
+    p_high = make_pile(900, cfg, density="high")
+    assert p_low != p_mid and p_mid != p_high and p_low != p_high
+
+    print(f"[자체 시험] 밀집도 3단계 × {len(test_seeds)}개 seed (900~904, 100~119), {arm_note}")
+    for density in ("low", "mid", "high"):
+        want_l0, want_l1 = DENSITY_COUNTS[density]
+        min_gaps, max_nn_gaps, init_graspable = [], [], []
+        for seed in test_seeds:
+            pile = make_pile(seed, cfg, density=density)
+            assert len(pile) == want_l0 + want_l1, f"{density} seed {seed}: 박스 수 {len(pile)} != {want_l0 + want_l1}"
+            l0 = [e for e in pile if e["layer"] == 0]
+            l1 = [e for e in pile if e["layer"] == 1]
+            assert len(l0) == want_l0 and len(l1) == want_l1, f"{density} seed {seed}: 층 구성 ({len(l0)}, {len(l1)})"
+
+            polys0 = [corners(np.array(e["xy"], float), cfg["box_types"][e["type"]], e["yaw"]) for e in l0]
+            for e, poly in zip(l0, polys0):
+                assert np.abs(poly[:, 1]).max() <= half_w - 8 + 1e-6, f"{density} seed {seed}: 1층 벨트 폭 벗어남"
+                assert poly[:, 0].min() >= -95 - 1e-6 and poly[:, 0].max() <= 110 + 1e-6, f"{density} seed {seed}: 1층 더미 자리 x 벗어남"
+                assert _arm1_reaches_alone(e, cfg), f"{density} seed {seed}: Arm 1 도달 불가 {e}"
+
+            # 1층 박스 사이 틈 확인
+            pair_dists = [poly_dist(polys0[i], polys0[j]) for i in range(len(polys0)) for j in range(i + 1, len(polys0))]
+            assert all(d > 0.0 for d in pair_dists), f"{density} seed {seed}: 1층 박스 겹침 {pair_dists}"
+            nn_dists = [min(poly_dist(polys0[i], polys0[j]) for j in range(len(polys0)) if j != i) for i in range(len(polys0))]
+            min_gaps.append(min(pair_dists))
+            max_nn_gaps.append(max(nn_dists))
+            if density == "low":
+                assert min(pair_dists) > LOW_MIN_GAP_MM, f"low seed {seed}: 최소 틈 {min(pair_dists):.2f}mm <= {LOW_MIN_GAP_MM}mm"
+            else:
+                assert all(0.0 < d <= TIGHT_GAP_RANGE_MM[1] for d in nn_dists), f"{density} seed {seed}: 최근접 틈 {nn_dists}"
+                # 0~3mm 이웃으로 연결된 한 덩어리인지 확인
+                visited = {0}
+                stack = [0]
+                while stack:
+                    cur = stack.pop()
+                    for nxt in range(len(polys0)):
+                        if nxt not in visited and poly_dist(polys0[cur], polys0[nxt]) <= TIGHT_GAP_RANGE_MM[1]:
+                            visited.add(nxt)
+                            stack.append(nxt)
+                assert len(visited) == len(polys0), f"{density} seed {seed}: 1층이 0~3mm로 연결되지 않음 ({len(visited)}/{len(polys0)})"
+
+            # 2층 규칙 확인
+            polys1 = [corners(np.array(e["xy"], float), cfg["box_types"][e["type"]], e["yaw"]) for e in l1]
+            for e, poly in zip(l1, polys1):
+                assert e["type"] != "long", f"{density} seed {seed}: 2층에 긴 박스"
+                assert np.abs(poly[:, 1]).max() <= half_w - 4 + 1e-6, f"{density} seed {seed}: 2층 벨트 폭 벗어남"
+                under = [(q, cfg["box_types"][b0["type"]][2]) for q, b0 in zip(polys0, l0) if overlap(poly, q)]
+                assert any(overlap(corners(np.array(e["xy"], float), (6, 6), 0), q) for q, _ in under), f"{density} seed {seed}: 2층 무게중심 받침 없음"
+                assert e["z"] == max(h for _, h in under), f"{density} seed {seed}: 2층 높이 z 불일치"
+                assert _arm1_reaches_alone(e, cfg), f"{density} seed {seed}: 2층 Arm 1 도달 불가 {e}"
+            for i in range(len(polys1)):
+                for j in range(i + 1, len(polys1)):
+                    assert not overlap(polys1[i], polys1[j], 2.0), f"{density} seed {seed}: 2층 박스끼리 겹침"
+
+            init_graspable.append(len(_initial_arm1_graspable(pile, cfg)))
+
+        print(f"  - {density:4s}: {len(test_seeds)}/{len(test_seeds)} 통과 | 박스 {want_l0 + want_l1}개 (1층 {want_l0}, 2층 {want_l1}) | "
+              f"1층 최소 틈 {min(min_gaps):.1f}mm, 최근접 틈 최대 {max(max_nn_gaps):.1f}mm | "
+              f"초기 Arm 1 바로 집기 가능 박스 수: 평균 {np.mean(init_graspable):.2f}개 (최소 {min(init_graspable)}, 최대 {max(init_graspable)})")
+    print("통과: 모든 밀집도·seed에서 박스 수, 1층 틈, 층 수, Arm 1 도달 범위를 만족")
 
 
 def _valid_ean13(text: str) -> bool:
@@ -487,13 +814,16 @@ def report(seeds: list[int], perception: str = "gt") -> None:
 
 def main() -> None:
     ap = argparse.ArgumentParser()
-    ap.add_argument("what", choices=["make", "run", "report"])
+    ap.add_argument("what", choices=["make", "run", "report", "selftest-density"])
     ap.add_argument("--seeds", default="0-19")
     ap.add_argument("--jobs", type=int, default=2)
     ap.add_argument("--perception", choices=("gt", "mask", "model"), default="gt",
                     help="Stage 1 인지 방식 (gt: out/trials, mask: out/trials_mask, model: out/trials_model)")
     ap.add_argument("--weights", default="", help="분할 모델 가중치 경로 (model 모드)")
     a = ap.parse_args()
+    if a.what == "selftest-density":
+        selftest_density()
+        return
     seeds = seeds_of(a.seeds)
     if a.what == "make":
         for seed in seeds:
