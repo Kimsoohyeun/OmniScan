@@ -71,14 +71,18 @@ class FakeScanLine(FakeLine, HandScanner):
     def show_delay(self, box, stamp, velocity, station):
         return 0.0 if self.reach[0] <= box.position[0] <= self.reach[1] else None
 
-    def pick_show_place(self, box, stamp, velocity, station, read, fallback, regrasp=False):
+    def pick_show_place(self, box, stamp, velocity, station, read, fallback, regrasp=False, show_all=False):
         self.shown.append(box.id)
+        self.show_all = show_all
         status = self.statuses.pop(0) if self.statuses else "placed"
         self.clock.t += 8.0  # 집어서 판독 자리까지
         if status != "placed":
             return SkillResult(False, status, 8.0)
         self.gone.add(box.id)
-        self.target = read() or fallback
+        self.target = read()
+        if show_all:  # 남은 자세도 보인다. 마지막에 받은 자리에 놓는다
+            self.target = read() or self.target
+        self.target = self.target or fallback
         self.clock.t += 3.0  # 놓고 돌아오기
         return SkillResult(True, "placed", 11.0, "unread" if self.target is fallback else "read:0")
 
@@ -92,10 +96,10 @@ class FakeScanLine(FakeLine, HandScanner):
 
 
 def test_box_with_the_barcode_up_is_picked_only_after_the_belt_camera_reads_it():
-    line = FakeScanLine({0: -0.05}, {0: "A"}, {0: BarcodeFace.TOP}, belt_read_x=0.04, reach=(-0.1, 0.22))
+    line = FakeScanLine({0: -0.05}, {0: "A"}, {0: BarcodeFace.TOP}, belt_read_x=-0.02, reach=(-0.1, 0.22))
     result = run_line(line.cell(), PARAMS)
     assert line.picked == [0] and line.shown == []
-    assert result.records[0].started_at == pytest.approx(0.09 / SPEED, abs=0.25)  # 닿는 범위 안이었지만 읽힐 때까지 기다렸다
+    assert result.records[0].started_at == pytest.approx(0.03 / SPEED, abs=0.25)  # 닿는 범위 안이었지만 읽힐 때까지 기다렸다
     assert result.records[0].outcome == PLACED and result.records[0].read_by == "belt"
 
 
