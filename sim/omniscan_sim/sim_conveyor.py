@@ -27,6 +27,7 @@ from .ik import angle_diff
 from .interfaces import GraspMonitor, Observation, Perception, PlacementJudgement, PlaceTarget
 from .line_interfaces import Belt, LineCell, PalletSlot, PalletStation, Sorter
 from .perception_gt import GroundTruthPerception
+from .perception_noise import ErrorParams, NoisyPerception
 from .scene import BoxSpec, box_at, conveyor_spawn_x, conveyor_tunnel_x
 from .sim_backend import SimGraspMonitor, SimWorld
 from .sim_workcell import make_driver, shared_gripper
@@ -468,10 +469,11 @@ class SimPalletStation(PalletStation):
         return sum(len(filled) for filled in self.filled.values())
 
 
-def make_line(world: SimWorld, feed: list[FeedItem], endless_seed: int | None = None) -> tuple[LineCell, SimConveyor, SimPalletStation]:
+def make_line(world: SimWorld, feed: list[FeedItem], endless_seed: int | None = None, seed: int = 0) -> tuple[LineCell, SimConveyor, SimPalletStation]:
     """시뮬레이션 세계를 컨베이어 라인의 작업 논리가 쓰는 `LineCell`로 묶는다.
 
     `endless_seed`를 주면 `feed` 대신 박스가 끝없이 들어온다(장면의 박스 몸체를 돌려 쓴다).
+    설정에 인지 오차(`conveyor.perception_error`)가 켜져 있으면 인지 결과에 오차를 씌운다. `seed`는 그 오차의 시드다.
     """
     conveyor = SimConveyor(world, feed, endless_seed)
     perception: Perception = GroundTruthPerception(world)
@@ -480,6 +482,10 @@ def make_line(world: SimWorld, feed: list[FeedItem], endless_seed: int | None = 
     conveyor.is_placed = lambda body: any(body in filled.values() for filled in pallets.filled.values())
     if conveyor.endless:
         perception, monitor = SerialPerception(perception, conveyor), SerialGraspMonitor(monitor, conveyor)
+    errors = ErrorParams.from_config(world.cfg)
+    if errors is not None:
+        types = [spec.size for spec in (world.cfg.conveyor.get("box_types") or {}).values()]
+        perception = NoisyPerception(perception, errors, seed, types)
     driver = make_driver(world, "arm1")  # 한 팔이 밀기와 집기를 모두 한다. 구동기를 함께 쓴다
     picker = TrackingPicker(driver, world.clock, world.cfg, monitor, shared_gripper())
     pusher = TrackingPusher(driver, world.clock, world.cfg)

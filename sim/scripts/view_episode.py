@@ -11,6 +11,7 @@
   python sim/scripts/view_episode.py --config conveyor --count 12      # 12개만 들어오고 끝난다
   python sim/scripts/view_episode.py --config conveyor --belt-length 1.2    # 벨트를 상류 쪽으로 더 길게
   python sim/scripts/view_episode.py --config conveyor --no-push --no-slow  # 밀지 않고, 벨트도 늦추지 않고(비교용)
+  python sim/scripts/view_episode.py --config conveyor --perception-error 4 # 인지 오차를 잰 값의 4배로 씌워서
 
 창에서 마우스 왼쪽 끌기는 돌리기, 오른쪽 끌기는 옮기기, 휠은 확대다. 스페이스는 일시 정지가 아니다(계산은 이 스크립트가 한다).
 창을 닫으면 그 자리에서 멈춘다. 화면에 보이는 것은 시뮬레이션이며 실제 장비의 동작이 아니다.
@@ -111,6 +112,10 @@ def view_conveyor(args, parser) -> int:
         set_by_path(overrides, "conveyor.task.push", False)
     if args.no_slow:
         set_by_path(overrides, "conveyor.task.slow_ratio", None)
+    if args.perception_error is not None:
+        if args.perception_error < 0:
+            parser.error("--perception-error는 0 이상이어야 한다")
+        set_by_path(overrides, "conveyor.perception_error.scale", float(args.perception_error))
     cfg = load_config(args.config, overrides)
     line = cfg.conveyor
     sx = cfg.surface.x_range
@@ -120,6 +125,9 @@ def view_conveyor(args, parser) -> int:
     params = LineParams.from_config(cfg)
     slow_note = "늦추지 않는다" if params.slow_ratio is None else f"혼잡하면 {100 * params.slow_ratio:.0f}%로 늦춘다"
     print(f"집을 수 없는 박스: {'밀어서 떼어 놓는다' if params.push else '밀지 않는다'}. 벨트: {slow_note}.")
+    error_scale = float((line.get("perception_error") or {}).get("scale") or 0.0)
+    if error_scale > 0:
+        print(f"인지 오차: Isaac Sim 쪽 렌더 영상에서 잰 값의 {error_scale:g}배를 씌운다(박스를 못 찾음, 잘못 찾음, 위치·방향·크기·층을 잘못 앎).")
     print("시뮬레이션 화면이다. 실제 장비의 동작이 아니다. 벨트 속도와 간격은 가정한 값이다. 창을 닫으면 멈춘다.", flush=True)
     names = {"placed": "놓음", "no_window": "집을 시간이 없음", "late": "늦음", "grasp_failed": "집기 실패", "double_pick": "두 개가 함께 들림", "dropped": "옮기다 놓침"}
     push_names = {"pushed": "밀었음", "stalled": "밀다가 막힘", "blocked": "내려가다 걸림", "no_window": "밀 시간이 없음", "late": "늦음"}
@@ -158,7 +166,7 @@ def view_conveyor(args, parser) -> int:
         with mujoco.viewer.launch_passive(world.model, world.data, show_left_ui=False, show_right_ui=False) as viewer:
             viewer.cam.lookat[:] = ((sx[0] + sx[1]) / 2.0, -0.04, 0.03)
             viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = 0.55 + 0.9 * (sx[1] - sx[0]), -115.0, -32.0
-            cell, conveyor, pallets = make_line(world, feed, args.seed if endless else None)
+            cell, conveyor, pallets = make_line(world, feed, args.seed if endless else None, seed=args.seed)
             line_state.update(conveyor=conveyor, attempted=set())
             world.step_hooks.append(follow(world, viewer, max(0.05, args.speed)))
             try:
@@ -193,6 +201,7 @@ def main() -> int:
     parser.add_argument("--belt-length", type=float, default=None, help="벨트 길이(m). 하류 끝은 그대로 두고 상류 쪽으로 늘인다. conveyor 설정에서만 쓴다")
     parser.add_argument("--no-push", action="store_true", help="집을 수 없는 박스를 밀지 않는다. conveyor 설정에서만 쓴다")
     parser.add_argument("--no-slow", action="store_true", help="혼잡해도 벨트를 늦추지 않는다. conveyor 설정에서만 쓴다")
+    parser.add_argument("--perception-error", type=float, default=None, help="인지 오차의 배수. 1이 Isaac Sim 쪽에서 잰 값, 0은 오차 없음. conveyor 설정에서만 쓴다")
     args = parser.parse_args()
 
     overrides: dict = {}
