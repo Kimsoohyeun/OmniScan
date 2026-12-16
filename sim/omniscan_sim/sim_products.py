@@ -68,14 +68,19 @@ def reference_looks(cfg: Config) -> dict[int, list[np.ndarray]]:
         for spec in specs:
             world.remove_box(spec.id)
         for spec in specs:
+            empty: dict[str, np.ndarray] = {}  # 카메라마다 빈 영상. 장면이 멈춰 있어 상품마다 한 번만 그린다(치워 둔 박스가 배경에 조금 보여 상품끼리는 다르다)
             for quat in poses:
                 views = [(world.camera.name, (0.0, 0.0, 0.03))]
                 if station:
                     views += [(scan_camera_name(name), (float(station.center[0]), float(station.center[1]), float(cfg.motion.approach_height))) for name in station.cameras]
                 for camera, pos in views:
                     world.put_box(spec.id, pos, quat)
-                    image, label, _ = photo(world, spec.id, camera)
-                    look = appearance(image, label)
+                    if camera not in empty:
+                        with _changed(world, spec.id, True):
+                            empty[camera] = world.render(camera)
+                    with _changed(world, spec.id, False):
+                        image = world.render(camera)
+                    look = appearance(image, auto_label(image, empty[camera]))
                     if look is not None:
                         looks[spec.product].append(look)
             world.remove_box(spec.id)
