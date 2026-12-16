@@ -47,18 +47,29 @@ import math
 import os
 import pickle
 import sys
+import time
 from dataclasses import replace
 from pathlib import Path
 
+_pre = argparse.ArgumentParser(add_help=False)
+_pre.add_argument("--config", default="workcell_line.yaml")
+_pre.add_argument("--out", default="")
+_pre.add_argument("--perception", choices=("gt", "mask", "model"), default="gt")
+_pre.add_argument("--weights", default="")
+_pre_args, _ = _pre.parse_known_args()
 if "--config" not in sys.argv:  # flow를 불러오기 전에 정해야 결과 폴더가 out/flow_line이 된다
     sys.argv += ["--config", "workcell_line.yaml"]
+if not _pre_args.out and _pre_args.perception != "gt":
+    _stem = Path(_pre_args.config).stem.removeprefix("workcell_")
+    sys.argv += ["--out", str(Path(__file__).resolve().parent / "out" / f"flow_{_stem}_{_pre_args.perception}")]
 
 import flow  # noqa: E402  (Isaac Sim을 띄운다)
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
+import perception as perc  # noqa: E402
 from arms import Unreachable, park_q, pusher_tcp  # noqa: E402
 from box_model import FACES, barcode_scale, matrix_to_wxyz  # noqa: E402
-from cell_logic import MAX_TILT, TIP_CLEAR, Box, Tray, _blocked, covered, face_frame, grasps, grip_depth, judge, project, pushes, rect, view_pose  # noqa: E402
+from cell_logic import MAX_TILT, TIP_CLEAR, Box, Tray, _blocked, _sep_axis_overlap, covered, face_frame, grasps, grip_depth, judge, moved, project, pushes, rect, view_pose  # noqa: E402
 from config import load_config  # noqa: E402
 from flow import CLEAR_ABOVE, CLOSED, FIXED_GAP, MATCH_THRESHOLD, OPEN_GAP, decode, flatten_face, log, save  # noqa: E402
 from PIL import Image  # noqa: E402
@@ -68,6 +79,9 @@ from surface_check import EDGE_PX, EDGE_PX_SIDE, MIN_AREA, damage_score  # noqa:
 _extra = argparse.ArgumentParser()
 _extra.add_argument("--only", help="Stage 1 없이 이 박스를 스캔 지점에 놓고 Arm 2 동작만 본다 (예: pile2)")
 _extra.add_argument("--no-movie", action="store_true", help="영상(GIF)을 찍지 않는다")
+_extra.add_argument("--perception", choices=("gt", "mask", "model"), default="gt",
+                    help="Stage 1 박스 인지 방식: gt(정답값), mask(정답 분할+잡음 깊이), model(Mask R-CNN+잡음 깊이)")
+_extra.add_argument("--weights", default="", help="분할 모델 가중치 경로 (기본 out/seg/model_v2.pt)")
 extra, _ = _extra.parse_known_args()
 args = flow.args
 LINE_GAP = 20.0  # 늘어놓을 때 앞뒤 박스 사이 (벨트 방향)
@@ -378,6 +392,157 @@ class LineFlow(flow.Flow):
         self.gallery_start = None
         self.stats |= {"table_jobs": 0, "table_wait_s": 0.0, "reinducted": 0, "damage_checked": 0, "damage_faces": 0,
                        "inspect_boxes": 0, "inspect_shots": 0, "inspect_s": 0.0}
+        self.perception = extra.perception
+        self._perc_rng = np.random.default_rng(0)
+        self._perc_layer: dict[str, int] = {}
+        self._perc_info: dict[str, dict] = {}
+        self._perc_depth: np.ndarray | None = None
+        self._perc_masks: dict[str, np.ndarray] = {}
+        self._perc_step = 0
+        self._perc_cam = perc.camera(cfg, "top") if self.perception != "gt" else None
+        self._seg_model = None
+        self._seg_device = "cuda"
+        self._stage1_picks: dict[str, int] = {}
+        if self.perception != "gt":
+            self.stats |= {"perc_calls": 0, "perc_found": 0, "perc_visible": 0, "perc_ghosts": 0, "perc_time_s": 0.0}
+        if self.perception == "model":
+            import seg_train
+            import torch
+
+            self._seg_device = "cuda" if torch.cuda.is_available() else "cpu"
+            here = Path(__file__).resolve().parent
+            if extra.weights:
+                wpath = Path(extra.weights)
+            elif (here / "out" / "seg" / "model_v2.pt").exists():
+                wpath = here / "out" / "seg" / "model_v2.pt"
+            else:
+                wpath = here / "out" / "seg" / "model.pt"
+            self._seg_model = seg_train.load_model(wpath, device=self._seg_device)
+            log("인지", f"상부 분할 모델 불러옴: {wpath.name} ({self._seg_device})", mode="model", weights=wpath.name, device=self._seg_device)
+
+    # -- Stage 1 상부 RGB-D 인지 --
+    @contextlib.contextmanager
+    def using_perceived(self, boxes: list[Box], target: Box | None = None):
+        """Arm 1 집기·운반·놓기 계산이 정답 대신 인지한 박스 값만 쓰도록 묶는다."""
+        if self.perception == "gt":
+            yield
+            return
+        prev_boxes, prev_map = self._plan_boxes, self._plan_box
+        self._plan_boxes = list(boxes)
+        self._plan_box = {b.id: b for b in boxes}
+        if target is not None:
+            self._plan_box[target.id] = target
+        try:
+            yield
+        finally:
+            self._plan_boxes, self._plan_box = prev_boxes, prev_map
+
+    def is_layer0(self, b: Box) -> bool:
+        """1층(벨트 바닥) 박스인가. 인지 모드에서는 깊이 잡음의 영향이 적은 perceive 분류 층을 쓴다."""
+        if self.perception != "gt" and b.id in self._perc_layer:
+            return self._perc_layer[b.id] == 0
+        return b.bottom < self.z0 + 5
+
+    def perceive_belt(self) -> list[Box]:
+        """상부 카메라 RGB+깊이를 새로 찍어 벨트 위 박스를 인지한다 (캐시하지 않음).
+        반환한 Box 목록은 기록용으로만 정답 박스의 이름을 붙였고, 자세·크기·종류·층은 모두 인지 결과다."""
+        gt_boxes = self.belt_boxes()
+        t0 = time.perf_counter()
+        shot = self.cell.shoot("top", depth=True, segment=True)
+        t_render = time.perf_counter() - t0
+        rgb = shot["rgb"]
+        depth_mm = np.where(np.isfinite(shot["depth"]), shot["depth"] * 1000.0, 0.0).astype(np.float32)
+        noisy_depth = perc.astra_noise(depth_mm, self._perc_rng)
+        ids, labels = shot["seg"]
+        gt_masks = []
+        for b in gt_boxes:
+            box_ids = [k for k, v in labels.items()
+                       if "Boxes" in (parts := str(v).split("/")) and parts.index("Boxes") + 1 < len(parts)
+                       and parts[parts.index("Boxes") + 1] == b.id]
+            gt_masks.append(np.isin(ids, box_ids) if box_ids else np.zeros(ids.shape[:2], bool))
+        visible_gt = sum(int(m.sum()) >= 40 for m in gt_masks)  # seg_train.MIN_AREA
+        if self.perception == "mask":
+            masks = gt_masks
+            scores = [1.0] * len(masks)
+        else:
+            import seg_train
+
+            preds = seg_train.predict(self._seg_model, rgb, device=self._seg_device)
+            masks = [p["mask"] for p in preds]
+            scores = [p["score"] for p in preds]
+        found = perc.perceive_belt(self.cfg, noisy_depth, masks)
+        dt = time.perf_counter() - t0
+        t_infer = dt - t_render
+        pairs, ghost_indices = perc.match_detections(found, masks, gt_boxes, gt_masks, iou_thr=0.3, dist_thr=30.0)
+        est_boxes: list[Box] = []
+        self._perc_layer = {}
+        self._perc_info = {}
+        self._perc_depth = noisy_depth
+        self._perc_masks = {}
+        matched_gt: set[int] = set()
+        matched_names: dict[int, str] = {}
+        for fi, gi, method, mscore in pairs:
+            f, gt_b = found[fi], gt_boxes[gi]
+            matched_gt.add(gi)
+            matched_names[fi] = gt_b.id
+            est_b = perc.perceived_box(f, gt_b.id, self.cfg, self.z0)
+            est_boxes.append(est_b)
+            self._perc_layer[gt_b.id] = int(f["layer"])
+            self._perc_masks[gt_b.id] = masks[f["mask_index"]]
+            gt_type = self.cfg["products"][gt_b.product]["type"]
+            gt_layer = int((gt_b.center[2] - self.z0) > max(gt_b.size) / 2 + 8)
+            pos_mm = float(np.linalg.norm(est_b.center[:2] - gt_b.center[:2]))
+            yaw_deg = float(perc.yaw_error(f["yaw"], gt_b.rot, perc.gt_top_dims({"rot": gt_b.rot, "size": gt_b.size}), gt_b.size))
+            self._perc_info[gt_b.id] = {
+                "pos_mm": round(pos_mm, 2),
+                "yaw_deg": round(yaw_deg, 2),
+                "est_type": f["type"],
+                "gt_type": gt_type,
+                "type_ok": f["type"] == gt_type,
+                "est_layer": int(f["layer"]),
+                "gt_layer": gt_layer,
+                "layer_ok": int(f["layer"]) == gt_layer,
+                "tilt_deg": round(float(f["tilt"]), 1),
+                "match": method,
+                "match_score": round(float(mscore), 3),
+            }
+        ghost_info = [{"xy": [round(float(found[fi]["center"][0]), 1), round(float(found[fi]["center"][1]), 1)],
+                       "type": found[fi]["type"], "score": round(float(scores[found[fi]["mask_index"]]), 3)}
+                      for fi in ghost_indices]
+        missed = [gt_boxes[j].id for j in range(len(gt_boxes)) if j not in matched_gt]
+        self._perc_step += 1
+        self.stats["perc_calls"] += 1
+        self.stats["perc_found"] += len(est_boxes)
+        self.stats["perc_visible"] += visible_gt
+        self.stats["perc_ghosts"] += len(ghost_indices)
+        self.stats["perc_time_s"] = round(self.stats["perc_time_s"] + dt, 3)
+        if self._perc_step <= 5:
+            save(f"perception/step_{self._perc_step:02d}_overlay.png",
+                 perc.draw_overlay(rgb, self._perc_cam, found, masks, self.cfg, self.z0, gt_boxes=None, matched_names=matched_names))
+            save(f"perception/step_{self._perc_step:02d}_compare.png",
+                 perc.draw_overlay(rgb, self._perc_cam, found, masks, self.cfg, self.z0, gt_boxes=gt_boxes, matched_names=matched_names))
+        ghost_txt = f", 유령 {len(ghost_indices)}개 {ghost_info}" if ghost_indices else ""
+        missed_txt = f", 미검출 {missed}" if missed else ""
+        log("인지", f"[{self.perception}] {len(est_boxes)}/{visible_gt}개 찾음 (벨트 {len(gt_boxes)}개){ghost_txt}{missed_txt}, "
+                    f"{dt * 1000:.0f}ms (렌더 {t_render * 1000:.0f} + 추론·깊이 {t_infer * 1000:.0f}ms)",
+            mode=self.perception, step=self._perc_step, found=len(est_boxes), visible=visible_gt, gt_total=len(gt_boxes),
+            ghosts=len(ghost_indices), ghost_info=ghost_info, missed=missed,
+            time_s=round(dt, 4), render_s=round(t_render, 4), infer_s=round(t_infer, 4),
+            boxes=self._perc_info)
+        # 비교용 가정: 인지 결과를 짝지은 박스 이름 순으로 정렬해 gt와 같은 동점 순서 규칙을 따르게 한다
+        est_boxes.sort(key=lambda b: b.id)
+        return est_boxes
+
+    def _log_planned(self, action: str, name: str) -> None:
+        if self.perception == "gt":
+            return
+        info = self._perc_info.get(name)
+        if not info:
+            return
+        log("인지 계획", f"{action} 대상 {name}: 위치 오차 {info['pos_mm']:.1f}mm, 방향 오차 {info['yaw_deg']:.1f}도, "
+                        f"종류 {info['est_type']}(정답 {info['gt_type']}, {'맞음' if info['type_ok'] else '틀림'}), "
+                        f"층 {info['est_layer']}(정답 {info['gt_layer']}, {'맞음' if info['layer_ok'] else '틀림'})",
+            mode=self.perception, action=action, box=name, **info)
 
     # -- 영상 --
     @contextlib.contextmanager
@@ -896,9 +1061,10 @@ class LineFlow(flow.Flow):
     def grasp_box(self, arm, name: str, options, record: bool, refresh=None):
         """좁은 박스(25~30mm)가 더미에서 이웃과 가까울 때만(반듯하고 주변 45mm 안에 이웃 있음) 덜 벌려 내려간다.
         뒤집기 받침에서 12도 기운 채 혼자 놓인 박스는 여유가 필요하므로 폭+20mm를 그대로 쓴다 (seed 9 pile0)."""
-        b = self.cell.box(name)
+        b = self._plan_box[name] if name in self._plan_box else self.cell.box(name)
+        pool = self._plan_boxes if self._plan_boxes is not None else self.cell.pile()
         near_other = any(o.id != name and np.linalg.norm(o.center[:2] - b.center[:2]) < (b.dims[0] + o.dims[0]) / 2 + 45.0
-                         for o in self.cell.pile())
+                         for o in pool)
         self._tight_open = b.tilt <= math.radians(5.0) and near_other
         try:
             return super().grasp_box(arm, name, options, record, refresh=refresh)
@@ -915,7 +1081,8 @@ class LineFlow(flow.Flow):
 
     def carry_height(self, keep_above: float, exclude: str = "") -> float:
         """들고 지나갈 잡는 점의 높이: 든 박스 아랫면이 벨트 위 박스보다 BELT_CLEAR, 놓을 면보다 CLEAR_ABOVE 위. 격리 트레이는 벽이 없는 받침이다."""
-        tops = [b.top + BELT_CLEAR - CLEAR_ABOVE for b in self.cell.pile() if b.id != exclude]
+        pool = self._plan_boxes if self._plan_boxes is not None else self.cell.pile()
+        tops = [b.top + BELT_CLEAR - CLEAR_ABOVE for b in pool if b.id != exclude]
         return max([keep_above, self.z0, *tops]) + CLEAR_ABOVE + (self.held_dims(exclude)[1] if exclude else self.grip_h)
 
     def show_keep_out(self, name: str) -> list:
@@ -1132,7 +1299,7 @@ class LineFlow(flow.Flow):
         same = {k: v for k, v in self.cfg.items() if k not in ("pile", "content")}
         code = b"".join((here / f).read_bytes() for f in ("box_model.py", "surface_check.py"))
         key = hashlib.sha1(json.dumps([DB_CACHE_VERSION, same], sort_keys=True, default=str).encode() + code).hexdigest()[:12]
-        return flow.OUT.parent / "db_cache" / f"{key}.pkl"
+        return flow.ws.OUT / "db_cache" / f"{key}.pkl"
 
     @contextlib.contextmanager
     def aside(self, name: str):
@@ -1465,6 +1632,8 @@ class LineFlow(flow.Flow):
     # -- 벨트 --
     def run_belt(self, stop, reason: str, ref: str | None = None, limit_s: float = 10.0) -> float:
         """벨트를 stop()이 참이 될 때까지 돌린다. 판정이 끝난 박스가 EXIT_X를 지나면 벨트 끝으로 나간 것으로 처리한다."""
+        self._perc_depth = None
+        self._perc_masks = {}
         x0 = self.cell.box(ref).center[0] if ref else 0.0
         self.cell.belt.GetSurfaceVelocityEnabledAttr().Set(True)
         ticks = 0
@@ -1495,7 +1664,7 @@ class LineFlow(flow.Flow):
         ok = {}
         for b in boxes:
             lo, hi = spans[b.id]
-            flat = b.tilt < MAX_TILT and b.bottom < self.z0 + 5 and not covered(b, boxes)
+            flat = b.tilt < MAX_TILT and self.is_layer0(b) and not covered(b, boxes)
             square = b.dims[0] - b.dims[1] < 1  # 끝면으로 선 작은 박스는 위에서 보면 정사각형이라 90도 돌아도 같다
             aligned = abs(math.remainder(b.yaw, math.pi / 2 if square else math.pi)) < YAW_OK
             alone = all(o == b.id or h + LINE_GAP_OK <= lo or hi + LINE_GAP_OK <= l for o, (l, h) in spans.items())
@@ -1509,7 +1678,7 @@ class LineFlow(flow.Flow):
             return None
         front = max(waiting, key=lambda b: b.center[0])
         lo = x_span(front)[0]
-        if front.tilt > MAX_TILT or front.bottom > self.z0 + 5 or covered(front, boxes) or front.center[0] > self.scan_xy[0]:
+        if front.tilt > MAX_TILT or not self.is_layer0(front) or covered(front, boxes) or front.center[0] > self.scan_xy[0]:
             return None
         return front if all(x_span(b)[1] <= lo for b in waiting if b.id != front.id) else None
 
@@ -1573,14 +1742,33 @@ class LineFlow(flow.Flow):
         """반 길이가 half인 박스를 놓을 수 있는 가장 상류 자리. 긴 박스는 벨트 시작 밖으로 나가지 않게 더 하류에 놓는다."""
         return max(SLOT_MIN_X, self.belt_start + half + BELT_END_CLEAR)
 
-    def free_slot(self, boxes: list[Box], moving: str, max_x: float | None = None) -> float | None:
-        """moving을 놓을 빈자리. 다른 박스와 벨트 방향 구간이 LINE_GAP 이상 떨어진 곳 중 가장 하류. 없으면 간격을 좁혀 다시 찾는다."""
+    def free_slot(self, boxes: list[Box], moving: str, max_x: float | None = None, check_depth: bool = False) -> float | None:
+        """moving을 놓을 빈자리. 다른 박스와 벨트 방향 구간이 LINE_GAP 이상 떨어진 곳 중 가장 하류. 없으면 간격을 좁혀 다시 찾는다.
+        check_depth가 참(인지 모드)이면 같은 인지 호출의 잡음 깊이로 발자국 안에 미검출 박스가 없는지 한 번 더 확인한다."""
         spans = [x_span(o) for o in boxes if o.id != moving]
-        half = self.cell.box(moving).dims[0] / 2
+        target = next((o for o in boxes if o.id == moving), None)
+        ref_box = target if target is not None else self.cell.box(moving)
+        half = ref_box.dims[0] / 2
+        size_xy = (float(ref_box.dims[0]), float(ref_box.dims[1]))
+        use_depth = check_depth and self.perception != "gt" and self._perc_depth is not None and self._perc_cam is not None
+        excl = self._perc_masks.get(moving) if use_depth else None
+        depth_skipped: set[float] = set()
         for gap in (LINE_GAP, LINE_GAP_TIGHT):
             for x in sorted(self.slot_xs, reverse=True):
                 if (max_x is None or x <= max_x) and x >= self.slot_min(half) \
                         and all(h + gap <= x - half or x + half + gap <= l for l, h in spans):
+                    if use_depth:
+                        if x in depth_skipped:
+                            continue
+                        occ, n_high, n_valid = perc.slot_occupied(
+                            self._perc_cam, self._perc_depth, self.z0, (x, 0.0), size_xy, exclude_mask=excl
+                        )
+                        if occ:
+                            depth_skipped.add(x)
+                            log("인지", f"놓을 자리 x {x:.0f}에 벨트보다 {perc.SLOT_DEPTH_HEIGHT:.0f}mm 넘게 높은 깊이 점 "
+                                        f"{n_high}/{n_valid}개가 있어 빈자리가 아닌 것으로 보고 건너뜀",
+                                mode=self.perception, box=moving, slot=x, high_pts=n_high, valid_pts=n_valid)
+                            continue
                     return x
         return None
 
@@ -1646,9 +1834,11 @@ class LineFlow(flow.Flow):
         """밀 때 움직이는 턱 뿌리(z0+37mm 이상)가 이웃의 키 큰 박스를 건드리지 않는가."""
         return self._push_back_free(p, boxes, PUSH_ROOT_BACK, PUSH_ROOT_HALF_W, self.z0 + 37.0)
 
-    def push_options(self, boxes: list[Box], todo: list[Box]) -> list:
+    def push_options(self, boxes: list[Box], todo: list[Box], allow_hit_ready: bool = True) -> list:
         """밀기 후보 (줄 서지 않은 박스만). 민 뒤에도 벨트 폭 안(트레이 벽처럼 가장자리에서 3mm), Arm 1이 놓을 수 있는 구간 안에 있어야 한다.
-        푸셔 뒤쪽 손가락·턱이 이웃을 건드리지 않는 후보를 우선 고르되, 그런 후보가 전혀 없으면(seed 5, 8) 멈추지 않고 남은 후보를 쓴다."""
+        푸셔 뒤쪽 손가락·턱이 이웃을 건드리지 않는 후보를 우선 고르되, 그런 후보가 전혀 없으면(seed 5, 8) 남은 후보를 쓴다.
+        단, 이미 줄 선 박스(ready)를 뒤쪽 손가락·턱으로 치는 후보는 하류(+x)나 벨트 옆으로 밀어 Arm 1 범위 밖으로 보내므로(seed 16),
+        하류(+x)로 밀면서 치는 대상이 미는 박스보다 상류이고 도달 여유가 충분한 경우만 예외로 허용한다."""
         half_w = self.cfg["belt"]["width"] / 2 - 3
         bounds = (self.belt_start + 3, max(self.slot_xs) + 40, -half_w, half_w)
         # 밀어서 늘어나는지는 푸셔 판 자리까지 빈 집기로 센다. 집기 후보는 있는데 판 자리가 막힌 박스(seed 17)를 그냥 두면
@@ -1656,16 +1846,27 @@ class LineFlow(flow.Flow):
         free = lambda b, layout: any(self.plate_free(g, b, layout) for d in self._grasp_depths(b)  # noqa: E731
                                      for g in grasps(b, layout, self.tray, d, GRIP_DEPTH))
         # 벨트는 폭이 150mm라 나란히 누운 두 박스를 3cm 넘게 밀면 벨트 밖으로 나간다. 1~2cm만 밀어 틈을 벌리는 후보도 둔다
-        out = pushes(boxes, self.tray, self.depth, GRIP_DEPTH, self.blade[:2], self.z0 + 10, bounds, free, LINE_PUSH_DISTANCES)
-        ids = {b.id for b in todo}
+        push_tray = Tray(1e4, self.z0 + 15.0, self.z0) if self.perception != "gt" else self.tray
+        out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, self.blade[:2], self.z0 + 10, bounds, free, LINE_PUSH_DISTANCES)
+        todo_ids = {b.id for b in todo}
+        ids = {b.id for b in todo if self.is_layer0(b)} if self.perception != "gt" else todo_ids
+        by_id = {b.id: b for b in boxes}
+        ready = [b for b in boxes if b.id not in todo_ids]
+        safe_ready_x = max(self.slot_xs) - 70.0
         arm, tcp = self.cell.arms["arm1"].kin, pusher_tcp(self.blade, self.finger_trim)
         ok = []
         for p in out:
             yaw = math.atan2(-p.direction[1], -p.direction[0])
-            if p.box_id in ids and all(arm.solve_down([*q, self.z0 + 10 + dz], yaw, tcp) is not None for q in (p.start, p.end) for dz in (0, 70)):
-                ok.append(p)
-        ok.sort(key=lambda p: (not self.push_finger_free(p, boxes), not self.push_root_free(p, boxes)))
-        return ok
+            if p.box_id not in ids or not all(arm.solve_down([*q, self.z0 + 10 + dz], yaw, tcp) is not None for q in (p.start, p.end) for dz in (0, 70)):
+                continue
+            hit_ready = [r for r in ready if not self.push_finger_free(p, [r]) or not self.push_root_free(p, [r])]
+            if hit_ready:
+                target_x = float(by_id[p.box_id].center[0])
+                if not allow_hit_ready or p.direction[0] <= 0.3 or any(r.center[0] >= target_x - 10.0 or r.center[0] > safe_ready_x for r in hit_ready):
+                    continue
+            ok.append((p, bool(hit_ready)))
+        ok.sort(key=lambda item: (item[1], not self.push_finger_free(item[0], boxes), not self.push_root_free(item[0], boxes)))
+        return [p for p, _ in ok]
 
     def fails(self, b: Box) -> int:
         """지금 자리에서 집기에 실패한 횟수. 박스가 5mm 넘게 움직였으면 다시 센다."""
@@ -1698,32 +1899,64 @@ class LineFlow(flow.Flow):
         """pickable 목록에서 놓을 자리가 있는 첫 박스를 집어 벨트 가운데에 놓는다."""
         arm = self.cell.arms["arm1"]
         pickable.sort(key=lambda x: (-round(x[0].top), abs(x[1][0].shift)))
-        choice = next(((b, g, s) for b, g in pickable if (s := self.free_slot(boxes, b.id)) is not None), None)
+        choice = next(((b, g, s) for b, g in pickable if (s := self.free_slot(boxes, b.id, check_depth=self.perception != "gt")) is not None), None)
         if choice is None:
             return "no_room"
         b, options, slot = choice
-        box_in_grip = self.grasp_box(arm, b.id, options, record=True, refresh=lambda n=b.id: self.arm1_grasps(
-            self.cell.box(n), self.cell.pile(), max_tilt=max_tilt))
-        if box_in_grip is None:
-            self.pick_fails[b.id] = (self.fails(b) + 1, self.cell.box(b.id).center)
-            arm.park()
-            return "picked"
-        try:
-            self.lift_to_carry(arm, self.z0 + 40, b.id, box_in_grip)
-            extra_z = max(0.0, float(np.abs(box_in_grip[2, :3]) @ (np.asarray(b.size) / 2)) - b.dims[2] / 2) if b.tilt > MAX_TILT else 0.0
-            self.place(arm, b.id, box_in_grip, (slot, 0.0), 0.0, self.z0 + extra_z)
-        except Unreachable as error:
-            log("실패", f"Arm 1이 {b.id}을 x {slot:.0f}에 놓지 못함 ({error}). 놓고 다시 본다", box=b.id)
-            self.release_attach(b.id)
-            arm.gripper(self.jaw_angle(OPEN_GAP), 0.3)
-            arm.park()
-            return "picked"
+        self._log_planned("집기", b.id)
+        if self.perception == "gt":
+            refresh = lambda n=b.id: self.arm1_grasps(self.cell.box(n), self.cell.pile(), max_tilt=max_tilt)  # noqa: E731
+        else:
+            def refresh(n=b.id):
+                arm.park()
+                new_boxes = self.perceive_belt()
+                new_b = next((x for x in new_boxes if x.id == n), None)
+                self._plan_boxes = new_boxes
+                self._plan_box = {x.id: x for x in new_boxes}
+                if new_b is None:
+                    log("집기", f"{n} 재집기 인지에서 보이지 않아 중단한다", box=n)
+                    return []
+                self._log_planned("재집기", n)
+                return self.arm1_grasps(new_b, new_boxes, max_tilt=max_tilt)
+        with self.using_perceived(boxes, b):
+            box_in_grip = self.grasp_box(arm, b.id, options, record=True, refresh=refresh)
+            if box_in_grip is None:
+                if self.perception != "gt":
+                    info = self._perc_info.get(b.id, {})
+                    log("집기", f"{b.id} Stage 1 집기 실패 (인지 오차: 위치 {info.get('pos_mm')}mm, 방향 {info.get('yaw_deg')}도, "
+                                f"종류 {info.get('est_type')} vs 정답 {info.get('gt_type')}, 층 {info.get('est_layer')} vs {info.get('gt_layer')})",
+                        box=b.id, perception_error=info)
+                    fail_center = self._plan_box[b.id].center if b.id in self._plan_box else b.center
+                else:
+                    fail_center = self.cell.box(b.id).center
+                self.pick_fails[b.id] = (self.fails(b) + 1, fail_center)
+                arm.park()
+                return "picked"
+            b_use = self._plan_box.get(b.id, b)
+            try:
+                self.lift_to_carry(arm, self.z0 + 40, b_use.id, box_in_grip)
+                extra_z = max(0.0, float(np.abs(box_in_grip[2, :3]) @ (np.asarray(b_use.size) / 2)) - b_use.dims[2] / 2) if b_use.tilt > MAX_TILT else 0.0
+                self.place(arm, b_use.id, box_in_grip, (slot, 0.0), 0.0, self.z0 + extra_z, prefer_high=True)
+            except Unreachable as error:
+                info = self._perc_info.get(b_use.id) if self.perception != "gt" else None
+                note = f" (인지 종류 {info['est_type']} vs 정답 {info['gt_type']}, 위치 오차 {info['pos_mm']}mm)" if info else ""
+                log("실패", f"Arm 1이 {b_use.id}을 x {slot:.0f}에 놓지 못함 ({error}){note}. 놓고 다시 본다", box=b_use.id)
+                self.release_attach(b_use.id)
+                arm.gripper(self.jaw_angle(OPEN_GAP), 0.3)
+                arm.park()
+                return "picked"
         now = self.cell.box(b.id)
         self.stats["line_picks"] += 1
+        if self.perception != "gt":
+            self._stage1_picks[b.id] = self._stage1_picks.get(b.id, 0) + 1
         square = now.dims[0] - now.dims[1] < 1
         turned = abs(math.degrees(math.remainder(now.yaw, math.pi / 2 if square else math.pi)))
         if np.linalg.norm(now.center[:2] - [slot, 0]) > 15 or turned > math.degrees(YAW_OK) or now.tilt > MAX_TILT:
             self.stats["misplaced"] += 1
+            if self.perception != "gt":
+                info = self._perc_info.get(b.id, {})
+                log("Stage 1", f"{b.id} 잘못 놓임 (인지 오차: 위치 {info.get('pos_mm')}mm, 방향 {info.get('yaw_deg')}도, "
+                               f"종류 {info.get('est_type')} vs 정답 {info.get('gt_type')})", box=b.id, perception_error=info)
         log("Stage 1", f"Arm 1이 {b.id}을 x {slot:.0f}에 길이 방향으로 놓음: 목표에서 {np.linalg.norm(now.center[:2] - [slot, 0]):.1f}mm, "
                        f"길이 방향 {math.degrees(math.remainder(now.yaw, math.pi)):.1f}도", box=b.id, slot=slot, center=now.center)
         return "picked"
@@ -1733,20 +1966,22 @@ class LineFlow(flow.Flow):
         arm = self.cell.arms["arm1"]
         self.step += 1
         save(f"stage1/{self.step:02d}_assist.png", self.cell.shoot("assist")["rgb"])
-        pickable = [(b, g) for b in todo if self.fails(b) < 2 and (g := self.arm1_grasps(b, boxes))]
+        pick_ok = lambda b: self.fails(b) < 2 and (self.perception == "gt" or self._stage1_picks.get(b.id, 0) < 3)  # noqa: E731
+        pickable = [(b, g) for b in todo if pick_ok(b) and (g := self.arm1_grasps(b, boxes))]
         log("Stage 1", f"벨트 위 {len(boxes)}개 중 줄 서지 않은 박스 {[b.id for b in todo]}, 집을 수 있는 것 {[b.id for b, _ in pickable]}",
             boxes={b.id: b.center for b in boxes}, todo=[b.id for b in todo])
         if pickable:
             return self._stage1_pick(boxes, pickable)
         for p in self.push_options(boxes, todo)[:4]:
             try:
+                self._log_planned("밀기", p.box_id)
                 self.push(p)
                 return "pushed"
             except Unreachable as error:
                 log("Stage 1", f"{p.box_id} 밀기 자세가 닿지 않음 ({error}). 다음 후보", box=p.box_id)
                 arm.park()
         # 반듯이 놓인 집기·밀기 후보가 모두 없으면, 위층에 비스듬히 얹힌(15~25도) 박스를 집어 더미를 푼다 (seed 15)
-        tilted = [(b, g) for b in todo if MAX_TILT < b.tilt <= PILE_MAX_TILT and self.fails(b) < 2
+        tilted = [(b, g) for b in todo if MAX_TILT < b.tilt <= PILE_MAX_TILT and pick_ok(b)
                   and (g := self.arm1_grasps(b, boxes, max_tilt=PILE_MAX_TILT))]
         if tilted:
             log("Stage 1", f"반듯한 집기·밀기 후보가 없어 기운 위층 박스 {[b.id for b, _ in tilted]}을 집어 본다",
@@ -1756,7 +1991,7 @@ class LineFlow(flow.Flow):
         return "stuck"
 
     def explain_stuck(self, boxes: list[Box], todo: list[Box]) -> None:
-        """Arm 1이 집지도 밀지도 못할 때 박스마다 까닭을 남긴다 (자세는 정답값)."""
+        """Arm 1이 집지도 밀지도 못할 때 박스마다 까닭을 남긴다."""
         reasons = {}
         for b in todo:
             why = []
@@ -1764,7 +1999,7 @@ class LineFlow(flow.Flow):
                 why.append(f"{math.degrees(b.tilt):.0f}도 기움")
             if covered(b, boxes):
                 why.append("위에 박스가 얹힘")
-            if b.bottom > self.z0 + 5:
+            if not self.is_layer0(b):
                 why.append(f"바닥에서 {b.bottom - self.z0:.0f}mm 떠 있음")
             all_g = grasps(b, boxes, self.tray, self.depth, GRIP_DEPTH)
             reach = self.reachable("arm1", b, boxes)
@@ -1772,19 +2007,129 @@ class LineFlow(flow.Flow):
                 why.append(f"집기 후보 {len(all_g)}개 중 팔이 닿는 것 {len(reach)}개, 푸셔 자리까지 빈 것 {len(self.arm1_grasps(b, boxes))}개")
             if self.fails(b) >= 2:
                 why.append("이 자리에서 집기 두 번 실패")
+            if self.perception != "gt" and self._stage1_picks.get(b.id, 0) >= 3:
+                why.append("같은 박스를 3번 넘게 다시 놓아도 줄이 맞지 않음")
             reasons[b.id] = ", ".join(why) or "까닭 모름"
-        log("Stage 1", "Arm 1이 집지도 밀지도 못하는 까닭: " + "; ".join(f"{k} ({v}, x {self.cell.box(k).center[0]:.0f})" for k, v in reasons.items()),
+        by_id = {b.id: b for b in boxes}
+        log("Stage 1", "Arm 1이 집지도 밀지도 못하는 까닭: " + "; ".join(f"{k} ({v}, x {by_id[k].center[0]:.0f})" for k, v in reasons.items()),
             reasons=reasons, poses={b.id: {"center": b.center.round(1).tolist(), "rot": b.rot.round(4).tolist()} for b in boxes})
+
+    def _arm1_reaches_alone(self, b: Box) -> bool:
+        """이웃을 치웠을 때 Arm 1이 이 박스에 닿을 수 있는가 (벨트 이동 안전 확인용)."""
+        if b.tilt <= PILE_MAX_TILT:
+            return bool(self.arm1_grasps(b, [b], max_tilt=max(MAX_TILT, min(PILE_MAX_TILT, b.tilt + 0.02))))
+        upright = Box(b.id, b.product, np.array([b.center[0], b.center[1], self.z0 + b.dims[2] / 2]), rot_z(b.yaw), b.dims, "")
+        return bool(self.arm1_grasps(upright, [upright], max_tilt=MAX_TILT))
+
+    def _free_spot_2d(self, boxes: list[Box], b: Box, check_depth: bool = False) -> tuple[float, float] | None:
+        """1차원 줄 세우기 자리(y=0)가 없을 때, 집을 수 있는 박스를 평평하게 치워 앞쪽 박스를 풀 벨트 위 2차원 빈자리."""
+        others = [o for o in boxes if o.id != b.id]
+        half_l, half_w = b.dims[0] / 2, b.dims[1] / 2
+        y_lim = self.cfg["belt"]["width"] / 2 - half_w - 5.0
+        if y_lim < 0:
+            return None
+        use_depth = check_depth and self.perception != "gt" and self._perc_depth is not None and self._perc_cam is not None
+        excl = self._perc_masks.get(b.id) if use_depth else None
+        for sx in np.arange(self.slot_min(half_l), max(self.slot_xs) + 0.1, 10.0):
+            for sy in sorted(np.arange(-y_lim, y_lim + 0.1, 5.0), key=lambda v: -abs(v)):
+                cand = Box(b.id, b.product, np.array([float(sx), float(sy), self.z0 + b.dims[2] / 2]), np.eye(3), b.dims, "")
+                if any(_sep_axis_overlap(cand.footprint(), o.footprint(), margin=10.0) for o in others):
+                    continue
+                if not any(g.shift == 0 for g in self.arm1_grasps(cand, [cand, *others])):
+                    continue
+                if use_depth:
+                    occ, _, _ = perc.slot_occupied(self._perc_cam, self._perc_depth, self.z0, (sx, sy), (b.dims[0], b.dims[1]), exclude_mask=excl)
+                    if occ:
+                        continue
+                return float(sx), float(sy)
+        return None
+
+    def set_aside(self, boxes: list[Box], todo: list[Box]) -> bool:
+        """놓을 자리도 스캔 지점으로 보낼 박스도 없을 때, 집을 수 있는 todo 박스를 벨트 위 2차원 빈자리로 옮겨 막힌 앞 박스를 푼다."""
+        arm = self.cell.arms["arm1"]
+        pick_ok = lambda b: self.fails(b) < 2 and (self.perception == "gt" or self._stage1_picks.get(b.id, 0) < 3)  # noqa: E731
+        front_x = max(b.center[0] for b in todo)
+        for max_tilt in (MAX_TILT, PILE_MAX_TILT):
+            cands = [(b, g) for b in todo if pick_ok(b) and b.tilt <= max_tilt and (g := self.arm1_grasps(b, boxes, max_tilt=max_tilt))]
+            cands.sort(key=lambda x: (-round(x[0].top), -x[0].center[0]))
+            for b, options in cands:
+                spot = self._free_spot_2d(boxes, b, check_depth=self.perception != "gt")
+                if spot is None:
+                    continue
+                if b.tilt <= MAX_TILT and self.is_layer0(b) and spot[0] >= b.center[0] - 20.0 and b.center[0] < front_x - 10.0:
+                    continue
+                log("Stage 1", f"줄 세울 자리가 없어 {b.id}을 벨트 위 빈자리 ({spot[0]:.0f}, {spot[1]:.0f})로 옮겨 앞 박스를 푼다",
+                    box=b.id, spot=list(spot))
+                self._log_planned("치우기", b.id)
+                with self.using_perceived(boxes, b):
+                    box_in_grip = self.grasp_box(arm, b.id, options, record=True)
+                    if box_in_grip is None:
+                        arm.park()
+                        return False
+                    b_use = self._plan_box.get(b.id, b)
+                    try:
+                        self.lift_to_carry(arm, self.z0 + 40, b_use.id, box_in_grip)
+                        extra_z = max(0.0, float(np.abs(box_in_grip[2, :3]) @ (np.asarray(b_use.size) / 2)) - b_use.dims[2] / 2) if b_use.tilt > MAX_TILT else 0.0
+                        self.place(arm, b_use.id, box_in_grip, spot, 0.0, self.z0 + extra_z, prefer_high=True)
+                    except Unreachable as error:
+                        log("실패", f"Arm 1이 {b_use.id}을 ({spot[0]:.0f}, {spot[1]:.0f})에 치우지 못함 ({error})", box=b_use.id)
+                        self.release_attach(b_use.id)
+                        arm.gripper(self.jaw_angle(OPEN_GAP), 0.3)
+                        arm.park()
+                        return False
+                self.stats["line_picks"] += 1
+                if self.perception != "gt":
+                    self._stage1_picks[b.id] = self._stage1_picks.get(b.id, 0) + 1
+                return True
+        return False
+
+    def _todo_safe_after_belt(self, todo: list[Box], dx: float) -> bool:
+        """벨트를 dx만큼 움직인 뒤에도 아직 줄 서지 않은(todo) 박스가 Arm 1이 닿는 범위를 벗어나지 않는가."""
+        if dx <= 0:
+            return False
+        max_slot = max(self.slot_xs)
+        # 벨트 정지 오차와 인지 오차 여유(5mm)를 더해 확인한다
+        shift = np.array([dx + 5.0, 0.0])
+        for b in todo:
+            if b.center[0] + dx > max_slot:
+                return False
+            if self._arm1_reaches_alone(b) and not self._arm1_reaches_alone(moved(b, shift)):
+                return False
+        return True
 
     def make_room(self, boxes: list[Box], todo: list[Box]) -> bool:
         """뒤쪽에 박스 하나 놓을 자리가 나도록 벨트를 움직인다. 줄 서지 않은 박스가 Arm 1이 닿는 곳을, 줄 선 박스가 스캔 지점을 넘지 않을 때만."""
         rear = min(x_span(b)[0] for b in boxes)
-        half = max(b.dims[0] for b in todo) / 2
         todo_ids = {b.id for b in todo}
         ahead = [b.center[0] for b in boxes if b.id not in self.done and b.id not in todo_ids]
-        limit = min([self.scan_xy[0] - max(ahead) if ahead else 1e9, max(self.slot_xs) - max(b.center[0] for b in todo)])
-        need = next((n for gap in (LINE_GAP, LINE_GAP_TIGHT) if 0 < (n := self.slot_min(half) + half + gap - rear + 2) <= limit), None)
+        ahead_limit = self.scan_xy[0] - max(ahead) if ahead else 1e9
+        # 지금 집을 수 있는 todo 박스가 들어갈 만큼만 움직인다 (집지 못할 긴 박스 때문에 불필요하게 멀리 밀지 않는다)
+        pickable_todo = [b for b in todo if self.arm1_grasps(b, boxes)] or todo
+        need = None
+        blocked_by_reach = False
+        for half in sorted({b.dims[0] / 2 for b in pickable_todo}, reverse=True):
+            for gap in (LINE_GAP, LINE_GAP_TIGHT):
+                cand = self.slot_min(half) + half + gap - rear + 2
+                if 0 < cand <= ahead_limit:
+                    if self._todo_safe_after_belt(todo, cand):
+                        need = cand
+                        break
+                    blocked_by_reach = True
+            if need is not None:
+                break
         if need is None:
+            # 판정이 끝나 벨트에 남은 박스를 내보내는 짧은 이동으로 빈자리가 나는지 확인한다
+            done_boxes = [b for b in boxes if b.id in self.done]
+            if done_boxes:
+                cand = EXIT_X - min(b.center[0] for b in done_boxes) + 2
+                if 0 < cand <= ahead_limit and self._todo_safe_after_belt(todo, cand):
+                    sim = [moved(b, np.array([cand, 0.0])) for b in boxes if not (b.id in self.done and b.center[0] + cand > EXIT_X)]
+                    if any(self.free_slot(sim, b.id) is not None for b in pickable_todo):
+                        need = cand
+        if need is None:
+            if blocked_by_reach:
+                log("벨트", f"놓을 자리를 만들려던 벨트 이동이 줄 서지 않은 박스 {[b.id for b in todo]}를 Arm 1 범위 밖으로 밀어 움직이지 않는다",
+                    todo=[b.id for b in todo])
             return False
         ref = min(boxes, key=lambda b: b.center[0]).id
         x0 = self.cell.box(ref).center[0]
@@ -2017,7 +2362,7 @@ class LineFlow(flow.Flow):
         self.finish_run()
 
     def run_line(self) -> None:
-        judged, pushes_in_row, line_done, gave_up = 0, 0, False, False
+        judged, pushes_in_row, stage1_actions, set_asides, line_done, gave_up = 0, 0, 0, 0, False, False
         line_movie = self.film("line_stage1", "movie_line", 20)
         line_movie.__enter__()
         while judged < args.boxes:
@@ -2027,9 +2372,9 @@ class LineFlow(flow.Flow):
                 continue
             if self.reinduct_buffered():
                 continue
-            boxes = self.belt_boxes()
-            waiting = [b for b in boxes if b.id not in self.done]
-            if not waiting:
+            gt_boxes = self.belt_boxes()
+            gt_waiting = [b for b in gt_boxes if b.id not in self.done]
+            if not gt_waiting:
                 if self.table_job is not None:  # 벨트가 비었다: 턴테이블 촬영이 끝나 다시 올라올 박스가 있을 수 있다
                     self.table_job_wait_safely()
                     continue
@@ -2041,17 +2386,50 @@ class LineFlow(flow.Flow):
                     self.fail(name, RuntimeError("신상품 트레이에 둔 박스를 다시 올릴 자리가 없다"))
                     continue
                 break
+            if self.perception == "gt":
+                boxes = gt_boxes
+            else:
+                boxes = self.perceive_belt()
+            waiting = [b for b in boxes if b.id not in self.done]
+            if not waiting:
+                if self.clear_scan(gt_boxes):
+                    gave_up = False
+                    continue
+                log("인지", f"벨트 위 미처리 박스 {[b.id for b in gt_waiting]} 중 인지된 박스가 없다. 사람 호출",
+                    mode=self.perception, missed=[b.id for b in gt_waiting])
+                break
             state = self.lined_up(boxes)
             todo = [b for b in waiting if not state[b.id]]
             ready = [b for b in waiting if state[b.id]]
             if todo and not gave_up:
                 result = self.stage1_step(boxes, todo)
+                stage1_actions += 1
                 pushes_in_row = pushes_in_row + 1 if result == "pushed" else 0
-                if result == "picked" or (result == "pushed" and pushes_in_row < 4):
+                if self.perception != "gt" and stage1_actions >= 20:
+                    gave_up = True
+                    log("Stage 1", f"인지 오차로 Stage 1 동작이 {stage1_actions}회 이어져 줄 세우기를 멈춘다", todo=[b.id for b in todo])
+                elif result == "picked" or (result == "pushed" and pushes_in_row < 4):
                     continue
-                if result == "no_room" and self.make_room(boxes, todo):
+                elif result == "no_room" and self.make_room(boxes, todo):
                     continue
-                if result != "no_room":
+                elif result == "no_room":
+                    # 벨트를 안전하게 움직일 수 없고 앞쪽에 보낼 줄 선 박스도 없으면, 밀기 대안을 시도한다
+                    front_ok = bool(ready) and not (todo and max(b.center[0] for b in todo) > max(b.center[0] for b in ready))
+                    if not front_ok and pushes_in_row < 4:
+                        pushed_alt = False
+                        for p in self.push_options(boxes, todo, allow_hit_ready=False)[:4]:
+                            try:
+                                self._log_planned("밀기", p.box_id)
+                                self.push(p)
+                                pushes_in_row += 1
+                                pushed_alt = True
+                                break
+                            except Unreachable as error:
+                                log("Stage 1", f"{p.box_id} 밀기 자세가 닿지 않음 ({error}). 다음 후보", box=p.box_id)
+                                self.cell.arms["arm1"].park()
+                        if pushed_alt:
+                            continue
+                elif result != "no_room":
                     gave_up = True
                     log("Stage 1", f"Arm 1이 더 할 수 있는 일이 없다 ({'밀기만 4번 이어짐' if result == 'pushed' else result}). "
                                    f"줄 선 박스만 처리하고 사람을 부른다", todo=[b.id for b in todo])
@@ -2072,6 +2450,10 @@ class LineFlow(flow.Flow):
                 direct = front is None
                 front = front or self.arm2_direct(boxes)
                 if front is None and self.hand_off(boxes):
+                    gave_up = False
+                    continue
+                if front is None and todo and set_asides < 2 and self.set_aside(boxes, todo):
+                    set_asides += 1
                     gave_up = False
                     continue
                 if front is None:
@@ -2097,7 +2479,8 @@ class LineFlow(flow.Flow):
                     a.park()
                 self.release_attach(front.id)
                 self.finish(front.id)
-            gave_up, pushes_in_row = False, 0  # 벨트가 움직이고 자리가 났으니 남은 더미를 다시 본다
+            gave_up, pushes_in_row, stage1_actions, set_asides = False, 0, 0, 0  # 벨트가 움직이고 자리가 났으니 남은 더미를 다시 본다
+            self._stage1_picks.clear()
         if not line_done:
             line_movie.__exit__(None, None, None)
         if self.table_job is not None:
