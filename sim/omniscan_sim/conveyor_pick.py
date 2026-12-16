@@ -10,18 +10,22 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from typing import Callable
 
 import numpy as np
 
 from .config import Config
-from .ik import GripperGeometry, wrap_angle
+from .ik import GripperGeometry, angle_diff, wrap_angle
 from .interfaces import BoxObservation, Clock, GraspMonitor, PlaceTarget, PushAction, SkillResult
-from .line_interfaces import MovingPicker, MovingPusher
-from .primitives import ArmDriver, IKPicker
+from .line_interfaces import MovingPicker, MovingPusher, ShowStation
+from .primitives import ArmDriver, GraspChoice, IKPicker
 
 
 REACH_MAX = 0.29  # 어깨 회전축에서 그리퍼 끝까지 닿는 가장 먼 수평 거리보다 조금 큰 값. 먼저 거르는 데만 쓴다
+WIDER_THAN_SEEN = 0.04  # 잡은 그리퍼 각도가 본 폭에서 예상한 각도보다 이만큼(rad) 넘게 벌어져 있으면 박스가 본 것보다 넓은 것이다
+RELEASE_EXTRA = 0.03  # 그때 놓으면서 더 벌리는 여유(rad)
+END_GRIP_MARGIN = 0.003  # 끝 쪽을 잡을 때 손가락을 박스 끝에서 이만큼 안쪽에 둔다
 
 
 @dataclass(frozen=True)
@@ -89,7 +93,7 @@ class TrackingPicker(IKPicker, MovingPicker):
         phase(t.lift_time, rel_touch, rel_touch, finger_z, top)
         return frames, close_at, lift_at
 
-    def _plan_moving(self, box: BoxObservation, stamp: float, velocity, target: PlaceTarget | None) -> dict | None:
+    def _plan_moving(self, box: BoxObservation, stamp: float, velocity, target: PlaceTarget | ShowStation | None) -> dict | None:
         key = (box, stamp, tuple(velocity), target, round(self.clock.now(), 3))
         if self._moving_cache is not None and self._moving_cache[0] == key:
             return self._moving_cache[1]
@@ -119,7 +123,7 @@ class TrackingPicker(IKPicker, MovingPicker):
         """어깨 회전축에서의 거리로 먼저 거른다. 닿을 리 없는 자리의 역기구학을 풀지 않으려는 것이다."""
         return 0.04 <= float(np.linalg.norm(np.asarray(point[:2]) - self._pan_xy)) <= REACH_MAX
 
-    def _make_moving_plan(self, box: BoxObservation, stamp: float, velocity: np.ndarray, target: PlaceTarget | None) -> dict | None:
+    def _make_moving_plan(self, box: BoxObservation, stamp: float, velocity: np.ndarray, target: PlaceTarget | ShowStation | None) -> dict | None:
         grasp = self.choose_grasp(box)
         if grasp is None or box.size[2] <= float(self.grasp.floor_clearance) + 0.004:
             return None
@@ -129,7 +133,11 @@ class TrackingPicker(IKPicker, MovingPicker):
         open_angle = self._open_for(grasp.width, box.top_height - finger_z)
         if open_angle is None:
             return None
+        hold_angle = self.gripper.angle_to_clear(grasp.width, box.top_height - finger_z)  # 본 폭의 박스를 잡았을 때의 각도
         center_seen = np.array(box.position[:2])
+        # 들어 보일 박스가 길어서 돌려 잡을 수 없으면 끝 쪽을 잡는다. 가운데를 잡으면 손가락이 긴 옆면의 바코드를 가린다.
+        end_shift = self._end_grip(box, grasp, velocity) if isinstance(target, ShowStation) else np.zeros(2)
+        center_seen = center_seen + end_shift
         now = self.clock.now()
         one_way = box.grasp_yaw is not None and not box.grasp_reversible
         yaws = (grasp.yaw,) if one_way else (grasp.yaw, wrap_angle(grasp.yaw + math.pi))
@@ -162,11 +170,19 @@ class TrackingPicker(IKPicker, MovingPicker):
                     continue  # 그 시각까지 박스 위에 가 있을 수 없다. 더 늦은 시각을 찾는다
                 plan = {
                     "start": start, "above": above, "path": path, "close_at": close_at, "lift_at": lift_at,
-                    "yaw": pick_yaw, "width": grasp.width, "open": open_angle,
+                    "yaw": pick_yaw, "width": grasp.width, "open": open_angle, "hold": hold_angle,
+                    "grasp": grasp, "below": below,
+                    # 박스 중심이 잡은 자리에서 옆으로(집는 방향을 왼쪽으로 90° 돌린 쪽) 벗어난 거리. 끝 쪽을 잡았을 때만 0이 아니다
+                    "lateral": float(-end_shift @ np.array([-n[1], n[0]])),
                 }
                 if target is None:
                     return plan
                 touch_end = end_center + rel_touch
+                if isinstance(target, ShowStation):  # 판독 자리의 첫 자세까지 갈 수 있어야 한다
+                    show = self._first_show(touch_end, pick_yaw, grasp, target, path[-1])
+                    if show is not None:
+                        return {**plan, "show": show}
+                    continue
                 place = self._place_paths(touch_end, pick_yaw, grasp, below, target, path[-1])
                 if place is not None:
                     return {**plan, **place[1]}
@@ -179,24 +195,124 @@ class TrackingPicker(IKPicker, MovingPicker):
         plan = self._plan_moving(box, stamp, velocity, target)
         return None if plan is None else max(0.0, plan["start"] - self.clock.now())
 
+    def show_delay(self, box: BoxObservation, stamp: float, velocity, station: ShowStation) -> float | None:
+        plan = self._plan_moving(box, stamp, velocity, station)
+        return None if plan is None else max(0.0, plan["start"] - self.clock.now())
+
+    # ---- 판독 자리 ----
+    def _end_grip(self, box: BoxObservation, grasp: GraspChoice, velocity: np.ndarray) -> np.ndarray:
+        """잡는 자리를 박스 중심에서 옮기는 양. 잡지 않는 쪽이 그리퍼보다 길 때만 그 끝 쪽으로 옮긴다.
+
+        두 끝 가운데 하류 쪽을 잡는다. 하류의 박스는 먼저 처리해 비어 있고, 상류 쪽 끝에는 뒤따르는 박스가 붙어 있을 수 있다.
+        """
+        across = grasp.offset > math.pi / 4.0  # 길이 방향과 직각으로 집는다(손가락이 긴 옆면에 닿는다)
+        other = box.size[0] if across else box.size[1]
+        shift = other / 2.0 - float(self.grasp.finger_width) / 2.0 - END_GRIP_MARGIN
+        if other <= float(self.grasp.max_width) or shift <= 0.0:
+            return np.zeros(2)
+        along = box.yaw if across else box.yaw + math.pi / 2.0
+        toward = shift * np.array([math.cos(along), math.sin(along)])
+        return -toward if float(toward @ velocity) < 0.0 else toward
+
+    def _show_tip(self, station: ShowStation, yaw: float, width: float) -> np.ndarray:
+        """잡은 자리가 판독 자리에 오게 하는 그리퍼 끝의 자리. 그리퍼 끝은 고정 손가락 쪽에 있다.
+
+        끝 쪽을 잡은 박스는 중심이 판독 자리에서 옆으로 벗어난다(카메라의 시야 안이다). 중심을 맞추면 팔이 닿지 않는 자세가 생긴다.
+        """
+        n = np.array([math.cos(yaw), math.sin(yaw)])
+        return np.array([*(np.array(station.center) - n * (width / 2.0 - float(self.pick.press))), self.driver.params.approach_height])
+
+    def _turn(self, start, end, yaw_from: float, yaw_to: float, q_init) -> list[np.ndarray] | None:
+        """그리퍼 끝을 `start`에서 `end`로 옮기며 집는 방향을 돌리는 경로. 손목이 못 도는 쪽이 있어 양쪽으로 돌려 본다."""
+        start, end = np.asarray(start, dtype=float), np.asarray(end, dtype=float)
+        short = angle_diff(yaw_to, yaw_from)
+        turns = [short, short - math.copysign(2.0 * math.pi, short)] if abs(short) > 1e-6 else [0.0]
+        if abs(abs(short) - math.pi) < 1e-6:
+            turns = [math.pi, -math.pi]
+        for turn in turns:
+            count = max(2, int(math.ceil(max(abs(turn) / math.radians(8.0), float(np.linalg.norm(end - start)) / (self.driver.params.waypoint_step * 1.5)))))
+            points = [start + (end - start) * index / count for index in range(count + 1)]
+            yaws = [wrap_angle(yaw_from + turn * index / count) for index in range(count + 1)]
+            path = self.driver._chain(points, yaws, q_init, False)
+            if path is not None:
+                return path
+        return None
+
+    def _show_order(self, station: ShowStation, yaw_now: float) -> list[tuple[int, float]]:
+        """보이는 자세의 순서: 지금 방향에서 가까운 것부터. (자세 번호, 방향각)."""
+        return sorted(enumerate(station.yaws), key=lambda item: abs(angle_diff(item[1], yaw_now)))
+
+    def _first_show(self, touch, pick_yaw: float, grasp: GraspChoice, station: ShowStation, q_start) -> tuple[int, float, list[np.ndarray]] | None:
+        """들어 올린 자리에서 판독 자리의 첫 자세까지 가는 경로. (자세 번호, 방향각, 경로)."""
+        top = self.driver.params.approach_height
+        for index, yaw in self._show_order(station, pick_yaw):
+            path = self._turn([*touch, top], self._show_tip(station, yaw, grasp.width), pick_yaw, yaw, q_start)
+            if path is not None:
+                return index, yaw, path
+        return None
+
+    def _place_from(self, tip, yaw: float, grasp: GraspChoice, below: float, target: PlaceTarget, lateral: float = 0.0) -> dict | None:
+        """지금 든 자리에서 `target`에 놓는 경로들."""
+        place = self._place_paths(np.asarray(tip[:2]), yaw, grasp, below, target, self.driver.q, lateral)
+        return None if place is None else place[1]
+
+    def _put_down(self, place: dict, open_angle: float, hold_angle: float | None) -> None:
+        """옮겨서 내려놓고 물러나 올라온다. 박스가 본 것보다 넓게 잡혀 있으면 그만큼 더 벌린다."""
+        driver, arm = self.driver, self.driver.arm
+        carry_speed = float(self.pick.carry_speed)
+        if place["carry"]:  # 이미 놓을 자리 위에 와 있으면 비어 있다
+            driver.follow(place["carry"], carry_speed)
+            driver.settle()
+        driver.follow(place["lower"], carry_speed)
+        driver.settle()
+        arm.set_gripper(self._release_angle(open_angle, hold_angle), float(self.pick.open_time))
+        driver.follow(place["back"], 0.05)
+        driver.follow(place["rise"])
+
+    def _release_angle(self, open_angle: float, hold_angle: float | None) -> float:
+        """놓을 때 벌리는 각도. 벌리는 각도는 본 폭에서 정한 것이라, 박스가 본 것보다 넓으면(잡은 각도가 예상보다
+        벌어져 있다) 그 각도로는 박스가 손가락에 끼인 채 끌려 나온다. 그때는 잡은 각도에서 같은 만큼 더 벌린다."""
+        held = float(self.driver.arm.gripper_position())
+        if hold_angle is not None and held - hold_angle > WIDER_THAN_SEEN:
+            return max(open_angle, min(float(self.gripper.angles[-1]), held + (open_angle - hold_angle) + RELEASE_EXTRA))
+        return open_angle
+
     # ---- 실행 ----
     def pick_moving(self, box: BoxObservation, stamp: float, velocity, target: PlaceTarget) -> SkillResult:
         started = self.clock.now()
         plan = self._plan_moving(box, stamp, velocity, target)
         if plan is None:
             return SkillResult(False, "no_window", 0.0, "닿는 범위 안에서 따라가며 집을 시간이 없다")
+        failed = self._grab(box, plan, started)
+        if failed is not None:
+            return failed
+        driver, arm = self.driver, self.driver.arm
+        width, open_angle = plan["width"], plan["open"]
+        # 옮겨서 놓기 (놓을 자리는 멈춰 있다)
+        driver.follow(plan["carry"], float(self.pick.carry_speed))
+        driver.settle()
+        if box.id not in self.monitor.raised(float(self.pick.lift_check)) or not self._holding(width):
+            arm.set_gripper(open_angle, float(self.pick.open_time))
+            return self._finish(started, False, "dropped", "옮기다가 놓쳤다")
+        self._put_down({**plan, "carry": []}, open_angle, plan["hold"])
+        return self._finish(started, True, "placed")
+
+    def _finish(self, started: float, success: bool, status: str, detail: str = "", extra: tuple[int, ...] = ()) -> SkillResult:
+        self.driver.go_home()
+        self.driver.settle()
+        return SkillResult(success, status, self.clock.now() - started, detail, extra)
+
+    def _grab(self, box: BoxObservation, plan: dict, started: float) -> SkillResult | None:
+        """박스가 올 자리 위에서 기다렸다가 벨트를 따라가며 집어 든다. 실패하면 그 결과를, 들었으면 None을 돌려준다."""
         driver, arm, t = self.driver, self.driver.arm, self.track
         width, open_angle = plan["width"], plan["open"]
         closed = self.gripper.closed_angle
-        carry_speed = float(self.pick.carry_speed)
         rise = float(self.pick.lift_check)
         path, close_at, lift_at = plan["path"], plan["close_at"], plan["lift_at"]
         descend_steps = max(1, int(round(t.descend_time / t.step)))
 
         def finish(success: bool, status: str, detail: str = "", extra: tuple[int, ...] = ()) -> SkillResult:
-            driver.go_home()
-            driver.settle()
-            return SkillResult(success, status, self.clock.now() - started, detail, extra)
+            return self._finish(started, success, status, detail, extra)
 
         def straight_up() -> None:
             """지금 자리에서 곧게 올라간다(따라가지 않는다)."""
@@ -240,23 +356,120 @@ class TrackingPicker(IKPicker, MovingPicker):
             tip = driver.tip()
             down = driver.plan_line(tip, [tip[0], tip[1], float(self._finger_height(box)[0])], plan["yaw"], driver.q, False)
             if down:
-                driver.follow(down[1:], carry_speed)
+                driver.follow(down[1:], float(self.pick.carry_speed))
             arm.set_gripper(open_angle, float(self.pick.open_time))
             straight_up()
             return finish(False, "double_pick", "두 개 이상이 함께 들렸다", extra)
+        return None
 
-        # 옮겨서 놓기 (놓을 자리는 멈춰 있다)
-        driver.follow(plan["carry"], carry_speed)
-        driver.settle()
-        if box.id not in self.monitor.raised(rise) or not self._holding(width):
+    def pick_show_place(
+        self,
+        box: BoxObservation,
+        stamp: float,
+        velocity,
+        station: ShowStation,
+        read: Callable[[], PlaceTarget | None],
+        fallback: PlaceTarget,
+        regrasp: bool = False,
+    ) -> SkillResult:
+        started = self.clock.now()
+        plan = self._plan_moving(box, stamp, velocity, station)
+        if plan is None:
+            return SkillResult(False, "no_window", 0.0, "닿는 범위 안에서 따라가며 집어 판독 자리로 가져갈 시간이 없다")
+        failed = self._grab(box, plan, started)
+        if failed is not None:
+            return failed
+        driver, arm = self.driver, self.driver.arm
+        grasp, below, width, open_angle, hold_angle = plan["grasp"], plan["below"], plan["width"], plan["open"], plan["hold"]
+        lateral = plan["lateral"]
+        speed = float(self.pick.carry_speed)
+
+        def lost() -> bool:
+            return box.id not in self.monitor.raised(float(self.pick.lift_check)) or not self._holding(width)
+
+        def show(first: tuple[int, float, list[np.ndarray]] | None, yaw_now: float, tag: str) -> tuple[PlaceTarget | None, float, str]:
+            """자세를 차례로 보인다. (읽혀서 놓을 자리 또는 None, 지금 집는 방향, 읽힌 때의 표시)."""
+            order = [(first[0], first[1])] + [item for item in self._show_order(station, first[1]) if item[0] != first[0]] if first else self._show_order(station, yaw_now)
+            for step, (index, yaw) in enumerate(order):
+                path = first[2] if first and step == 0 else self._turn(driver.tip(), self._show_tip(station, yaw, width), yaw_now, yaw, driver.q)
+                if path is None:
+                    continue  # 그 자세로는 돌릴 수 없다
+                driver.follow(path, speed)
+                yaw_now = yaw
+                arm.wait(station.dwell)
+                target = read()
+                if target is not None:
+                    return target, yaw_now, f"read:{tag}{index}"
+            return None, yaw_now, "unread"
+
+        target, yaw_now, note = show(plan["show"], plan["yaw"], "")
+        if lost():
             arm.set_gripper(open_angle, float(self.pick.open_time))
-            return finish(False, "dropped", "옮기다가 놓쳤다")
-        driver.follow(plan["lower"], carry_speed)
+            return self._finish(started, False, "dropped", "판독 자리에서 놓쳤다")
+        if target is None and regrasp and lateral == 0.0:
+            again = self._regrasp(box, grasp, below, yaw_now, fallback, open_angle, hold_angle)
+            if again is not None:
+                grasp, below, width, open_angle, hold_angle, yaw_now = again
+                lateral = 0.0  # 다시 잡을 때는 가운데를 잡는다
+                target, yaw_now, note = show(None, yaw_now, "regrasp:")
+                if lost():
+                    arm.set_gripper(open_angle, float(self.pick.open_time))
+                    return self._finish(started, False, "dropped", "다시 잡은 뒤 판독 자리에서 놓쳤다")
+        place = self._place_from(driver.tip(), yaw_now, grasp, below, fallback if target is None else target, lateral)
+        if place is None and target is not None:  # 읽었지만 그 자리에 놓는 경로가 없다. 다른 자세로 돌려서 다시 찾는다
+            for _, yaw in self._show_order(station, yaw_now)[1:]:
+                path = self._turn(driver.tip(), self._show_tip(station, yaw, width), yaw_now, yaw, driver.q)
+                if path is None:
+                    continue
+                driver.follow(path, speed)
+                yaw_now = yaw
+                place = self._place_from(driver.tip(), yaw_now, grasp, below, target, lateral)
+                if place is not None:
+                    break
+        if place is None:
+            arm.set_gripper(open_angle, float(self.pick.open_time))
+            return self._finish(started, False, "dropped", "판독 자리에서 놓을 자리로 가는 경로가 없어 그 자리에서 놓았다")
+        self._put_down(place, open_angle, hold_angle)
+        return self._finish(started, True, "placed", note)
+
+    def _regrasp(self, box: BoxObservation, grasp: GraspChoice, below: float, yaw_now: float, pad: PlaceTarget, open_angle: float, hold_angle: float | None):
+        """받침에 내려놓고 다른 방향(90° 돌린 쪽)으로 다시 잡는다. 못 하면 None(이때는 아무것도 하지 않은 상태다).
+
+        다시 잡았으면 (집는 방법, 손가락 아래의 높이, 본 폭, 벌리는 각도, 잡은 각도의 예상값, 집는 방향)을 돌려준다.
+        """
+        driver, arm = self.driver, self.driver.arm
+        other_width = box.size[0] if grasp.offset > math.pi / 4.0 else box.size[1]  # 지금 잡지 않은 쪽의 폭
+        if not float(self.grasp.min_width) <= other_width <= float(self.grasp.max_width):
+            return None
+        # 받침에 놓였을 때의 박스(길이 방향이 받침의 방향을 따른다)를 다른 방향으로 잡는 계획을 먼저 세운다.
+        other_offset = 0.0 if grasp.offset > math.pi / 4.0 else math.pi / 2.0
+        lying = replace(
+            box,
+            position=(pad.center[0], pad.center[1], pad.surface_height + box.size[2] / 2.0),
+            yaw=pad.yaw,
+            grasp_yaw=wrap_angle(pad.yaw + other_offset),
+            grasp_width=other_width,
+            grasp_reversible=True,
+            graspable=True,
+            reason="",
+        )
+        pick = self._make_plan(lying, None)
+        place = self._place_from(driver.tip(), yaw_now, grasp, below, pad)
+        if pick is None or place is None:
+            return None
+        self._put_down(place, open_angle, hold_angle)
+        arm.set_gripper(pick["open"], float(self.pick.open_time))
+        driver._glide(pick["above"])
+        driver.follow(pick["down"])
+        driver.follow(pick["slide"], 0.05)
         driver.settle()
-        arm.set_gripper(open_angle, float(self.pick.open_time))
-        driver.follow(plan["back"], 0.05)
-        driver.follow(plan["rise"])
-        return finish(True, "placed")
+        self.monitor.mark()
+        arm.set_gripper(self.gripper.closed_angle, float(self.pick.close_time))
+        driver.follow(pick["lift"], float(self.pick.carry_speed))
+        driver.settle()
+        new_grasp = GraspChoice(pick["yaw"], other_width, other_offset)
+        finger_z, new_below = self._finger_height(lying)
+        return new_grasp, new_below, other_width, pick["open"], self.gripper.angle_to_clear(other_width, lying.top_height - finger_z), pick["yaw"]
 
 
 class TrackingPusher(MovingPusher):

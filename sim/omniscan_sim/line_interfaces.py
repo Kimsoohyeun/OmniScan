@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
+from typing import Callable
 
 from .interfaces import BoxObservation, Clock, Perception, PlacementJudgement, PlaceTarget, PushAction, SkillResult
 
@@ -29,12 +30,35 @@ class Belt(ABC):
         """벨트 속도를 기준 속도의 `ratio`배로 지령한다(1이 기준). 실제 장비에서는 인버터에 내리는 속도 지령이다."""
 
 
+EXCEPTION = "exception"  # 끝내 읽지 못한 박스를 두는 자리의 이름. `PalletStation.next_slot`에 목적지처럼 준다
+
+
 class Sorter(ABC):
-    """박스의 목적지를 알려 준다. 실제 장비에서는 상류의 스캐너가 바코드를 읽어 정한다."""
+    """박스의 목적지를 알려 준다. 바코드를 읽어야 안다.
+
+    벨트 위의 박스는 상단 판독 카메라에 바코드 면이 보일 때 읽힌다. 그 전에는 None이다.
+    """
 
     @abstractmethod
     def destination(self, box_id: int) -> str | None:
-        """목적지 이름. 읽지 못했으면 None."""
+        """목적지 이름. 아직 읽지 못했으면 None."""
+
+
+class HandScanner(ABC):
+    """팔이 집은 박스를 들어 보이는 판독 카메라들(아랫면과 옆면을 본다)."""
+
+    @abstractmethod
+    def read(self, box_id: int) -> bool:
+        """지금 그 박스의 바코드가 어느 카메라에든 읽히는가. 읽히면 그때부터 `Sorter.destination`이 목적지를 안다."""
+
+
+@dataclass(frozen=True)
+class ShowStation:
+    """집은 박스를 판독 카메라에 들어 보이는 자리."""
+
+    center: tuple[float, float]  # 박스의 중심을 두는 자리
+    yaws: tuple[float, ...]  # 보이는 자세: 집는 방향의 방향각(rad). 차례로 해 본다
+    dwell: float  # 한 자세에서 읽기를 기다리는 시간(초)
 
 
 @dataclass(frozen=True)
@@ -80,6 +104,28 @@ class MovingPicker(ABC):
     def pick_moving(self, box: BoxObservation, stamp: float, velocity: tuple[float, float], target: PlaceTarget) -> SkillResult:
         """집어서 `target`에 놓는다."""
 
+    def show_delay(self, box: BoxObservation, stamp: float, velocity: tuple[float, float], station: ShowStation) -> float | None:
+        """집어서 판독 자리로 가져갈 수 있으면, 지금부터 그리퍼가 박스로 내려가기 시작할 때까지의 시간(초). 아니면 None."""
+        return None
+
+    def pick_show_place(
+        self,
+        box: BoxObservation,
+        stamp: float,
+        velocity: tuple[float, float],
+        station: ShowStation,
+        read: Callable[[], PlaceTarget | None],
+        fallback: PlaceTarget,
+        regrasp: bool = False,
+    ) -> SkillResult:
+        """바코드가 위에서 읽히지 않는 박스를 집어 판독 자리에 들어 보이고, 읽힌 목적지에 놓는다.
+
+        자세마다 `read`를 부른다. `read`는 읽혔으면 놓을 자리를, 아니면 None을 돌려준다. 끝내 읽히지 않으면 `fallback`에 놓는다.
+        `regrasp`가 참이면 그 전에 `fallback`에 잠깐 내려놓고 다른 방향으로 다시 잡아 한 번 더 보인다(손가락이 가린 면을 보이려는 것).
+        결과 status는 `pick_moving`의 것과 같다. detail에 읽힌 때(`read:<자세 번호>`, `read:regrasp:<자세 번호>`)나 `unread`를 적는다.
+        """
+        return SkillResult(False, "unsupported", 0.0, "들어 보이는 동작이 없다")
+
     @abstractmethod
     def wait(self, duration: float) -> None:
         """그 시간만큼 기다린다."""
@@ -111,3 +157,5 @@ class LineCell:
     pallets: PalletStation
     picker: MovingPicker
     pusher: MovingPusher | None = None
+    scanner: HandScanner | None = None  # 집은 박스를 들어 보이는 판독 카메라. 없으면 위에서 읽히지 않는 박스를 건드리지 않는다
+    station: ShowStation | None = None
