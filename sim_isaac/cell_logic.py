@@ -25,6 +25,8 @@ GRASP_SHIFTS = (0, 5, -5, 10, -10, 15, -15, 20, -20, 25, -25)  # 박스 가운�
 PUSH_DISTANCES = (30.0, 45.0)  # 계획서 6.2의 5번: 3~5cm만 밀고 다시 본다
 PUSH_GAP = 8.0  # 박스 면에서 이만큼 떨어진 곳에 푸셔를 내린다
 WALL_MARGIN = 3.0
+WALL_PUSH_CLEAR = 7.0  # 트레이 벽 위로 밀 때 벽 윗면에서 푸셔 기준점까지 높이 (기준점이 바닥보다 4mm 위라 벽 위로 3mm 뜸)
+MIN_PUSH_CONTACT = 10.0  # 벽 위로 밀 때 푸셔 기준점이 박스 윗면보다 최소 이만큼 아래여야 한다 (접촉 높이 14mm 이상)
 TIP_CLEAR = 5.0  # 낮은 박스를 잡을 때 손끝과 박스 바닥 사이에 남길 높이. 잡는 깊이를 이만큼 얕게 한다
 
 
@@ -101,6 +103,7 @@ class Push:
     direction: np.ndarray  # 단위 벡터
     distance: float  # 박스가 움직일 거리
     gain: int  # 민 뒤 집을 수 있는 박스가 몇 개 늘어나는가
+    height: float = 0.0  # 푸셔 기준 높이 (z). 0이면 호출 쪽 기본 높이를 쓴다
 
     @property
     def end(self) -> np.ndarray:
@@ -199,6 +202,10 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
             continue
         along, across = box.axes()
         length, width, _ = box.dims
+        heights = [push_height]
+        over_wall = tray.wall_top + WALL_PUSH_CLEAR
+        if tray.wall_top > push_height and box.top >= over_wall + MIN_PUSH_CONTACT:
+            heights.append(over_wall)
         for axis, normal_len, face_len in ((along, length, width), (across, width, length)):
             for sign in (1, -1):
                 d = sign * axis
@@ -208,23 +215,25 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
                 for slide in sorted({0.0, slack, -slack}, key=abs):
                     behind = face - d * (PUSH_GAP + blade_t / 2) + side * slide
                     for dist in distances:
-                        sweep = rect(behind + d * (dist + PUSH_GAP) / 2, d, side, (dist + PUSH_GAP + blade_t) / 2, blade_w / 2)
-                        if _blocked(sweep, push_height, boxes, box.id, tray):
-                            continue
                         after = moved(box, d * dist)
                         # 처음부터 맞닿아 있던 이웃을 따라 미끄러지는 것은 허용하고, 새로 파고드는 것만 막는다
                         fp = after.footprint()
                         outside = (np.abs(fp) > tray.half - WALL_MARGIN).any() if bounds is None else \
                             (fp[:, 0] < bounds[0]).any() or (fp[:, 0] > bounds[1]).any() or (fp[:, 1] < bounds[2]).any() or (fp[:, 1] > bounds[3]).any()
                         if outside or \
-                                any(o.id != box.id and o.bottom < box.top - 8 and _sep_axis_overlap(after.footprint(), o.footprint(), -1)
+                                any(o.id != box.id and o.bottom < box.top - 8 and _sep_axis_overlap(fp, o.footprint(), -1)
                                     for o in boxes):
+                            continue
+                        sweep = rect(behind + d * (dist + PUSH_GAP) / 2, d, side, (dist + PUSH_GAP + blade_t) / 2, blade_w / 2)
+                        clear_heights = [h for h in heights if not _blocked(sweep, h, boxes, box.id, tray)]
+                        if not clear_heights:
                             continue
                         layout = [after if b.id == box.id else b for b in boxes]
                         gain = sum(graspable(b, layout) for b in layout) - before
                         if gain > 0:
-                            out.append(Push(box.id, behind + d * blade_t / 2, d, dist, gain))
-    return sorted(out, key=lambda p: (-p.gain, p.distance))
+                            for h in clear_heights:
+                                out.append(Push(box.id, behind + d * blade_t / 2, d, dist, gain, h))
+    return sorted(out, key=lambda p: (p.height > push_height, -p.gain, p.distance))
 
 
 @dataclass
@@ -505,7 +514,17 @@ def self_test() -> None:
     g = grasps(low, [low], tray, 22, 14.3)[0]
     assert abs(g.point[2] - (85 - 20 + 14.3)) < 1e-6  # 손끝이 바닥에서 5mm 위에 오게 20mm만 내려간다
     d = decide(pair, tray, **kw)
-    assert d.kind == "push", d.kind
+    assert d.kind == "push" and d.push.height == 70, d
+    near_wall = [box(0, -32.2, -18.8, 80, 30), box(1, -34.6, 28.2, 80, 24)]  # 벽 가까이 기울어 붙은 두 박스
+    d = decide(near_wall, tray, **kw)
+    assert d.kind == "push" and d.push.box_id == "1" and d.push.height > tray.wall_top and d.push.gain == 2, d
+    flush = [box(0, -78, 0, 80, 90)]  # 긴 면이 벽에 붙은 박스: 벽 위로 밀어 떼어 낸다
+    d = decide(flush, tray, **kw)
+    assert d.kind == "push" and d.push.height > tray.wall_top, d
+    low_flush = [Box("9", 9, np.array([-78.0, 0.0, 72.5]), np.array([[0, -1, 0], [1, 0, 0], [0, 0, 1]]), (80, 40, 25))]
+    assert decide(low_flush, tray, **kw).kind == "stuck"  # 벽 위로 5mm만 나오는 낮은 박스는 벽 위로 밀지 않는다
+    no_wall = Tray(1e4, 60, 60)
+    assert all(p.height == 70 for p in pushes(pair, no_wall, 22, 14.3, (60, 6), 70))
     stacked = pair + [box(2, -10, 0, 120, 25)]
     d = decide(stacked, tray, **kw)
     assert d.kind == "pick" and d.grasp.box_id == "2", d
