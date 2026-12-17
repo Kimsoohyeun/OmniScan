@@ -485,6 +485,8 @@ def line_cameras(s: Scene, cfg: dict, links: dict) -> dict[str, tuple[str, list]
     z0 = cfg["plane_height"]
     cams = {}
     for name, c in cfg["cameras"].items():
+        if name == "top":
+            c = c | cfg.get("test_top_mount", {})
         if "mount" in c:
             link = links[c["mount"]]["gripper_link"]
             cams[name] = (s.camera(name, c["eye"], c["target"], c["hfov"], c["resolution"], tuple(c["up"]), parent=link), c["resolution"])

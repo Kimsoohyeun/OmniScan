@@ -155,6 +155,10 @@ class ArmDriver:
         self.body.set_dof_max_efforts([self._spread(effort)])
         self.park_q = park_q(self.kin, arm["park_pan"])
         self.target = np.array([*self.park_q, math.radians(PARK_GRIPPER_DEG)])
+        self.play = None
+        if "joint_error" in arm:
+            from calibration import JointPlay
+            self.play = JointPlay(self.park_q, **arm["joint_error"])
         self.body.set_dof_positions([self._spread(self.target)])
         self._send()
 
@@ -166,7 +170,10 @@ class ArmDriver:
         return out
 
     def _send(self) -> None:
-        self.body.set_dof_position_targets([self._spread(self.target)])
+        sent = self.target.copy()
+        if self.play is not None:
+            sent[:-1] = self.play.step(sent[:-1], self.kin.lower, self.kin.upper)
+        self.body.set_dof_position_targets([self._spread(sent)])
 
     def joints(self) -> np.ndarray:
         """지금 관절각 (관절 n개, 그리퍼), rad."""
