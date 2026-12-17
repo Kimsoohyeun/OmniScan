@@ -14,6 +14,7 @@ from pathlib import Path
 
 import yaml
 
+from incline import geometry
 from config import HERE, load_config
 from trial_batch import digest, validate_end
 
@@ -173,6 +174,7 @@ def main() -> int:
     parser.add_argument("--with-pusher", action="store_true", help="기본 구성의 Arm 1에 푸셔 추가")
     parser.add_argument("--perception", choices=("gt", "mask", "model"), default="gt")
     parser.add_argument("--weights", type=Path, help="분할 가중치 (기본 out/seg/model_v2.pt)")
+    parser.add_argument("--downhill-deg", type=float, default=0.0, help="진행 방향 내리막은 양수, 오르막은 음수")
     parser.add_argument("--prepare-only", action="store_true", help="Isaac을 켜지 않고 설정과 비교표 작성")
     args = parser.parse_args()
     if args.weights and args.perception != "model":
@@ -184,6 +186,9 @@ def main() -> int:
             parser.error("분할 가중치 파일을 --weights로 지정하세요.")
     try:
         cfg = build_config(args.profile, args.case, args.with_pusher, args.pile_from)
+        if args.downhill_deg:
+            cfg["belt"]["downhill_deg"] = args.downhill_deg
+            geometry(cfg["belt"], cfg["plane_height"])
     except (ValueError, TypeError, KeyError, OSError, yaml.YAMLError) as e:
         parser.error(str(e))
     case = "replay" if args.pile_from else args.case

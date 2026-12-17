@@ -2580,6 +2580,9 @@ class LineFlow(Stage1Planning, flow.Flow):
     # -- 전체 --
     def run(self) -> None:
         print(f"[시작] 벨트 위 더미 {len(self.cell.pile())}개", flush=True)
+        if "belt_side" in self.cell.cams:
+            log("경사", "벨트 기준 중력과 양 끝 높이 차", **self.cell.scene.slope)
+            save("belt_side.png", self.cell.shoot("belt_side")["rgb"])
         save("start_top.png", self.cell.shoot("top")["rgb"])
         save("start_overview.png", self.cell.shoot("overview")["rgb"])
         if "assist" in self.cell.cams:

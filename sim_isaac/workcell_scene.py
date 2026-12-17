@@ -49,6 +49,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from arms import add_arm, ensure_usd
 from config import load_config
+from incline import geometry
 from box_model import Content, box_mass_properties, box_mesh, content_inertia, make_atlas, sample_content
 from so101 import GRIP_DEPTH, So101, finger_spec, wrist_camera_mount
 
@@ -74,6 +75,10 @@ class Scene:
         UsdGeom.Xform.Define(self.stage, "/World")
         self.stage.SetDefaultPrim(self.stage.GetPrimAtPath("/World"))
         physics = UsdPhysics.Scene.Define(self.stage, "/World/Physics")
+        self.slope = geometry(cfg["belt"], self.z0)
+        if self.slope["downhill_deg"]:
+            physics.CreateGravityDirectionAttr(Gf.Vec3f(*self.slope["gravity"]))
+            physics.CreateGravityMagnitudeAttr(9.81)
         px = PhysxSchema.PhysxSceneAPI.Apply(physics.GetPrim())
         px.CreateTimeStepsPerSecondAttr(PHYSICS_HZ)
         # 얇은 벽을 뚫고 나가지 않게 하는 CCD는 CPU 물리에서만 동작한다
@@ -348,7 +353,14 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
     s = Scene(cfg)
     z0, box_h = cfg["plane_height"], cfg["box"]["size"][2]
     gray, dark, blue = (0.75, 0.75, 0.73), (0.12, 0.12, 0.13), (0.25, 0.4, 0.6)
-    s.block("/World/Desk", (120, 0, -10), (1200, 900, 20), gray)
+    angle = s.slope["downhill_deg"]
+    desk_x = cfg["belt"].get("center_x", 0) if angle else 120
+    desk = s.block("/World/Desk", (desk_x, 0, -10), (1200, 900, 20), gray)
+    if angle:
+        api = UsdGeom.XformCommonAPI(desk)
+        api.SetRotate((0, -angle, 0))
+        gx, _, gz = s.slope["gravity"]
+        api.SetTranslate(mm(desk_x + 10 * gx, 0, 10 * gz))
 
     if cfg.get("tray"):
         tw, td = cfg["tray"]["size"]
@@ -362,7 +374,8 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
 
     belt = cfg["belt"]
     belt_x = belt.get("center_x", belt.get("start_x", 0) + belt["length"] / 2)
-    cube = s.block("/World/Belt", (belt_x, 0, z0 / 2), (belt["length"], belt["width"], z0), dark)
+    thickness = s.slope["thickness_mm"]
+    cube = s.block("/World/Belt", (belt_x, 0, z0 - thickness / 2), (belt["length"], belt["width"], thickness), dark)
     if "friction_scale" in belt:
         scale = float(belt["friction_scale"])
         if not math.isfinite(scale) or scale < 0:
@@ -481,6 +494,9 @@ def line_cameras(s: Scene, cfg: dict, links: dict) -> dict[str, tuple[str, list]
     v = cfg["view"]
     eye, target = np.array(v["eye"], float) + [0, 0, z0], np.array(v["target"], float) + [0, 0, z0]
     cams["overview"] = (s.camera("overview", eye, target, 50, (1280, 720)), [1280, 720])
+    if s.slope["downhill_deg"]:
+        up = tuple(-v for v in s.slope["gravity"])
+        cams["belt_side"] = (s.camera("belt_side", (0, -900, z0), (0, 0, z0), 34, (1280, 480), up), [1280, 480])
     for name, m in cfg.get("movie_views", {}).items():
         eye, target = np.array(m["eye"], float) + [0, 0, z0], np.array(m["target"], float) + [0, 0, z0]
         cams[f"movie_{name}"] = (s.camera(f"movie_{name}", eye, target, m["hfov"], (1280, 720)), [1280, 720])
