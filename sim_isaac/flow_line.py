@@ -490,7 +490,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         t_render = time.perf_counter() - t0
         rgb = shot["rgb"]
         depth_mm = np.where(np.isfinite(shot["depth"]), shot["depth"] * 1000.0, 0.0).astype(np.float32)
-        noisy_depth = perc.astra_noise(depth_mm, self._perc_rng)
+        noisy_depth = perc.astra_noise(depth_mm, self._perc_rng, self.cfg.get("depth_sigma_scale", 1.0))
         ids, labels = shot["seg"]
         gt_masks = []
         for b in gt_boxes:

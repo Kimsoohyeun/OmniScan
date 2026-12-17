@@ -78,10 +78,12 @@ def project(cam: dict, pts: np.ndarray) -> np.ndarray:
     return np.stack([cam["f"] * pc[:, 0] / pc[:, 2] + cam["cx"], cam["f"] * pc[:, 1] / pc[:, 2] + cam["cy"]], 1)
 
 
-def astra_noise(depth: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+def astra_noise(depth: np.ndarray, rng: np.random.Generator, sigma_scale: float = 1.0) -> np.ndarray:
     """Astra S 비슷한 깊이 잡음: 표준편차 = 1.5mm × (거리/500mm)², 1mm 단위로 끊음, 깊이가 크게 바뀌는 모서리 근처 20%는 빈 값(0)."""
+    if not math.isfinite(sigma_scale) or sigma_scale < 0:
+        raise ValueError("깊이 잡음 배율은 유한한 0 이상의 값이어야 한다")
     d = depth.astype(np.float32)
-    noisy = d + rng.normal(0, 1, d.shape) * 1.5 * (d / 500) ** 2
+    noisy = d + rng.normal(0, 1, d.shape) * (1.5 * sigma_scale) * (d / 500) ** 2
     noisy = np.round(noisy)
     edge = cv2.morphologyEx(d, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 8
     edge = cv2.dilate(edge.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)

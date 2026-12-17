@@ -363,6 +363,13 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
     belt = cfg["belt"]
     belt_x = belt.get("center_x", belt.get("start_x", 0) + belt["length"] / 2)
     cube = s.block("/World/Belt", (belt_x, 0, z0 / 2), (belt["length"], belt["width"], z0), dark)
+    if "friction_scale" in belt:
+        scale = float(belt["friction_scale"])
+        if not math.isfinite(scale) or scale < 0:
+            raise ValueError("belt.friction_scale은 유한한 0 이상의 값이어야 한다")
+        b = cfg["box"]
+        mat = s._physics_material("belt", b["friction_static"] * scale, b["friction_dynamic"] * scale, 0.0)
+        s._bind_friction(cube.GetPrim(), mat)
     rb = UsdPhysics.RigidBodyAPI.Apply(cube.GetPrim())
     rb.CreateKinematicEnabledAttr(True)
     vel = PhysxSchema.PhysxSurfaceVelocityAPI.Apply(cube.GetPrim())
