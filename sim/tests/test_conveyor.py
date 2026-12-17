@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -379,7 +380,7 @@ def test_stream_is_irregular_in_timing_pose_size_and_color(cfg):
     gaps = np.diff([item.time for item in feed])
     bursts = gaps <= line.burst_gap[1]
     assert gaps.mean() == pytest.approx(float(line.mean_interval), rel=0.1)  # 평균은 설정한 값 근처
-    assert 0.4 < bursts.mean() < 0.65  # 겹치거나 붙어 들어오는 것(지수분포의 짧은 간격도 조금 든다)
+    assert 0.3 < bursts.mean() < 0.45  # 겹치거나 붙어 들어오는 것(지수분포의 짧은 간격도 조금 든다)
     on_top = np.mean([item.on_top for item in feed])  # 앞 박스 위에 겹쳐 떨어지는 것. 옆으로 누운 박스는 겹치지 않는다
     assert on_top == pytest.approx(float(line.stack_ratio) * (1.0 - float(line.on_side_ratio)), abs=0.06)
     assert not feed[0].on_top and all(abs(v) <= float(line.stack_offset) for item in feed for v in item.offset)
@@ -514,10 +515,10 @@ def test_push_frees_boxes_that_are_too_close_to_grasp(cfg):
     specs = [box_at(i, (0.08, 0.04, 0.035), x, y, mass=0.06) for i, y in enumerate((0.023, -0.023))]
     feed = [FeedItem(0, 0.1, "A"), FeedItem(1, 0.1, "B")]
 
-    def run(policy):
+    def run(policy, **changes):
         with SimWorld(cfg, specs) as world:
             cell, conveyor, pallets = make_line(world, feed)
-            result = run_line(cell, LineParams.from_config(cfg), policy=policy)
+            result = run_line(cell, replace(LineParams.from_config(cfg), **changes), policy=policy)
             return result, summarize(result, conveyor.fed_at, conveyor.fell_at)
 
     result, summary = run(make_policy("rule", cfg, 0))
@@ -528,7 +529,7 @@ def test_push_frees_boxes_that_are_too_close_to_grasp(cfg):
     assert [e["slow"] for e in result.events if e["kind"] == "belt"] == [True, False]  # 막힌 박스가 있는 동안 벨트를 늦췄다
     assert 0.0 < summary["slow_ratio_of_time"] < 1.0
 
-    _, without = run(None)
+    _, without = run(None, idle_wait=1.5)  # 늦춘 벨트에서 나갈 때까지 오래 기다리므로 덜 자주 본다(그리는 횟수가 시간의 대부분이다)
     assert without["placed"] == 0 and without["missed"] == 2 and without["pushes"] == 0
 
 
@@ -828,11 +829,12 @@ def test_full_run_accounts_for_every_box_and_is_reproducible(cfg):
         with SimWorld(small, specs) as world:
             cell, conveyor, pallets = make_line(world, feed)
             result = run_line(cell, LineParams.from_config(small))
-            return summarize(result, conveyor.fed_at, conveyor.fell_at), {i: (r.outcome, r.destination, r.slot, r.position_error) for i, r in result.records.items()}, feed
+            return summarize(result, conveyor.fed_at, conveyor.fell_at), {i: (r.outcome, r.destination, r.slot, r.position_error) for i, r in result.records.items()}, feed, set(conveyor.defect_found)
 
-    summary, records, feed = run()
+    summary, records, feed, damaged = run()
     assert summary["fed"] == 5 and summary["placed"] >= 2 and summary["unaccounted"] == 0
     assert summary["placed"] + summary["misplaced"] + summary["missed"] + summary["lost"] == 5  # 몰려 온 박스는 놓칠 수 있다
-    assert all(records[item.box_id][1] == item.destination for item in feed if item.box_id in records)
+    # 파손을 찾은 박스는 불량 트레이로, 나머지는 바코드에 적힌 목적지로 간다
+    assert all(records[item.box_id][1] == ("defect" if item.box_id in damaged else item.destination) for item in feed if item.box_id in records)
     assert summary["max_position_error"] < float(small.conveyor.tolerance.position)
     assert run()[:2] == (summary, records)

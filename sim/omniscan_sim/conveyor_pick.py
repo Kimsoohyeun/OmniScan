@@ -60,6 +60,8 @@ class TrackingPicker(IKPicker, MovingPicker):
         super().__init__(driver, clock, cfg, monitor, gripper)
         self.track = TrackParams.from_config(cfg)
         self.surface_x = tuple(float(v) for v in cfg.surface.x_range)
+        self.belt_near = float(cfg.surface.y_range[0])  # 벨트의 팔 쪽 가장자리. 그리퍼가 이보다 팔 쪽에 있으면 상단 카메라가 벨트를 다 본다
+        self.continuous = bool(cfg.conveyor.pick.get("continuous", True))
         self._moving_cache: tuple[tuple, dict | None] | None = None
         self._no_window: set[tuple] = set()  # 집을 수 있는 구간을 다 따져 봤는데 안 된 박스. 자세가 그대로면 다시 따지지 않는다
         pan = driver.mount.to_world([*driver.kin.pan_origin, 0.0])
@@ -166,7 +168,7 @@ class TrackingPicker(IKPicker, MovingPicker):
                 path = driver._chain(points, [pick_yaw] * len(points), above, False)
                 if path is None:
                     continue
-                if earliest + driver.leave_home_time(above) + t.lead_margin > start:
+                if earliest + driver.leave_time(above) + t.lead_margin > start:
                     continue  # 그 시각까지 박스 위에 가 있을 수 없다. 더 늦은 시각을 찾는다
                 plan = {
                     "start": start, "above": above, "path": path, "close_at": close_at, "lift_at": lift_at,
@@ -251,6 +253,19 @@ class TrackingPicker(IKPicker, MovingPicker):
                 return index, yaw, path
         return None
 
+    def _follow_until(self, path, speed: float, seen: Callable[[], bool] | None) -> bool:
+        """경로를 따라가며 두 걸음마다 `seen`을 묻는다. 참이면 그 자리에서 그만두고 참을 돌려준다."""
+        for index, q in enumerate(path):
+            self.driver.follow([q], speed)
+            if seen is not None and index % 2 == 1 and seen():
+                return True
+        return False
+
+    def _yaw_now(self) -> float:
+        """지금 집는 방향의 방향각(작업면 좌표)."""
+        driver = self.driver
+        return driver.mount.yaw_to_world(driver.kin.tool_yaw(driver.kin.fk(driver.q)[1]))
+
     def _place_from(self, tip, yaw: float, grasp: GraspChoice, below: float, target: PlaceTarget, lateral: float = 0.0) -> dict | None:
         """지금 든 자리에서 `target`에 놓는 경로들."""
         place = self._place_paths(np.asarray(tip[:2]), yaw, grasp, below, target, self.driver.q, lateral)
@@ -298,9 +313,16 @@ class TrackingPicker(IKPicker, MovingPicker):
         return self._finish(started, True, "placed")
 
     def _finish(self, started: float, success: bool, status: str, detail: str = "", extra: tuple[int, ...] = ()) -> SkillResult:
-        self.driver.go_home()
-        self.driver.settle()
+        """동작을 마친다. 잘 놓았고 팔이 벨트를 가리지 않으면 그 자리에 머문다(다음 박스로 바로 간다). 아니면 대기 자세로 돌아간다."""
+        if not (success and self.continuous and float(self.driver.tip()[1]) < self.belt_near):
+            self.driver.go_home()
+            self.driver.settle()
         return SkillResult(success, status, self.clock.now() - started, detail, extra)
+
+    def rest(self) -> None:
+        if not self.driver.at_home():
+            self.driver.go_home()
+            self.driver.settle()
 
     def _grab(self, box: BoxObservation, plan: dict, started: float) -> SkillResult | None:
         """박스가 올 자리 위에서 기다렸다가 벨트를 따라가며 집어 든다. 실패하면 그 결과를, 들었으면 None을 돌려준다."""
@@ -324,7 +346,7 @@ class TrackingPicker(IKPicker, MovingPicker):
         # 박스가 올 자리 위에 먼저 가서 기다린다.
         arm.wait(t.plan_latency)
         arm.set_gripper(open_angle, float(self.pick.open_time))
-        driver.leave_home(plan["above"])
+        driver.leave(plan["above"])
         remaining = plan["start"] - self.clock.now()
         if remaining < -t.step:
             return finish(False, "late", "집는 자리 위에 제때 가지 못했다")
@@ -371,6 +393,8 @@ class TrackingPicker(IKPicker, MovingPicker):
         read: Callable[[], PlaceTarget | None],
         fallback: PlaceTarget,
         regrasp: bool = False,
+        show_all: bool = False,
+        glance: Callable[[], bool] | None = None,
     ) -> SkillResult:
         started = self.clock.now()
         plan = self._plan_moving(box, stamp, velocity, station)
@@ -390,17 +414,26 @@ class TrackingPicker(IKPicker, MovingPicker):
         def show(first: tuple[int, float, list[np.ndarray]] | None, yaw_now: float, tag: str) -> tuple[PlaceTarget | None, float, str]:
             """자세를 차례로 보인다. (읽혀서 놓을 자리 또는 None, 지금 집는 방향, 읽힌 때의 표시)."""
             order = [(first[0], first[1])] + [item for item in self._show_order(station, first[1]) if item[0] != first[0]] if first else self._show_order(station, yaw_now)
+            found, note = None, "unread"
             for step, (index, yaw) in enumerate(order):
                 path = first[2] if first and step == 0 else self._turn(driver.tip(), self._show_tip(station, yaw, width), yaw_now, yaw, driver.q)
                 if path is None:
                     continue  # 그 자세로는 돌릴 수 없다
-                driver.follow(path, speed)
-                yaw_now = yaw
-                arm.wait(station.dwell)
+                stopped = self._follow_until(path, speed, glance)
+                if stopped:
+                    yaw_now = self._yaw_now()  # 돌리는 도중에 다 알았다. 멈추지 않고 여기서 바로 놓으러 간다
+                else:
+                    yaw_now = yaw
+                    if not show_all:  # 모든 면을 볼 때는 지나가며 본다. 멈추지 않는다
+                        arm.wait(station.dwell)
                 target = read()
                 if target is not None:
-                    return target, yaw_now, f"read:{tag}{index}"
-            return None, yaw_now, "unread"
+                    if found is None:
+                        note = f"read:{tag}{index}"
+                    found = target
+                    if stopped or not show_all or (glance is not None and glance()):
+                        break  # 놓을 자리를 알았다. 모든 면을 볼 것이 아니면 남은 자세는 보이지 않는다
+            return found, yaw_now, note
 
         target, yaw_now, note = show(plan["show"], plan["yaw"], "")
         if lost():
@@ -548,7 +581,7 @@ class TrackingPusher(MovingPusher):
             path = driver._chain(points, [yaw] * len(points), above, True)
             if path is None:
                 continue
-            if earliest + driver.leave_home_time(above) + t.lead_margin > start:
+            if earliest + driver.leave_time(above) + t.lead_margin > start:
                 continue
             return {"start": start, "above": above, "path": path, "push_from": push_from, "push_to": push_to, "yaw": yaw}
         return None
@@ -570,7 +603,7 @@ class TrackingPusher(MovingPusher):
 
         arm.wait(t.plan_latency)
         arm.set_gripper(self.closed, 0.2)
-        driver.leave_home(plan["above"])
+        driver.leave(plan["above"])
         remaining = plan["start"] - self.clock.now()
         if remaining < -t.step:
             return finish("late")
