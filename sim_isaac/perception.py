@@ -12,6 +12,7 @@ Isaac Sim 없이 numpy와 OpenCV만 쓴다. 지금 흐름(flow_line.py)이 쓰�
      박스 가운데를 법선 방향으로 높이의 반만큼 내린다.
   3. 종류: 박스 종류 표(box_types)의 모든 종류와 눕는 방향 중 윗면 가로세로와 높이가 가장 잘 맞는 것.
      높이는 윗면 높이 그대로(1층)이거나, 아래에 다른 박스가 있으면 그 박스의 윗면 높이를 뺀 것(2층)으로 본다.
+     아래 박스를 분할하지 못한 경우에는 마스크 주위에 드러난 수평면의 깊이도 후보로 쓴다.
   4. 깊이에는 Astra S를 흉내 낸 잡음(거리 제곱에 비례하는 표준편차, 모서리 근처 빈 픽셀)을 얹어 시험한다.
 
 가정
@@ -157,16 +158,40 @@ def measure(cam: dict, depth: np.ndarray, mask: np.ndarray, z0: float, rng: np.r
             "normal": np.array([0.0, 0.0, 1.0]), "tilt": 0.0}
 
 
-def classify(found: list[dict], cfg: dict) -> None:
+def _support_height(cam: dict, depth: np.ndarray, mask: np.ndarray, z0: float, top_h: float, heights: set) -> float | None:
+    """가려진 아래 박스의 노출된 윗면을 찾는다. 옆 박스일 수도 있으므로 분류 후보로만 쓴다."""
+    # 마스크 둘레 약 15mm에서 알려진 박스 높이와 맞는 수평면을 찾는다.
+    distance = cam["eye"][2] - z0 - top_h
+    if distance < 15:  # 카메라 바로 앞의 잘못된 깊이
+        return None
+    radius = max(1, round(15 * cam["f"] / distance))
+    ring = cv2.dilate(mask.astype(np.uint8), np.ones((2 * radius + 1,) * 2, np.uint8)).astype(bool) & ~mask
+    z = to_world(cam, depth, ring)[:, 2] - z0
+    candidates = [h for h in heights if h + min(heights) <= top_h + TOP_BAND]
+    if not candidates:
+        return None
+    count, h = max((np.count_nonzero(np.abs(z - h) <= TOP_BAND), h) for h in candidates)
+    if count < SLOT_DEPTH_MIN_PTS:
+        return None
+    return float(np.percentile(z[np.abs(z - h) <= TOP_BAND], 95))  # measure와 같은 기준
+
+
+def classify(found: list[dict], cfg: dict, *, cam=None, depth=None, masks=None) -> None:
     """종류, 높이, 층을 고른다. 높은 것부터: 아래에 있는(윗면이 더 낮고 겹치는) 박스의 윗면 높이를 받침으로 본다."""
     cands = shapes(cfg)
-    for k, f in enumerate(found):
+    heights = {h for _, _, h in cands}
+    for f in found:
         supports = [0.0]
         for o in found:
             if o is not f and o["top_h"] < f["top_h"] - 10:
                 d = np.linalg.norm(o["xy"] - f["xy"])
                 if d < (max(o["top"]) + max(f["top"])) / 2:
                     supports.append(o["top_h"])
+        inferred = None
+        if depth is not None and len(supports) == 1 and f["tilt"] < TILT_MIN and f["top_h"] >= 2 * min(heights) - TOP_BAND:
+            inferred = _support_height(cam, depth, masks[f["mask_index"]], cfg["plane_height"], f["top_h"], heights)
+            if inferred is not None:
+                supports.append(inferred)
         best = None
         # 기운 박스는 윗면 가운데 높이가 기댄 자세에 따라 달라 높이는 약하게 본다 (윗면 크기는 평면 좌표로 바로 잰다)
         h_weight = 1.5 if f["tilt"] < TILT_MIN else 0.3
@@ -175,6 +200,8 @@ def classify(found: list[dict], cfg: dict) -> None:
                 # 위에서 보이는 윗면은 가려진 만큼 작게 재므로 큰 쪽으로 어긋나는 것만 크게 벌한다
                 err = abs(f["top_h"] - s - h * f["normal"][2]) * h_weight + max(0, f["top"][0] - tl) + max(0, f["top"][1] - tw) \
                     + 0.4 * max(0, tl - f["top"][0]) + 0.4 * max(0, tw - f["top"][1])
+                if s == inferred:
+                    err += h_weight * TOP_BAND  # 주변 면이 있어도 1층보다 오차가 확실히 작을 때만 채택
                 if best is None or err < best[0]:
                     best = (err, kind, h, s)
         top_center = np.array([*f["xy"], f["top_h"]])
@@ -190,7 +217,7 @@ def perceive(cfg: dict, depth: np.ndarray, masks: list[np.ndarray]) -> list[dict
         if r is not None:
             r["mask_index"] = i
             found.append(r)
-    classify(found, cfg)
+    classify(found, cfg, cam=cam, depth=depth, masks=masks)
     return found
 
 
@@ -206,7 +233,7 @@ def perceive_belt(cfg: dict, depth: np.ndarray, masks: list[np.ndarray], margin:
         if r is not None and abs(float(r["xy"][0]) - cx) <= half_l and abs(float(r["xy"][1])) <= half_w:
             r["mask_index"] = i
             found.append(r)
-    classify(found, cfg)
+    classify(found, cfg, cam=cam, depth=depth, masks=masks)
     return found
 
 
@@ -365,6 +392,12 @@ def yaw_error(est: float, rot: np.ndarray, top_dims, size=None) -> float:
     return math.degrees(min(d, period - d))
 
 
+def gt_layer(box: dict) -> int:
+    """평가 전용. 벨트에서 박스 최저점까지 5mm 미만이면 바닥층이다 (LineFlow.lined_up과 동일)."""
+    vertical_half = float(np.abs(box["rot"][2]) @ np.asarray(box["size"]) / 2)
+    return int(box["height"] - vertical_half >= 5.0)
+
+
 def gt_top_dims(box: dict) -> tuple[float, float]:
     R = np.asarray(box["rot"])
     vertical = int(np.argmax(np.abs(R[2, :])))
@@ -387,12 +420,14 @@ def evaluate(cfg: dict, folders: list[Path], model=None, noise: bool = True, lim
     rng = np.random.default_rng(0)
     stats = {"gt": 0, "found": 0, "pos": [], "yaw": [], "layer_ok": 0, "type_ok": 0, "visible_gt": 0, "false": 0,
              "open_pos": [], "open_yaw": [], "open_type": [], "confusion": {}}
+    before_type = before_layer = scene_count = 0
     for folder in folders:
         meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
         for scene in meta[: limit or None]:
             stem = folder / f"{scene['sample']:05d}"
             if only is not None and stem.resolve() not in only:
                 continue
+            scene_count += 1
             depth = np.load(f"{stem}_top_depth.npy").astype(np.float32)
             if noise:
                 depth = astra_noise(depth, rng)
@@ -403,6 +438,9 @@ def evaluate(cfg: dict, folders: list[Path], model=None, noise: bool = True, lim
                 rgb = cv2.imread(f"{stem}_top.png")[..., ::-1].copy()
                 masks = [p["mask"] for p in seg_train.predict(model, rgb)]
             found = perceive(cfg, depth, masks)
+            # 같은 마스크와 깊이에서 지지면 보정 하나만 빼서 비교한다.
+            before = [dict(f) for f in found]
+            classify(before, cfg)
             gts = [gt_mask == i for i in range(1, len(scene["boxes"]) + 1)]
             pairs = seg_train.match([masks[f["mask_index"]] for f in found], gts, 0.3)
             stats["gt"] += len(scene["boxes"])
@@ -413,8 +451,10 @@ def evaluate(cfg: dict, folders: list[Path], model=None, noise: bool = True, lim
                 f, b = found[i], scene["boxes"][j]
                 stats["pos"].append(float(np.linalg.norm(f["center"][:2] - np.array(b["center"][:2]))))
                 stats["yaw"].append(yaw_error(f["yaw"], b["rot"], gt_top_dims(b), b["size"]))
-                gt_layer = int(b["height"] > max(b["size"]) / 2 + 8)
-                stats["layer_ok"] += f["layer"] == gt_layer
+                layer = gt_layer(b)
+                before_layer += before[i]["layer"] == layer
+                before_type += before[i]["type"] == b["type"]
+                stats["layer_ok"] += f["layer"] == layer
                 stats["type_ok"] += f["type"] == b["type"]
                 key = f"{b['type']}->{f['type']}"
                 if f["type"] != b["type"]:
@@ -424,7 +464,10 @@ def evaluate(cfg: dict, folders: list[Path], model=None, noise: bool = True, lim
                     stats["open_yaw"].append(stats["yaw"][-1])
                     stats["open_type"].append(f["type"] == b["type"])
     n = max(stats["found"], 1)
-    return {"scenes_boxes": stats["gt"], "visible": stats["visible_gt"], "found": stats["found"], "false": stats["false"],
+    return {"support_comparison": {"scenes": scene_count, "matched": stats["found"],
+                                   "without": {"type_correct": before_type, "layer_correct": before_layer},
+                                   "with": {"type_correct": stats["type_ok"], "layer_correct": stats["layer_ok"]}},
+            "scenes_boxes": stats["gt"], "visible": stats["visible_gt"], "found": stats["found"], "false": stats["false"],
             "pos_mm_median": float(np.median(stats["pos"])) if stats["pos"] else None,
             "pos_mm_p95": float(np.percentile(stats["pos"], 95)) if stats["pos"] else None,
             "yaw_deg_median": float(np.median(stats["yaw"])) if stats["yaw"] else None,
@@ -457,7 +500,7 @@ def main() -> None:
     only = None
     if args.val_only:
         import seg_train
-        stems = sorted({s for s, _ in seg_train.samples()})
+        stems = sorted({s for s, _ in seg_train.samples(HERE / args.data)})
         only = {s.resolve() for s in stems[-max(1, len(stems) // 10):]}
     res = evaluate(cfg, folders, model, noise=not args.no_noise, limit=args.limit, only=only)
     print(json.dumps(res, ensure_ascii=False, indent=1, default=float))
