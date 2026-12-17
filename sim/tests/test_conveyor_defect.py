@@ -10,13 +10,14 @@ import numpy as np
 import pytest
 
 from omniscan_sim.config import load_config
-from omniscan_sim.conveyor_task import PLACED, UNREAD, LineParams, LineRecord, LineResult, run_line, summarize
+from omniscan_sim.conveyor_task import PLACED, UNREAD, LineParams, LineRecord, LineResult, has_time, run_line, summarize
 from omniscan_sim.interfaces import BarcodeFace, PlaceTarget
 from omniscan_sim.line_interfaces import DEFECT, EXCEPTION, PalletSlot
 from omniscan_sim.push_policy import make_policy
 from omniscan_sim.scene import BoxSpec, conveyor_spawn_x
 from omniscan_sim.sim_backend import HIDDEN_GROUP, SimWorld
 from omniscan_sim.sim_conveyor import DamageSpotter, FeedItem, defect_enabled, generate_stream, make_line, resting_pose
+from helpers import fake_box, fake_observation
 from test_conveyor import PARAMS
 from test_conveyor_scan import FakeScanLine
 
@@ -104,6 +105,25 @@ def test_inspecting_all_faces_places_directly_when_there_is_no_time_to_show():
     assert line.shown == [] and line.picked == [0] and result.records[0].outcome == PLACED
 
 
+def test_has_time_only_when_every_box_behind_can_still_be_picked():
+    def obs(*xs):
+        return fake_observation([fake_box(i, x, 0.0) for i, x in enumerate(xs)])
+
+    ask = lambda o, done=frozenset(), cycle=10.0: has_time(o, 0, set(done), (0.03, 0.0), 0.24, cycle)
+    assert ask(obs(0.1))  # 뒤에 박스가 없다
+    assert ask(obs(0.1, -0.09)) and not ask(obs(0.1, 0.0))  # 나갈 때까지 11초, 8초
+    assert not ask(obs(0.1, -0.09, -0.15))  # 둘째 박스는 13초 뒤에 나가는데 20초가 필요하다
+    assert ask(obs(0.1, -0.09, -0.15), done={2}) and ask(obs(0.1, 0.0), cycle=0.0)
+
+
+def test_inspecting_all_faces_is_skipped_for_a_read_box_when_boxes_are_piling_up():
+    faces = {i: BarcodeFace.TOP for i in range(3)}
+    line = FakeDefectLine({0: 0.05, 1: -0.05, 2: -0.3}, {0: "A", 1: "B", 2: "A"}, faces, reach=(-0.1, 0.22))
+    result = run_line(line.cell(), replace(PARAMS, inspect_all=True, inspect_cycle=13.0))
+    assert line.picked == [0, 1] and line.shown == [2]  # 뒤에 박스가 있는 0번과 1번은 바로 놓고, 마지막 2번은 모든 면을 본다
+    assert all(result.records[i].outcome == PLACED for i in range(3))
+
+
 def test_summarize_counts_boxes_sent_to_the_defect_tray():
     result = LineResult(duration=36.0, stop_reason="done")
     result.records[0] = LineRecord(0, DEFECT, PLACED, attempts=1, defect_seen="belt")
@@ -179,7 +199,8 @@ def test_damage_on_the_top_face_is_seen_on_the_belt_and_the_box_goes_to_the_defe
 def test_damage_on_an_unseen_face_escapes_unless_all_faces_are_inspected(cfg):
     """벨트 위에서 읽힌 박스는 윗면만 보인다. 아랫면의 파손은 모든 면을 보게 해야 찾는다."""
     spec = damaged_box(cfg, "top", "bottom")
-    result, conveyor, _, _ = run_one(cfg, spec, "item")
+    seen = load_config("conveyor", {"conveyor": {"defect": {"inspect": "seen"}}})
+    result, conveyor, _, _ = run_one(seen, spec, "item")
     assert result.records[0].destination == "A" and result.records[0].outcome == PLACED  # 정상 팔레트로 나갔다
     assert conveyor.expected(0) == DEFECT and not conveyor.defect_found
     every = load_config("conveyor", {"conveyor": {"defect": {"inspect": "all"}}})

@@ -64,6 +64,7 @@ class LineParams:
     slow_horizon: float = 18.0  # 이 시간(두 개를 처리할 시간) 안에 구간을 빠져나갈 박스가 둘 이상이면 혼잡하다고 본다
     track_memory: float = 0.0  # 보이지 않게 된 박스를 이 시간(초)까지는 벨트가 실어 간 자리에 있다고 본다. 0이면 기억하지 않는다
     inspect_all: bool = False  # 목적지를 아는 박스도 판독 자리에 들어 보여 모든 면의 파손을 본다(판독 자리가 있을 때)
+    inspect_cycle: float = 0.0  # 박스 하나를 처리하는 시간(초)의 어림. 뒤의 박스들이 이 간격으로 제때 집히지 않을 만큼 밀려 있으면 모든 면을 보지 않는다. 0이면 따지지 않는다
     unreadable_wait: float = 2.0  # 바코드가 위로 보이는데 이 시간(초) 넘게 읽히지 않으면 훼손으로 보고 예외 받침에 놓는다
     register_new: bool = True  # 신상품을 찍어 등록한다. 거짓이면 등록하지 않고 예외 받침에 놓는다(상품 DB가 있을 때)
     flip_max_rolls: int = 2  # 뒤집기 받침에서 박스 하나를 굴리는 횟수의 상한
@@ -89,6 +90,7 @@ class LineParams:
             slow_horizon=float(task.get("slow_horizon") or 18.0),
             track_memory=float(task.get("track_memory") or 0.0),
             inspect_all=str((cfg.conveyor.get("defect") or {}).get("inspect") or "seen") == "all" and bool((cfg.conveyor.get("defect") or {}).get("enabled")),
+            inspect_cycle=float((cfg.conveyor.get("defect") or {}).get("inspect_cycle") or 0.0),
             unreadable_wait=float(task.get("unreadable_wait") or 2.0),
             register_new=bool((cfg.conveyor.get("products") or {}).get("register", True)),
             flip_max_rolls=int(flip.get("max_rolls") or 2),
@@ -143,6 +145,18 @@ class LineResult:
 def downstream_first(boxes: list[BoxObservation], velocity: tuple[float, float]) -> list[BoxObservation]:
     """벨트가 가는 방향으로 가장 멀리 간 박스부터."""
     return sorted(boxes, key=lambda box: -(box.position[0] * velocity[0] + box.position[1] * velocity[1]))
+
+
+def has_time(obs: Observation, target: int, done: set[int], velocity, window_end: float, cycle: float) -> bool:
+    """`target`을 처리하는 데 `cycle`초를 쓰고, 뒤의 박스도 하나에 `cycle`초씩 써도 모두 구간을 빠져나가기 전에 집을 수 있는가.
+
+    카메라에 보이는 박스만 센다. 하류의 것부터 차례로 처리한다고 본다.
+    """
+    speed = float(velocity[0])
+    if cycle <= 0 or speed <= 1e-6:
+        return True
+    left = sorted((window_end - float(b.position[0])) / speed for b in obs.boxes if b.id != target and b.id not in done)
+    return all(time >= cycle * order for order, time in enumerate((t for t in left if t > 0), start=1))
 
 
 def congested(obs: Observation, done: set[int], zone: tuple[float, float], count_zone: tuple[float, float] | None = None) -> bool:
@@ -423,6 +437,11 @@ def run_line(
                 result.seen_graspable.add(box.id)
             elif box.reason != "occluded":  # 터널 안이나 카메라 밖은 세지 않는다
                 result.reasons.setdefault(box.id, set()).add(box.reason)
+
+        def thorough(box_id: int, obs: Observation = obs, velocity=velocity) -> bool:  # 이 박스의 모든 면을 볼 것인가
+            finished = {b.id for b in obs.boxes if given_up(b.id)}
+            return params.inspect_all and has_time(obs, box_id, finished, velocity, params.work_window[1], params.inspect_cycle)
+
         # 1) 집을 수 있는 박스: 가장 하류의 것부터, 닿는 범위 안에서 집을 수 있는 첫 박스를 고른다.
         pick = None  # (박스, 자리, 목적지, 집기 시작까지 남은 시간, 하는 일: place·show·flip, 예외 받침의 자리)
         for box in downstream_first([b for b in obs.boxes if b.graspable], velocity):
@@ -483,8 +502,9 @@ def run_line(
                     result.records[box.id] = LineRecord(box.id, destination, NO_DESTINATION)
                     log("skip", box=box.id, reason=NO_DESTINATION)
                 continue
-            if hand_scan and params.inspect_all and destination != DEFECT:
-                # 목적지는 알지만, 아직 보지 못한 면의 파손을 보려고 판독 자리에 들어 보인다. 그럴 시간이 없으면 바로 놓는다.
+            if hand_scan and destination != DEFECT and thorough(box.id):
+                # 목적지는 알지만, 아직 보지 못한 면의 파손을 보려고 판독 자리에 들어 보인다.
+                # 그럴 시간이 없거나 뒤에 박스가 밀려 있으면 바로 놓는다.
                 spare = cell.pallets.next_slot(EXCEPTION)
                 delay = None if spare is None else cell.picker.show_delay(box, obs.stamp, velocity, cell.station)
                 if delay is not None:
@@ -554,6 +574,7 @@ def run_line(
                 # 판독 자리에 들어 보인다. 목적지를 모르는 박스는 읽으려고, 아는 박스는 모든 면의 파손을 보려고 보인다.
                 # 자세마다 카메라가 본 뒤의 목적지를 다시 묻는다(읽혔으면 팔레트, 파손이 보였으면 불량 받침).
                 unknown = destination is None
+                full = thorough(box.id)
                 found: dict = {}
 
                 def read(box_id: int = box.id, found: dict = found, record: LineRecord = record):
@@ -578,13 +599,16 @@ def run_line(
                     found["slot"], found["destination"] = read_slot, name
                     return read_slot.target
 
-                def glance(box_id: int = box.id) -> bool:  # 자세를 바꾸는 도중에 읽혔는가
+                def glance(box_id: int = box.id, full: bool = full) -> bool:  # 자세를 바꾸는 도중에 읽혔는가
                     cell.scanner.read(box_id)
-                    return cell.sorter.destination(box_id) not in (None, NEW_PRODUCT)  # 신상품은 자세마다 멈춰서 찍는다
+                    name = cell.sorter.destination(box_id)
+                    if full:
+                        return name == DEFECT  # 파손이 보였으면 남은 면은 볼 것 없다. 아니면 끝까지 돌려 본다
+                    return name not in (None, NEW_PRODUCT)  # 신상품은 자세마다 멈춰서 찍는다
 
                 outcome = cell.picker.pick_show_place(
-                    box, obs.stamp, velocity, cell.station, read, spare.target, regrasp=unknown, show_all=params.inspect_all,
-                    glance=glance if unknown else None,
+                    box, obs.stamp, velocity, cell.station, read, spare.target, regrasp=unknown, show_all=full,
+                    glance=glance,
                 )
                 record.shown = True
                 if found:

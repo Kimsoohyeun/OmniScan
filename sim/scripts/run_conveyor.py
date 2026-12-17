@@ -10,7 +10,7 @@
   python sim/scripts/run_conveyor.py --sweep speed_error     # 팔이 아는 벨트 속도가 실제와 다를 때
   python sim/scripts/run_conveyor.py --sweep perception      # 인지 오차를 없음 / 잰 값 / 2배 / 4배로 키워 가며
   python sim/scripts/run_conveyor.py --sweep perception_parts  # 인지 오차를 종류별로 하나씩만 켜서(4배)
-  python sim/scripts/run_conveyor.py --sweep defect          # 불량품 없음 / 본 면만 검사 / 모든 면 검사
+  python sim/scripts/run_conveyor.py --sweep defect          # 불량품 없음 / 본 면만 검사 / 모든 면 검사(밀리면 바로 놓음, 밀려도 모두 봄)
   python sim/scripts/run_conveyor.py --sweep flip            # 위에서 안 읽히는 박스: 들어 보이기 / 뒤집기 받침에서 굴리기
   python sim/scripts/run_conveyor.py --sweep products        # 신상품 없음 / 찍어서 등록 / 등록하지 않고 예외 받침
   python sim/scripts/run_conveyor.py --seeds 3 --set conveyor.speed=0.05 --tag fast
@@ -68,7 +68,8 @@ SUMMARY_KEYS = (
 SWEEP_DEFECT = (  # (이름, conveyor.defect에 덮어쓸 값)
     ("불량품 없음", {"enabled": False}),
     ("본 면만 검사", {"inspect": "seen"}),
-    ("모든 면 검사(모두 들어 보임)", {"inspect": "all"}),
+    ("모든 면 검사(밀리면 바로 놓음)", {"inspect": "all"}),
+    ("모든 면 검사(밀려도 모두 봄)", {"inspect": "all", "inspect_cycle": 0.0}),
 )
 SWEEP_FLIP = (  # (이름, conveyor.scan에 덮어쓸 값)
     ("집어서 판독 자리에 들어 보이기", {"hidden": "show"}),

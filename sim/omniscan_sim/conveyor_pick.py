@@ -419,17 +419,19 @@ class TrackingPicker(IKPicker, MovingPicker):
                 path = first[2] if first and step == 0 else self._turn(driver.tip(), self._show_tip(station, yaw, width), yaw_now, yaw, driver.q)
                 if path is None:
                     continue  # 그 자세로는 돌릴 수 없다
-                if self._follow_until(path, speed, None if show_all else glance):
-                    yaw_now = self._yaw_now()  # 돌리는 도중에 읽혔다. 멈추지 않고 여기서 바로 놓으러 간다
+                stopped = self._follow_until(path, speed, glance)
+                if stopped:
+                    yaw_now = self._yaw_now()  # 돌리는 도중에 다 알았다. 멈추지 않고 여기서 바로 놓으러 간다
                 else:
                     yaw_now = yaw
-                    arm.wait(station.dwell)
+                    if not show_all:  # 모든 면을 볼 때는 지나가며 본다. 멈추지 않는다
+                        arm.wait(station.dwell)
                 target = read()
                 if target is not None:
                     if found is None:
                         note = f"read:{tag}{index}"
                     found = target
-                    if not show_all:
+                    if stopped or not show_all or (glance is not None and glance()):
                         break  # 놓을 자리를 알았다. 모든 면을 볼 것이 아니면 남은 자세는 보이지 않는다
             return found, yaw_now, note
 

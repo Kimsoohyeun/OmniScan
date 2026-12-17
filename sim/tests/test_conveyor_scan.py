@@ -258,6 +258,7 @@ def test_line_without_scanning_knows_the_destination_from_the_start(cfg):
 
 def test_box_under_another_is_read_only_after_the_box_on_top_is_taken_away(cfg):
     """겹쳐 들어온 박스: 위의 것이 아래 것의 바코드를 가린다. 위의 것을 집어 내면 아래 것이 읽힌다."""
+    cfg = load_config("conveyor", {"conveyor": {"defect": {"inspect": "seen"}}})  # 벨트 위에서 읽힌 박스를 들어 보이지 않게 한다
     x = conveyor_spawn_x(cfg)
     specs = [box_at(0, (0.08, 0.04, 0.03), x, 0.0, mass=0.06), box_at(1, (0.06, 0.035, 0.025), x, 0.0, yaw=0.5, mass=0.05)]
     with SimWorld(cfg, specs) as world:
