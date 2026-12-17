@@ -221,6 +221,13 @@ class Stage1Planning:
         # 벨트는 폭이 150mm라 나란히 누운 두 박스를 3cm 넘게 밀면 벨트 밖으로 나간다. 1~2cm만 밀어 틈을 벌리는 후보도 둔다
         push_tray = Tray(1e4, self.z0 + 15.0, self.z0) if self.perception != "gt" else self.tray
         out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, self.blade[:2], self.z0 + 10, bounds, free, LINE_PUSH_DISTANCES)
+        correcting = not out and self.perception == "model" and self.cfg.get("equipment_profile") == "basic"
+        if correcting:
+            # 집기 여유가 있어도 관절이 닿지 않는 경우 중앙으로 밀어 정렬한다.
+            def centered(b, layout):
+                return abs(b.center[1]) <= Y_OK
+            out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, self.blade[:2],
+                         self.z0 + 10, bounds, centered, (25, 35, 45))
         todo_ids = {b.id for b in todo}
         ids = {b.id for b in todo if self.is_layer0(b)} if self.perception != "gt" else todo_ids
         by_id = {b.id: b for b in boxes}
@@ -233,6 +240,8 @@ class Stage1Planning:
             if p.box_id not in ids or not all(arm.solve_down([*q, self.z0 + 10 + dz], yaw, tcp) is not None for q in (p.start, p.end, p.end - p.direction * 8) for dz in (0, 70)):
                 continue
             hit_ready = [r for r in ready if not self.push_finger_free(p, [r]) or not self.push_root_free(p, [r])]
+            if correcting and (not self.push_finger_free(p, boxes) or not self.push_root_free(p, boxes)):
+                continue
             if hit_ready:
                 target_x = float(by_id[p.box_id].center[0])
                 if not allow_hit_ready or p.direction[0] <= 0.3 or any(r.center[0] >= target_x - 10.0 or r.center[0] > safe_ready_x for r in hit_ready):
@@ -249,6 +258,13 @@ class Stage1Planning:
     def choose_slot(self, boxes, pickable, presorted=False):
         if not presorted:
             pickable.sort(key=lambda x: (-round(x[0].top), abs(x[1][0].shift)))
+        margin = self.cfg.get("recovery_slot_margin_mm", 0) if self.perception == "model" else 0
+        if margin:
+            # 하류 끝에서 횡방향 오차가 생겨도 재집기할 수 있도록 여유를 우선한다.
+            for b, g in pickable:
+                slot = self.free_slot(boxes, b.id, max_x=max(self.slot_xs) - margin, check_depth=True)
+                if slot is not None:
+                    return b, g, slot
         choice = next(((b, g, s) for b, g in pickable if (s := self.free_slot(boxes, b.id, check_depth=self.perception != "gt")) is not None), None)
         return choice
 
@@ -260,7 +276,7 @@ class Stage1Planning:
         for f in found:
             f["mask_index"] = order[f["mask_index"]]
         found.sort(key=lambda f: tuple(f["center"]))
-        names = self.tracks.update([f["center"] for f in found])
+        names = self.tracks.update([f["center"] for f in found], [f["type"] for f in found])
         self._perc_depth = depth
         self._perc_layer = {n: int(f["layer"]) for n, f in zip(names, found)}
         self._perc_masks = {n: masks[f["mask_index"]] for n, f in zip(names, found)}
@@ -309,8 +325,10 @@ class Tracks:
         self.positions = {}
         self.next_id = 0
         self.previous = {}
+        self.placed = None
+        self.types = {}
 
-    def update(self, centers):
+    def update(self, centers, types=None):
         candidates = []
         for i, center in enumerate(centers):
             for name, pos in self.positions.items():
@@ -327,12 +345,23 @@ class Tracks:
             if name not in used and i not in assigned:
                 assigned[i] = name
                 used.add(name)
+        # 정상 대응을 우선하고, 놓기 직후 유일하게 남은 근거리 후보만 복구한다.
+        remaining = set(self.positions) - used
+        unmatched = set(range(len(centers))) - assigned.keys()
+        if remaining == {self.placed} and len(unmatched) == 1:
+            i = next(iter(unmatched))
+            dx, dy, dz = np.asarray(centers[i]) - self.positions[self.placed]
+            same_type = types is not None and self.types.get(self.placed) == types[i]
+            if same_type and abs(dx) <= 15 and abs(dy) <= 50 and abs(dz) <= 10:
+                assigned[i] = self.placed
+        self.placed = None
         names = []
         for i in range(len(centers)):
             if i not in assigned:
                 assigned[i] = f"track{self.next_id}"
                 self.next_id += 1
             names.append(assigned[i])
+        self.types = dict(zip(names, types)) if types is not None else {}
         self.previous.clear()
         self.positions = {n: np.array(c, float) for n, c in zip(names, centers)}
         return names
@@ -346,4 +375,5 @@ class Tracks:
             pos[:2] += np.asarray(decision["direction"]) * decision["distance"]
         else:
             b = next(b for b in boxes if b.id == name)
+            self.placed = name
             pos[:] = [decision["slot"], 0, b.dims[2] / 2]

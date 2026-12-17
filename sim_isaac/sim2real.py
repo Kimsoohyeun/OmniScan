@@ -43,6 +43,7 @@ def build_config(profile: str, case: str, with_pusher: bool = False, pile_from: 
     if profile != "basic":
         raise ValueError(profile)
     cfg["equipment_profile"] = "basic"
+    cfg["recovery_slot_margin_mm"] = 30
     cfg["cameras"] = {"top": cfg["cameras"]["top"]}
     for key in ("turntable", "flip_plate", "slot_box", "table_box"):
         cfg.pop(key, None)

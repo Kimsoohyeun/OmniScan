@@ -115,6 +115,32 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual([r["decision"]["action"] for r in observations], ["pick", "pick", "stuck"])
         self.assertEqual([list(r["tracks"]) for r in observations], [["track0"]] * 3)
 
+    def test_lateral_recovery_only_for_unique_matching_placement(self):
+        from types import SimpleNamespace
+        for y, types, expected in ((40, ["small"], "track0"), (-41, ["small"], "track0"),
+                                   (51, ["small"], "track1"), (40, ["standard"], "track1"),
+                                   (40, ["small", "small"], "track1")):
+            tracks = Tracks()
+            tracks.update([[-120, 20, 20]], ["small"])
+            tracks.predict(dict(action="pick", track="track0", slot=60),
+                           [SimpleNamespace(id="track0", dims=[50, 40, 40])])
+            centers = [[60, y, 23], [60, -y, 23]][:len(types)]
+            self.assertEqual(tracks.update(centers, types)[0], expected)
+
+    def test_recovery_slot_and_center_push(self):
+        cfg = build_config("basic", "pair", with_pusher=True)
+        planner = Replay(cfg, Reachable())
+        from cell_logic import Box
+        b = Box("a", 0, np.array([-60., -41., planner.z0 + 20]), np.eye(3), (50, 40, 40))
+        planner._perc_layer = {"a": 0}
+        planner._perc_depth = None
+        _, _, slot = planner.choose_slot([b], [(b, [])], presorted=True)
+        self.assertEqual(slot, max(planner.slot_xs) - 30)
+        with patch.object(planner, "arm1_grasps", return_value=[]):
+            cmd, _ = next(planner.basic_choices([b], [b]))
+        self.assertEqual(cmd["action"], "push")
+        self.assertGreater(cmd["direction"][1], 0)
+
     def test_retry_preserves_upper_id_when_lower_box_appears(self):
         from types import SimpleNamespace
         tracks = Tracks()
