@@ -64,6 +64,8 @@ class Replay(Stage1Planning):
         if masks.ndim != 3 or masks.shape[1:] != depth.shape or masks.dtype != bool:
             raise ValueError("분할 마스크는 (개수, 높이, 너비) 모양의 bool 배열이어야 합니다.")
         _, boxes = self.observe(depth, masks)
+        if self.depth_decision:
+            return {"tracks": {}, "decision": self.depth_decision}
         state = self.lined_up(boxes)
         todo = [b for b in boxes if not state[b.id]]
         decision = {"action": "aligned" if boxes else "empty"}
@@ -108,6 +110,14 @@ def feedback(rows):
         if i + 1 == len(rows) or rows[i + 1]["frame"] != row["frame"] + 1:
             raise ValueError(f"{row['frame']}번 동작 직후 관측 누락")
         after = rows[i + 1]
+        if after["decision"]["action"] == "recapture":
+            if i + 2 >= len(rows) or rows[i + 2]["frame"] != after["frame"] + 1:
+                raise ValueError("재촬영 결과 누락")
+            after = rows[i + 2]
+        if after["decision"]["action"] == "stop":
+            results.append({"frame": row["frame"], "action": action, "track": track,
+                            "error_mm": None, "next_action": "stop", "reason": after["decision"].get("reason")})
+            continue
         if track not in after["tracks"]:
             raise ValueError(f"{after['frame']}번 관측에서 {track} 추적 소실")
         if action == "push":

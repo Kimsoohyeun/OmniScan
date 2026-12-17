@@ -95,6 +95,10 @@ class Stage1Planning:
                         )
                         if occ:
                             depth_skipped.add(x)
+                            if not n_valid:
+                                self.plan_log("인지", f"놓을 자리 x {x:.0f} 깊이 부족으로 건너뜀",
+                                              mode=self.perception, box=moving, slot=x, valid_pts=0)
+                                continue
                             self.plan_log("인지", f"놓을 자리 x {x:.0f}에 벨트보다 {perc.SLOT_DEPTH_HEIGHT:.0f}mm 넘게 높은 깊이 점 "
                                         f"{n_high}/{n_valid}개가 있어 빈자리가 아닌 것으로 보고 건너뜀",
                                 mode=self.perception, box=moving, slot=x, high_pts=n_high, valid_pts=n_valid)
@@ -274,6 +278,14 @@ class Stage1Planning:
 
     def observe(self, depth, masks):
         """검출 순서와 무관하게 기하를 추정한다. 정답 매칭 이전에 모든 후보를 확정한다."""
+        # 결측 프레임은 트랙·시도 횟수를 갱신하지 않는다. 50%는 실측 전 시험 기준이다.
+        self.depth_decision = None
+        if perc.insufficient_depth(self.cfg, self._perc_cam, depth, masks):
+            self.depth_decision = {"action": "stop" if getattr(self, "_retry_depth", False) else "recapture",
+                                   "reason": "insufficient_mask_depth"}
+            self._retry_depth = True
+            return [], []
+        self._retry_depth = False
         # 지지면 추정에도 동일한 순서를 사용한다. 원래 마스크 번호는 평가용으로 돌려준다.
         order = sorted(range(len(masks)), key=lambda i: np.packbits(masks[i]).tobytes())
         found = perc.perceive_belt(self.cfg, depth, [masks[i] for i in order])

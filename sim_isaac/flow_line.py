@@ -2659,6 +2659,14 @@ class LineFlow(Stage1Planning, flow.Flow):
                 boxes = gt_boxes
             else:
                 boxes = self.perceive_belt()
+                if self.sensor_plan and self.depth_decision:
+                    log("관측 판단", "마스크 깊이 부족", frame=self._perc_step, tracks={}, decision=self.depth_decision)
+                    if self.depth_decision["action"] == "recapture":
+                        self.cell.wait(0.2)
+                        continue
+                    self.stats["stage1_stopped"] = True
+                    log("인지", "재촬영 후에도 깊이 부족. 동작 중단 및 사람 호출")
+                    break
             waiting = [b for b in boxes if b.id not in self.done]
             if not waiting:
                 if self.sensor_plan:

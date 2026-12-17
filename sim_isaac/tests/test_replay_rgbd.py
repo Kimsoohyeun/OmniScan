@@ -44,6 +44,13 @@ class ReplayTest(unittest.TestCase):
             dict(frame=2, tracks={"a": [2, 4, 20]}, decision=dict(action="pick", track="a", slot=90)),
             dict(frame=3, tracks={"a": [89, -1, 20]}, decision=dict(action="aligned")),
         ]
+        retry = dict(frame=2, tracks={}, decision=dict(action="recapture"))
+        retried = [rows[0], retry, dict(rows[1], frame=3), dict(rows[2], frame=4)]
+        self.assertEqual(feedback(retried)[0]["error_mm"], 5)
+        stopped = dict(frame=3, tracks={}, decision=dict(action="stop"))
+        self.assertIsNone(feedback([rows[0], retry, stopped])[0]["error_mm"])
+        with self.assertRaises(ValueError):
+            feedback(retried[:2])
         push, place = feedback(rows)
         self.assertEqual(push["error_mm"], 5)
         self.assertEqual(place["delta_xy_mm"], [-1, -1])
@@ -64,6 +71,60 @@ class ReplayTest(unittest.TestCase):
             self.assertEqual(decision["action"], "pick" if offset else "aligned")
             if offset:
                 self.assertEqual(decision["point"][:2], after["tracks"][decision["track"]][:2])
+
+    def test_missing_box_depth_retries_then_stops_without_consuming_tracks(self):
+        planner = Replay(self.cfg, Reachable())
+        bad = self.depth.copy()
+        bad[self.masks[0]] = 0
+        for expected in ("recapture", "stop"):
+            result = planner.step(bad, self.masks)
+            self.assertEqual(result["decision"]["action"], expected)
+            self.assertFalse(result["tracks"])
+        self.assertEqual(planner.tracks.next_id, 0)
+
+    def test_recapture_resets_on_good_frame(self):
+        planner = Replay(self.cfg, Reachable())
+        bad = np.where(self.masks[0], 0, self.depth)
+        for depth, expected in ((bad, "recapture"), (self.depth, "pick"), (bad, "recapture")):
+            self.assertEqual(planner.step(depth, self.masks)["decision"]["action"], expected)
+
+    def test_slot_ignores_spread_noise_but_keeps_obstacles(self):
+        import perception
+        cam = perception.camera(self.cfg)
+        z0 = self.cfg["plane_height"]
+        depth = np.full_like(self.depth, 600)
+        depth[::3, ::3] = 593
+        def blocked():
+            return perception.slot_occupied(cam, depth, z0, (0, 0), (80, 40))[0]
+        self.assertFalse(blocked())
+        depth[230:250, 310:330] = 593
+        self.assertTrue(blocked())
+        depth[:] = 600
+        depth[::3, ::3] = 570
+        self.assertTrue(blocked())
+        depth[:] = 0
+        self.assertTrue(blocked())
+
+    def test_ignore_tiny_and_off_belt_masks(self):
+        masks = np.zeros_like(self.masks)
+        masks[0, 0:20, 0:20] = True
+        masks[1, 235:237, 310:317] = True
+        depth = np.where(masks.any(axis=0), 0, self.depth)
+        row = Replay(self.cfg, Reachable()).step(depth, np.concatenate([masks, self.masks]))
+        self.assertEqual(row["decision"]["action"], "pick")
+
+    def test_occluded_slot_is_not_free(self):
+        import perception
+        cam = perception.camera(self.cfg)
+        depth = np.full_like(self.depth, 600)
+        blocked, _, _ = perception.slot_occupied(cam, depth, self.cfg["plane_height"], (0, 0),
+                                                  (80, 40), exclude_mask=np.ones_like(depth, bool))
+        self.assertTrue(blocked)
+
+    def test_no_depth_is_not_a_free_slot(self):
+        planner = Replay(self.cfg, Reachable())
+        depth = np.where(self.masks[0], self.depth, 0)
+        self.assertNotEqual(planner.step(depth, self.masks[:1])["decision"]["action"], "pick")
 
     def test_order_and_no_ground_truth(self):
         np.savez(self.file, depth_mm=self.depth, masks=self.masks)
