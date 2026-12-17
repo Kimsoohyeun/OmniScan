@@ -38,10 +38,14 @@ class Replay(Stage1Planning):
         self.belt_start = cfg["belt"]["center_x"] - cfg["belt"]["length"] / 2
         self.tray = Tray(1e4, self.z0, self.z0)
         self.slot_xs = self.slot_band()
-        self.tracks = Tracks()
         self._perc_cam = perception.camera(cfg)
+        self.reset_history()
+
+    def reset_history(self):
+        self.tracks = Tracks()
         self.pick_fails = {}
         self._stage1_picks = {}
+        self._retry_depth = False
 
     def plan_log(self, *args, **kwargs):
         pass
@@ -76,7 +80,7 @@ class Replay(Stage1Planning):
         return {"tracks": self.observations(boxes), "decision": decision}
 
 
-def replay(cfg, folder, *, reverse=False, predict=None, kin=None):
+def replay(cfg, folder, *, reverse=False, predict=None, kin=None, independent=False):
     planner = Replay(cfg, kin)
     frames = sorted(folder.glob("step_*.npz"), key=lambda p: int(p.stem[5:]))
     if not frames:
@@ -94,6 +98,8 @@ def replay(cfg, folder, *, reverse=False, predict=None, kin=None):
                 if rgb.shape != (*depth.shape, 3) or rgb.dtype != np.uint8:
                     raise ValueError("깊이에 정합한 RGB uint8 영상이 필요합니다.")
                 masks = np.asarray([p["mask"] for p in predict(rgb)], bool).reshape(-1, *depth.shape)
+            if independent:
+                planner.reset_history()
             rows.append({"frame": number, **planner.step(depth, masks[::-1] if reverse else masks)})
     return rows
 
@@ -153,7 +159,10 @@ def main():
     ap.add_argument("--reverse", action="store_true", help="프레임마다 마스크 순서를 뒤집는다")
     ap.add_argument("--check", action="store_true", help="재생이 끝난 뒤 실행 당시 판단과 대조한다")
     ap.add_argument("--weights", type=Path, help="저장 마스크 대신 RGB에서 분할을 다시 실행한다")
+    ap.add_argument("--independent", action="store_true", help="모터 미구동 녹화에서 각 프레임을 독립 판단")
     args = ap.parse_args()
+    if args.independent and (args.check or args.feedback):
+        ap.error("--independent에서는 실제 동작 이력을 대조할 수 없습니다.")
 
     try:
         cfg = load_config((args.run / "workcell.yaml").resolve())
@@ -178,7 +187,7 @@ def main():
                 return seg_train.predict(model, rgb, device=device)
         else:
             predict = None
-        rows = replay(cfg, args.run / "flow/perception", reverse=args.reverse, predict=predict)
+        rows = replay(cfg, args.run / "flow/perception", reverse=args.reverse, predict=predict, independent=args.independent)
         if args.check:
             compare(rows, args.run / "flow/log.jsonl")
         for row in feedback(rows) if args.feedback else rows:

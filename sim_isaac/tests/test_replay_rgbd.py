@@ -37,6 +37,16 @@ class ReplayTest(unittest.TestCase):
             self.depth[mask] = 560
         self.file = self.root / "step_01.npz"
 
+    def test_independent_replay_does_not_assume_motion_between_frames(self):
+        mask = self.masks[:1]
+        for frame in range(1, 5):
+            np.savez(self.root / f"step_{frame:02d}.npz", depth_mm=self.depth, masks=mask)
+        independent = replay(self.cfg, self.root, independent=True, kin=Reachable())
+        sequential = replay(self.cfg, self.root, kin=Reachable())
+        self.assertEqual([row["decision"]["action"] for row in independent], ["pick"] * 4)
+        self.assertEqual(independent[0]["decision"], independent[-1]["decision"])
+        self.assertNotEqual(sequential[-1]["decision"], independent[-1]["decision"])
+
     def test_feedback_requires_next_observation_of_same_track(self):
         rows = [
             dict(frame=1, tracks={"a": [10, 0, 20]},
