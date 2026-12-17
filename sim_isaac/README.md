@@ -128,6 +128,8 @@ python sim_isaac/flow_line.py      # 일렬 배치의 Stage 1~3 전체 흐름 (�
 python sim_isaac/flow_line.py --only pile2 --no-movie   # 더미 없이 박스 하나를 스캔 지점에 놓고 Arm 2 동작만 (약 5~8분)
 python sim_isaac/surface_check.py  # 파손 검사 자체 시험 (numpy, OpenCV만 필요)
 python sim_isaac/trials.py run --seeds 0-19 --jobs 3   # 무작위 더미 20개 반복 (세 개씩 동시에 약 2시간 20분). 결과는 sim_isaac/out/trials/report.md
+python sim_isaac/trials.py selftest-density            # KPI 실험용 밀집도 3단계 더미 생성 자체 시험 (numpy만 필요)
+python sim_isaac/trials.py run --density mid --condition direct --stage1-only --seeds 100-119 --jobs 2   # KPI 실험 (결과: out/kpi/mid_direct/)
 python sim_isaac/perception_data.py --samples 1500 --seed 1   # 분할 학습 데이터 (장면당 약 3초). 결과는 sim_isaac/out/perception/01/
 python sim_isaac/seg_train.py --epochs 8 --batch 2   # 분할 모델 미세 조정 (torch, torchvision 필요. RTX 4070 Ti SUPER에서 약 70분). 결과는 sim_isaac/out/seg/
 python sim_isaac/perception.py --val-only            # 정답 마스크 + 깊이로 위치, 방향, 층, 종류 계산 시험 (Isaac Sim 필요 없음)
@@ -334,6 +336,30 @@ pile2는 받침을 옮기기 전에도 단독 시험에서는 넘어갔고 전�
 - 검사 카메라는 69개 박스에 쓰였고 박스당 평균 42.5초가 더 걸렸습니다. 셀이 일한 시간이 `caf5ac3`보다 약 30% 늘어난 주된 까닭입니다. 결과가 바뀌지 않는 박스(신상품, 이미 예외로 갈 박스)는 건너뜁니다.
 - 턴테이블 자동 라벨(색 차이) IoU는 평균 0.906이지만 최소 0.177인 촬영이 있습니다(어두운 박스). 깊이 차이로는 0.976입니다.
 - 이 숫자는 모두 시뮬레이션이고 박스 위치는 정답값입니다. 같은 seed는 거의 같은 결과를 내므로, 20개는 20가지 더미를 한 번씩 본 것입니다. 고치는 동안 이 20개 더미의 실패를 보고 고쳤으므로, 처음 보는 더미에서는 더 낮을 수 있습니다.
+
+### KPI 비교 실험 방법 (밀기의 효과와 개입 없음 기준선)
+
+밀집도 3단계와 조건 3가지를 조합해 `trials.py`와 `flow_line.py`로 시뮬레이션 KPI를 잴 수 있습니다. 옵션을 주지 않으면 기존 20배치와 같은 동작·폴더를 유지합니다.
+
+- **밀집도 (`--density low|mid|high`)**: 상품·바코드 면·파손·신상품 규칙은 기존 무작위 더미와 같고 박스 수와 놓는 자리만 바꿉니다(밀집도마다 별도 난수 시작값).
+  - `low`: 1층 3개, 서로 30mm 넘게 떨어뜨림
+  - `mid`: 1층 5개, 새 박스를 이미 놓인 1층 박스의 긴 옆면에 0~3mm 틈으로 밀착
+  - `high`: `mid`처럼 붙인 1층 5개 위에 2층 2개(긴 박스 제외, 무게중심 아래 받침)
+- **조건 (`--condition none|direct|push`)**:
+  - `none` (`flow_line.py --baseline`): Arm 1은 쉬고, Arm 2가 손목 카메라(5MP, 화각 66°)를 스캔 지점 위에 고정(닿지 않으면 같은 사양의 고정 카메라로 대체해 기록)한 채 벨트를 계속 돌리며 약 20mm 이동마다 촬영·디코딩합니다. "바코드 면 법선이 위로 30° 안 + 위에 다른 박스 없음" 비율도 함께 남깁니다.
+  - `direct` (`flow_line.py --no-push --human-remove`): Stage 1에서 밀기와 푸셔 판 자리 확인을 끕니다. 집을 수 있는 박스가 없으면 이웃 박스를 무시한 집기 후보 중 이웃과 덜 겹치는 것부터 시도합니다.
+  - `push` (`flow_line.py --human-remove`): 기존 밀고 집기 흐름에 사람 개입 규칙을 켭니다.
+- **사람 개입 규칙 (`--human-remove`)**: 한 박스를 2번 집지 못했거나 Arm 1이 집지도 밀지도 못하면 멈추지 않고, 집기 실패가 가장 많은 박스(같으면 가장 상류 박스) 하나를 사람이 치운 것으로 처리(벨트 밖 이동, 떨어뜨림으로 세지 않음)하고 이어 갑니다.
+- **Stage 1만 실행 (`--stage1-only`)**: Stage 1이 끝나면 판정 단계로 가지 않고 끝냅니다(벨트 길이에 다 들어가지 않아 자리가 없을 때는 줄에 선 앞 박스를 하류 배출로 처리하고 계속 진행).
+- **결과 폴더와 지표**: `sim_isaac/out/kpi/<density>_<condition>[_<perception>]/`에 설정 yaml, `flow_XX/`, 로그, `report.md`·`report.json`이 쌓입니다. 보고서는 로봇만으로 줄 세운 비율, 집기 성공률(성공/시도), 더미당 밀기 횟수(평균·분포), 사람이 치운 박스 수·손댄 더미 수, 이중 처리(집어 올릴 때 다른 박스가 10mm 넘게 같이 들림), 떨어뜨림, 박스당 Stage 1 시뮬레이션 시간, (끝까지 실행이면) 1차 통과 판독률·최종 판독률·기대한 곳으로 감·개당 처리 시간·처리량을 집계합니다.
+
+```bash
+python sim_isaac/trials.py selftest-density
+python sim_isaac/trials.py run --density mid --condition none   --seeds 100-119 --jobs 2
+python sim_isaac/trials.py run --density mid --condition direct --stage1-only --seeds 100-119 --jobs 2
+python sim_isaac/trials.py run --density mid --condition push   --stage1-only --seeds 100-119 --jobs 2
+python sim_isaac/trials.py run --density mid --condition push   --seeds 100-119 --jobs 2
+```
 
 ### 상부 RGB-D 인지: 박스 분할과 깊이 (`perception_data.py`, `seg_train.py`, `perception.py`)
 

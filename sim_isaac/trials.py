@@ -4,6 +4,7 @@
       python sim_isaac/trials.py run --seeds 0-19 --jobs 2  (만들고 돌린다. 한 번에 약 20~40분, 두 개씩 동시에)
       python sim_isaac/trials.py report --seeds 0-19        (끝난 실행의 결과를 모아 out/trials/report.md와 report.json으로)
       python sim_isaac/trials.py selftest-density           (밀집도별 더미 생성 자체 시험, Isaac 없이 numpy만)
+      python sim_isaac/trials.py run --density mid --condition direct --stage1-only --seeds 900 --jobs 1
 
 더미 만들기
   - 박스 4~6개. 상품은 products 표에서 고르고 (DB 상품이 많게, 신상품은 실행마다 0~2개), 상품마다 박스 크기는 정해져 있다
@@ -42,6 +43,7 @@ from box_model import FACES, MODULE_MM, _draw_face, barcode_scale, ean13, face_s
 from config import load_config  # noqa: E402
 
 OUT = HERE / "out" / "trials"
+KPI_OUT = HERE / "out" / "kpi"
 FACE_WEIGHTS = {"top": 0.3, "bottom": 0.16, "side": 0.2, "side2": 0.2, "front": 0.07, "back": 0.07}
 DAMAGES = ("torn", "crushed", "wet")
 WRIST_PX_PER_BAR = 4.7  # 손목 카메라(140mm, hfov 66도, 가로 2592px)의 막대당 픽셀 수 (0.33mm 기준)
@@ -390,18 +392,23 @@ def _make_pile(rng: np.random.Generator, seed: int, cfg: dict) -> list[dict]:
     return entries
 
 
-def trials_dir(perception: str = "gt") -> Path:
+def trials_dir(perception: str = "gt", density: str | None = None, condition: str | None = None) -> Path:
+    if density is not None:
+        cond = condition or "push"
+        suffix = "" if perception == "gt" else f"_{perception}"
+        return KPI_OUT / f"{density}_{cond}{suffix}"
     return OUT if perception == "gt" else HERE / "out" / f"trials_{perception}"
 
 
-def write_config(seed: int, perception: str = "gt") -> Path:
+def write_config(seed: int, perception: str = "gt", density: str | None = None, condition: str | None = None) -> Path:
     cfg = load_config("workcell_line.yaml")
-    pile = make_pile(seed, cfg)
-    root = trials_dir(perception)
+    pile = make_pile(seed, cfg, density=density)
+    root = trials_dir(perception, density, condition)
     root.mkdir(parents=True, exist_ok=True)
     path = root / f"workcell_trial_{seed:02d}.yaml"
     body = {"base": "workcell_line.yaml", "pile": pile}
-    path.write_text(f"# trials.py가 만든 무작위 더미 (seed {seed})\n" + yaml.safe_dump(body, allow_unicode=True, sort_keys=False),
+    tag = f"seed {seed}" if density is None else f"seed {seed}, 밀집도 {density}"
+    path.write_text(f"# trials.py가 만든 무작위 더미 ({tag})\n" + yaml.safe_dump(body, allow_unicode=True, sort_keys=False),
                     encoding="utf-8")
     return path
 
@@ -414,35 +421,55 @@ def seeds_of(text: str) -> list[int]:
     return out
 
 
-def out_dir(seed: int, perception: str = "gt") -> Path:
+def out_dir(seed: int, perception: str = "gt", density: str | None = None, condition: str | None = None) -> Path:
+    if density is not None:
+        return trials_dir(perception, density, condition) / f"flow_{seed:02d}"
     if perception == "gt":
         return HERE / "out" / f"flow_trial_{seed:02d}"
     return trials_dir(perception) / f"flow_{seed:02d}"
 
 
-def run(seeds: list[int], jobs: int, perception: str = "gt", weights: str = "") -> None:
+def run(seeds: list[int], jobs: int, perception: str = "gt", weights: str = "",
+        density: str | None = None, condition: str | None = None, stage1_only: bool = False) -> None:
     python = sys.executable
-    root = trials_dir(perception)
+    eff_cond = condition or ("push" if density is not None else None)
+    root = trials_dir(perception, density, eff_cond)
     queue = list(seeds)
     running: dict[int, tuple[subprocess.Popen, float]] = {}
     while queue or running:
         while queue and len(running) < jobs:
             seed = queue.pop(0)
-            cfg = write_config(seed, perception)
+            cfg = write_config(seed, perception, density=density, condition=eff_cond)
             log = root / f"trial_{seed:02d}.log"
             cmd = [python, str(HERE / "flow_line.py"), "--config", str(cfg.relative_to(HERE)), "--no-movie"]
-            if perception != "gt":
+            if density is not None:
+                cmd += ["--out", str(out_dir(seed, perception, density, eff_cond))]
+                if perception != "gt":
+                    cmd += ["--perception", perception]
+            elif perception != "gt":
                 cmd += ["--perception", perception, "--out", str(out_dir(seed, perception))]
             if weights:
                 cmd += ["--weights", weights]
+            if eff_cond == "none":
+                cmd += ["--baseline"]
+            elif eff_cond == "direct":
+                cmd += ["--no-push", "--human-remove"]
+            elif eff_cond == "push":
+                cmd += ["--human-remove"]
+            if stage1_only and eff_cond != "none":
+                cmd += ["--stage1-only"]
             running[seed] = (subprocess.Popen(cmd, stdout=log.open("w"), stderr=subprocess.STDOUT, cwd=root), time.time())
-            print(f"[시작] seed {seed} ({perception})", flush=True)
-            time.sleep(60)  # 두 실행이 한꺼번에 장면을 만들면 시작이 느려진다
+            tag = perception if density is None else f"{density}/{eff_cond}/{perception}" + ("/s1" if stage1_only else "")
+            print(f"[시작] seed {seed} ({tag})", flush=True)
+            if queue and len(running) < jobs:
+                time.sleep(60)  # 두 실행이 한꺼번에 장면을 만들면 시작이 느려진다
         for seed, (proc, t0) in list(running.items()):
             if proc.poll() is not None:
-                print(f"[끝] seed {seed} ({perception}): {(time.time() - t0) / 60:.1f}분, 종료 코드 {proc.returncode}", flush=True)
+                tag = perception if density is None else f"{density}/{eff_cond}/{perception}" + ("/s1" if stage1_only else "")
+                print(f"[끝] seed {seed} ({tag}): {(time.time() - t0) / 60:.1f}분, 종료 코드 {proc.returncode}", flush=True)
                 del running[seed]
-        time.sleep(10)
+        if running:
+            time.sleep(10)
 
 
 def selftest_density() -> None:
@@ -571,8 +598,10 @@ def expected(entry: dict, known: set, box_types: dict | None = None) -> str:
     return final
 
 
-def report(seeds: list[int], perception: str = "gt") -> None:
-    root = trials_dir(perception)
+def report(seeds: list[int], perception: str = "gt", density: str | None = None,
+           condition: str | None = None, stage1_only: bool = False) -> None:
+    eff_cond = condition or ("push" if density is not None else None)
+    root = trials_dir(perception, density, eff_cond)
     cfg = load_config("workcell_line.yaml")
     known = {p for p, v in cfg["products"].items() if v["db"]}
     rows, totals = [], {"boxes": 0, "ok": 0, "failed": 0, "dropped": 0, "runs": 0, "crashed": 0}
@@ -587,12 +616,23 @@ def report(seeds: list[int], perception: str = "gt") -> None:
     work = {k: 0 for k in ("rolls", "roll_fails", "unrollable", "end_reads", "wrist_shots", "inspect_boxes", "inspect_shots", "table_jobs", "reinducted")}
     inspect_s = 0.0
     sim_minutes = []
+    sim_seconds = []
     perc = {"calls": 0, "found": 0, "visible": 0, "ghosts": 0, "time_s": [], "render_s": [], "infer_s": [],
             "planned": 0, "plan_pos": [], "plan_yaw": [], "plan_type_ok": 0, "plan_layer_ok": 0, "confusion": {},
             "all_boxes": 0, "all_pos": [], "all_yaw": [], "all_type_ok": 0, "all_layer_ok": 0}
+    # KPI 지표 집계
+    kpi_raw = {
+        "valid_runs": 0, "input_boxes": 0, "has_barcode_boxes": 0,
+        "lined_up_boxes": 0, "stage1_pick_attempts": 0, "stage1_pick_successes": 0,
+        "pick_attempts": 0, "pick_successes": 0, "pushes": [],
+        "human_removed": 0, "human_touched_runs": 0, "double_picks": 0,
+        "stage1_sim_s": 0.0, "first_pass_reads": 0, "final_reads": 0,
+        "baseline_reads": 0, "baseline_up_uncovered": 0, "baseline_cameras": {},
+        "has_stage1_kpi": False, "has_baseline": False, "all_stage1_only": True,
+    }
     for seed in seeds:
         path = root / f"workcell_trial_{seed:02d}.yaml"
-        folder = out_dir(seed, perception)
+        folder = out_dir(seed, perception, density, eff_cond)
         summary = folder / "summary.json"
         if not path.exists():
             continue
@@ -603,6 +643,7 @@ def report(seeds: list[int], perception: str = "gt") -> None:
             rows.append({"seed": seed, "crashed": True})
             continue
         data = json.loads(summary.read_text(encoding="utf-8"))
+        st = data["stats"]
         events = [json.loads(line) for line in (folder / "log.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
         if events and "wall_s" in events[-1]:
             minutes.append(events[-1]["wall_s"] / 60)
@@ -660,12 +701,46 @@ def report(seeds: list[int], perception: str = "gt") -> None:
                     key = f"{ev['gt_type']}->{ev['est_type']}"
                     perc["confusion"][key] = perc["confusion"].get(key, 0) + 1
         for k in work:
-            work[k] += data["stats"].get(k, 0)
-        inspect_s += float(data["stats"].get("inspect_s", 0.0))
-        if "sim_s" in data["stats"]:
-            sim_minutes.append(data["stats"]["sim_s"] / 60)
-        totals["failed"] += data["stats"]["failed"]
-        totals["dropped"] += data["stats"]["dropped"]
+            work[k] += st.get(k, 0)
+        inspect_s += float(st.get("inspect_s", 0.0))
+        if "sim_s" in st:
+            sim_seconds.append(float(st["sim_s"]))
+            sim_minutes.append(st["sim_s"] / 60)
+        totals["failed"] += st["failed"]
+        totals["dropped"] += st["dropped"]
+
+        # KPI 집계
+        kpi_raw["valid_runs"] += 1
+        kpi_raw["input_boxes"] += int(st.get("input_boxes", len(pile)))
+        kpi_raw["has_barcode_boxes"] += sum(1 for e in pile if e["barcode"] != "none")
+        if "lined_up_boxes" in st or "stage1_pick_attempts" in st:
+            kpi_raw["has_stage1_kpi"] = True
+        if st.get("baseline"):
+            kpi_raw["has_baseline"] = True
+        if not st.get("stage1_only"):
+            kpi_raw["all_stage1_only"] = False
+        kpi_raw["lined_up_boxes"] += int(st.get("lined_up_boxes", 0))
+        kpi_raw["stage1_pick_attempts"] += int(st.get("stage1_pick_attempts", 0))
+        kpi_raw["stage1_pick_successes"] += int(st.get("stage1_pick_successes", 0))
+        p_att = int(st.get("pick_attempts", st.get("picks", 0) + st.get("pick_retries", 0)))
+        p_suc = int(st.get("pick_successes", st.get("picks", 0)))
+        kpi_raw["pick_attempts"] += p_att
+        kpi_raw["pick_successes"] += p_suc
+        kpi_raw["pushes"].append(int(st.get("pushes", 0)))
+        hr = int(st.get("human_removed", 0))
+        kpi_raw["human_removed"] += hr
+        if hr > 0:
+            kpi_raw["human_touched_runs"] += 1
+        kpi_raw["double_picks"] += int(st.get("double_picks", 0))
+        kpi_raw["stage1_sim_s"] += float(st.get("stage1_sim_s", 0.0))
+        kpi_raw["first_pass_reads"] += int(st.get("first_pass_reads", 0))
+        kpi_raw["final_reads"] += int(st.get("final_reads", 0))
+        kpi_raw["baseline_reads"] += int(st.get("baseline_reads", 0))
+        kpi_raw["baseline_up_uncovered"] += int(st.get("baseline_up_uncovered", 0))
+        if st.get("baseline_camera_mode"):
+            cm = str(st["baseline_camera_mode"])
+            kpi_raw["baseline_cameras"][cm] = kpi_raw["baseline_cameras"].get(cm, 0) + 1
+
         boxes = []
         for i, e in enumerate(pile):
             name = f"pile{i}"
@@ -702,7 +777,8 @@ def report(seeds: list[int], perception: str = "gt") -> None:
             boxes.append({"box": name, "type": e["type"], "product": e["product"], "barcode": e["barcode"], "damage": e.get("damage"),
                           "damage_face": e.get("damage_face"), "expected": want, "got": got, "ok": ok, "first_verdict": fv,
                           "note": last.get(name, {}).get("note", "")})
-        rows.append({"seed": seed, "boxes": boxes, "stats": data["stats"]})
+        rows.append({"seed": seed, "boxes": boxes, "stats": st})
+
     def _summary(vals: list[float]) -> dict | None:
         if not vals:
             return None
@@ -731,7 +807,62 @@ def report(seeds: list[int], perception: str = "gt") -> None:
             "all_type_ok": [perc["all_type_ok"], perc["all_boxes"]],
             "all_layer_ok": [perc["all_layer_ok"], perc["all_boxes"]],
         }
-    result = {"perception_mode": perception, "totals": totals, "by_kind": by_kind, "by_type": by_type,
+
+    is_baseline = (eff_cond == "none") or kpi_raw["has_baseline"]
+    is_stage1_only = stage1_only or (kpi_raw["valid_runs"] > 0 and kpi_raw["all_stage1_only"])
+    pushes_dist: dict[int, int] = {}
+    for p in kpi_raw["pushes"]:
+        pushes_dist[p] = pushes_dist.get(p, 0) + 1
+    total_sim_s = sum(sim_seconds)
+    in_n = kpi_raw["input_boxes"]
+    kpi = {
+        "density": density,
+        "condition": eff_cond,
+        "stage1_only": is_stage1_only,
+        "baseline": is_baseline,
+        "valid_runs": kpi_raw["valid_runs"],
+        "input_boxes": in_n,
+        "has_barcode_boxes": kpi_raw["has_barcode_boxes"],
+        "stage1": {
+            "robot_lined_up": [kpi_raw["lined_up_boxes"], in_n],
+            "stage1_pick_success": [kpi_raw["stage1_pick_successes"], kpi_raw["stage1_pick_attempts"]],
+            "pick_success": [kpi_raw["pick_successes"], kpi_raw["pick_attempts"]],
+            "pushes_mean": round(float(np.mean(kpi_raw["pushes"])), 3) if kpi_raw["pushes"] else 0.0,
+            "pushes_median": round(float(np.median(kpi_raw["pushes"])), 3) if kpi_raw["pushes"] else 0.0,
+            "pushes_min": min(kpi_raw["pushes"]) if kpi_raw["pushes"] else 0,
+            "pushes_max": max(kpi_raw["pushes"]) if kpi_raw["pushes"] else 0,
+            "pushes_dist": {str(k): v for k, v in sorted(pushes_dist.items())},
+            "pushes_values": kpi_raw["pushes"],
+            "human_removed_boxes": kpi_raw["human_removed"],
+            "human_touched_piles": [kpi_raw["human_touched_runs"], kpi_raw["valid_runs"]],
+            "double_picks": kpi_raw["double_picks"],
+            "dropped": totals["dropped"],
+            "stage1_sim_s_total": round(kpi_raw["stage1_sim_s"], 1),
+            "stage1_sim_s_per_box": round(kpi_raw["stage1_sim_s"] / in_n, 2) if in_n else 0.0,
+        },
+    }
+    if is_baseline:
+        kpi["baseline_metrics"] = {
+            "decoded": [kpi_raw["baseline_reads"], in_n],
+            "decoded_with_barcode": [kpi_raw["baseline_reads"], kpi_raw["has_barcode_boxes"]],
+            "up_uncovered": [kpi_raw["baseline_up_uncovered"], in_n],
+            "camera_modes": kpi_raw["baseline_cameras"],
+        }
+    elif not is_stage1_only:
+        kpi["full"] = {
+            "first_pass_read": [kpi_raw["first_pass_reads"], in_n],
+            "first_pass_with_barcode": [kpi_raw["first_pass_reads"], kpi_raw["has_barcode_boxes"]],
+            "final_read": [kpi_raw["final_reads"], in_n],
+            "final_with_barcode": [kpi_raw["final_reads"], kpi_raw["has_barcode_boxes"]],
+            "expected_ok": [totals["ok"], totals["boxes"]],
+            "sim_s_total": round(total_sim_s, 1),
+            "sim_s_per_box": round(total_sim_s / in_n, 2) if in_n else 0.0,
+            "throughput_per_hour": round(in_n / (total_sim_s / 3600.0), 1) if total_sim_s > 0 else 0.0,
+            "throughput_per_min": round(in_n / (total_sim_s / 60.0), 2) if total_sim_s > 0 else 0.0,
+        }
+
+    result = {"perception_mode": perception, "density": density, "condition": eff_cond, "stage1_only": is_stage1_only,
+              "totals": totals, "kpi": kpi, "by_kind": by_kind, "by_type": by_type,
               "damage_seen": damage_seen, "verdict_hits": verdict_hits,
               "table": {k: (v if not isinstance(v, list) else [round(float(x), 3) for x in v]) for k, v in table.items()},
               "damage_scores": damage_scores, "hidden": hidden, "minutes": minutes, "sim_minutes": sim_minutes,
@@ -743,43 +874,83 @@ def report(seeds: list[int], perception: str = "gt") -> None:
     def pct(a, b):
         return f"{a}/{b} ({a / b:.0%})" if b else "-"
 
-    mode_tag = f", 인지 {perception}" if perception != "gt" else ""
+    tags = []
+    if density is not None:
+        tags.append(f"밀집도 {density}")
+    if eff_cond is not None:
+        tags.append(f"조건 {eff_cond}")
+    if is_stage1_only and not is_baseline:
+        tags.append("Stage 1만")
+    if perception != "gt":
+        tags.append(f"인지 {perception}")
+    mode_tag = (", " + ", ".join(tags)) if tags else ""
     lines = [f"# 반복 실행 결과 (시뮬레이션, 두 팔 모두 5축 SO-101{mode_tag}, seed {seeds[0]}~{seeds[-1]})", "",
-             f"- 실행 {totals['runs']}번 (중간에 멈춘 실행 {totals['crashed']}번), 박스 {totals['boxes']}개",
-             f"- 박스가 기대한 곳으로 간 비율: {pct(totals['ok'], totals['boxes'])}",
-             f"- 처리 실패 {totals['failed']}번, 떨어뜨림 {totals['dropped']}번", ""]
+             f"- 실행 {totals['runs']}번 (중간에 멈춘 실행 {totals['crashed']}번), 박스 {totals['boxes']}개"]
+    if not is_baseline and not is_stage1_only:
+        lines.append(f"- 박스가 기대한 곳으로 간 비율: {pct(totals['ok'], totals['boxes'])}")
+    lines.append(f"- 처리 실패 {totals['failed']}번, 떨어뜨림 {totals['dropped']}번")
+    lines.append("")
     if minutes:
         lines.append(f"- 실행 시간(실제 시계): 중앙값 {np.median(minutes):.0f}분, 최대 {max(minutes):.0f}분")
     if sim_minutes:
-        lines.append(f"- 셀이 일한 시간(시뮬레이션 시계): 합 {sum(sim_minutes):.0f}분, 실행당 중앙값 {np.median(sim_minutes):.1f}분")
-    ins_text = (f", 검사 카메라 {work['inspect_boxes']}박스/{work['inspect_shots']}장 (박스당 평균 {inspect_s / work['inspect_boxes']:.1f}초)"
-                if work["inspect_boxes"] else "")
-    lines += [f"- Arm 2 동작: 굴리기 {work['rolls']}번 (실패 {work['roll_fails']}번), 굴릴 수 없어 건너뜀 {work['unrollable']}번, "
-              f"끝면에서 바로 읽음 {work['end_reads']}번, 손목 카메라 촬영 {work['wrist_shots']}번{ins_text}, 턴테이블 {work['table_jobs']}번, "
-              f"다시 올림 {work['reinducted']}번", ""]
-    lines += ["## 박스 유형별", "", "| 유형 | 기대한 곳으로 감 |", "|---|---|"]
-    lines += [f"| {k} | {pct(*v)} |" for k, v in sorted(by_kind.items())]
-    lines += ["", "## 박스 크기별", "", "| 크기 | 기대한 곳으로 감 |", "|---|---|"]
-    lines += [f"| {k} {cfg['box_types'][k]} | {pct(*v)} |" for k, v in sorted(by_type.items())]
-    lines += ["", "## 첫 판정 정답률", "", "| 기대한 첫 판정 | 맞음 |", "|---|---|"]
-    lines += [f"| {k} | {pct(*v)} |" for k, v in sorted(verdict_hits.items())]
-    lines += ["", "## 파손 찾기", "",
-              f"- 바코드 면의 파손: {pct(*damage_seen['barcode_face'])}을 첫 판정에서 item_damage로 찾음",
-              f"- 다른 면의 파손: {pct(*damage_seen['other_face'])}",
-              f"- 파손된 면을 카메라로 본 경우: {pct(*damage_seen['seen_face'])}"]
-    if damage_scores["normal"]:
-        lines.append(f"- 바뀐 자리 비율: 파손 없는 박스 최대 {max(damage_scores['normal']):.1%}, "
-                     f"파손된 면을 본 박스 최소 {min(damage_scores['damaged'], default=float('nan')):.1%} (기준 1%)")
-    if table["jobs"]:
-        lines += ["", "## 턴테이블 고정 카메라", "",
-                  f"- 촬영 {table['jobs']}번, 한 번에 중앙값 {np.median(table['seconds']):.0f}초 (시뮬레이션 시간)",
-                  f"- 촬영하는 동안 팔이 한 일: 집기 {table['picks_meanwhile']}번, 판정 {table['scanned_meanwhile']}개",
-                  f"- 팔이 화면을 가려 기다린 시간: 합 {sum(table['wait']):.0f}초",
-                  f"- 자동 라벨 IoU (색 차이): 평균 {np.mean(table['iou']):.3f}, 최소 {min(table['iou']):.3f}. "
-                  f"비교용 깊이 차이 {np.mean(table['iou_depth']):.3f}"]
-    if hidden["처음 DB"][1]:
-        lines += ["", "## 바코드를 가린 박스를 외관만으로 알아보기", "",
-                  f"- 처음 DB: {pct(*hidden['처음 DB'])}, 흐름이 끝난 뒤 DB(신상품 등록 후): {pct(*hidden['끝난 뒤 DB'])}"]
+        total_fmt = ".1f" if density is not None else ".0f"
+        lines.append(f"- 셀이 일한 시간(시뮬레이션 시계): 합 {sum(sim_minutes):{total_fmt}}분, 실행당 중앙값 {np.median(sim_minutes):.1f}분")
+
+    if is_baseline:
+        bm = kpi["baseline_metrics"]
+        cam_str = ", ".join(f"{k} {v}회" for k, v in sorted(bm["camera_modes"].items())) or "-"
+        lines += ["", "## KPI: 기준선 (가) 개입 없음", "",
+                  f"- 고정 카메라로 읽힌 비율 (1차 통과 판독률): {pct(*bm['decoded'])} (바코드 있는 박스 기준 {pct(*bm['decoded_with_barcode'])})",
+                  f"- 바코드 면이 위를 향하고 가려지지 않은 박스 비율 (위 한계): {pct(*bm['up_uncovered'])}",
+                  f"- 카메라 방식: {cam_str}", ""]
+    elif density is not None:  # KPI 지표는 --density 실행에서만 쓴다 (기존 20배치 보고서는 그대로)
+        s1 = kpi["stage1"]
+        dist_str = ", ".join(f"{k}회:{v}더미" for k, v in sorted(pushes_dist.items())) or "-"
+        lines += ["", "## KPI: Stage 1 (줄 세우기)", "",
+                  f"- 로봇만으로 줄 세운 비율: {pct(*s1['robot_lined_up'])}",
+                  f"- 집기 성공률 (Stage 1, Arm 1): {pct(*s1['stage1_pick_success'])} (전체 팔: {pct(*s1['pick_success'])})",
+                  f"- 더미당 밀기 횟수: 평균 {s1['pushes_mean']:.2f}회 (중앙값 {s1['pushes_median']:.1f}, 범위 {s1['pushes_min']}~{s1['pushes_max']}, 분포: {dist_str})",
+                  f"- 사람 개입: 사람이 치운 박스 {pct(s1['human_removed_boxes'], in_n)}, 사람이 손댄 더미 {pct(*s1['human_touched_piles'])}",
+                  f"- 이중 처리: {s1['double_picks']}회, 떨어뜨림: {s1['dropped']}개",
+                  f"- 박스당 Stage 1 시간 (시뮬레이션 시계): {s1['stage1_sim_s_per_box']:.1f}초/박스 (합 {s1['stage1_sim_s_total']:.1f}초)", ""]
+        if not is_stage1_only and "full" in kpi:
+            fm = kpi["full"]
+            lines += ["## KPI: 끝까지 (판정)", "",
+                      f"- 1차 통과 판독률: {pct(*fm['first_pass_read'])} (바코드 있는 박스 기준 {pct(*fm['first_pass_with_barcode'])})",
+                      f"- 최종 판독률: {pct(*fm['final_read'])} (바코드 있는 박스 기준 {pct(*fm['final_with_barcode'])})",
+                      f"- 박스가 기대한 곳으로 감: {pct(*fm['expected_ok'])}",
+                      f"- 개당 처리 시간 (시뮬레이션 시계, 인지 계산 시간 제외): {fm['sim_s_per_box']:.1f}초/박스",
+                      f"- 처리량 (시뮬레이션 시계): {fm['throughput_per_hour']:.1f}개/시간 ({fm['throughput_per_min']:.2f}개/분)", ""]
+
+    if not is_baseline and not is_stage1_only:
+        ins_text = (f", 검사 카메라 {work['inspect_boxes']}박스/{work['inspect_shots']}장 (박스당 평균 {inspect_s / work['inspect_boxes']:.1f}초)"
+                    if work["inspect_boxes"] else "")
+        lines += [f"- Arm 2 동작: 굴리기 {work['rolls']}번 (실패 {work['roll_fails']}번), 굴릴 수 없어 건너뜀 {work['unrollable']}번, "
+                  f"끝면에서 바로 읽음 {work['end_reads']}번, 손목 카메라 촬영 {work['wrist_shots']}번{ins_text}, 턴테이블 {work['table_jobs']}번, "
+                  f"다시 올림 {work['reinducted']}번", ""]
+        lines += ["## 박스 유형별", "", "| 유형 | 기대한 곳으로 감 |", "|---|---|"]
+        lines += [f"| {k} | {pct(*v)} |" for k, v in sorted(by_kind.items())]
+        lines += ["", "## 박스 크기별", "", "| 크기 | 기대한 곳으로 감 |", "|---|---|"]
+        lines += [f"| {k} {cfg['box_types'][k]} | {pct(*v)} |" for k, v in sorted(by_type.items())]
+        lines += ["", "## 첫 판정 정답률", "", "| 기대한 첫 판정 | 맞음 |", "|---|---|"]
+        lines += [f"| {k} | {pct(*v)} |" for k, v in sorted(verdict_hits.items())]
+        lines += ["", "## 파손 찾기", "",
+                  f"- 바코드 면의 파손: {pct(*damage_seen['barcode_face'])}을 첫 판정에서 item_damage로 찾음",
+                  f"- 다른 면의 파손: {pct(*damage_seen['other_face'])}",
+                  f"- 파손된 면을 카메라로 본 경우: {pct(*damage_seen['seen_face'])}"]
+        if damage_scores["normal"]:
+            lines.append(f"- 바뀐 자리 비율: 파손 없는 박스 최대 {max(damage_scores['normal']):.1%}, "
+                         f"파손된 면을 본 박스 최소 {min(damage_scores['damaged'], default=float('nan')):.1%} (기준 1%)")
+        if table["jobs"]:
+            lines += ["", "## 턴테이블 고정 카메라", "",
+                      f"- 촬영 {table['jobs']}번, 한 번에 중앙값 {np.median(table['seconds']):.0f}초 (시뮬레이션 시간)",
+                      f"- 촬영하는 동안 팔이 한 일: 집기 {table['picks_meanwhile']}번, 판정 {table['scanned_meanwhile']}개",
+                      f"- 팔이 화면을 가려 기다린 시간: 합 {sum(table['wait']):.0f}초",
+                      f"- 자동 라벨 IoU (색 차이): 평균 {np.mean(table['iou']):.3f}, 최소 {min(table['iou']):.3f}. "
+                      f"비교용 깊이 차이 {np.mean(table['iou_depth']):.3f}"]
+        if hidden["처음 DB"][1]:
+            lines += ["", "## 바코드를 가린 박스를 외관만으로 알아보기", "",
+                      f"- 처음 DB: {pct(*hidden['처음 DB'])}, 흐름이 끝난 뒤 DB(신상품 등록 후): {pct(*hidden['끝난 뒤 DB'])}"]
     if perc_summary:
         ts = perc_summary["time_s"]
         lines += ["", f"## 상부 RGB-D 인지 ({perception})", "",
@@ -798,18 +969,35 @@ def report(seeds: list[int], perception: str = "gt") -> None:
             lines += [f"- 인지된 모든 박스 ({perc_summary['all_boxes']}개): 위치 오차 중앙값 {ap['median']:.2f}mm / 95% {ap['p95']:.2f}mm, "
                       f"방향 오차 중앙값 {ay['median']:.2f}도 / 95% {ay['p95']:.2f}도, "
                       f"종류 맞음 {pct(*perc_summary['all_type_ok'])}, 층 맞음 {pct(*perc_summary['all_layer_ok'])}"]
-    lines += ["", "## 기대와 다른 박스", "", "| seed | 박스 | 상품 | 크기 | 바코드 | 파손 | 기대 | 결과 | 첫 판정 | 메모 |", "|---|---|---|---|---|---|---|---|---|---|"]
-    for r in rows:
-        if r.get("crashed"):
-            lines.append(f"| {r['seed']} | - | - | - | - | - | - | 실행이 멈춤 | - | - |")
-            continue
-        for b in r["boxes"]:
-            if not b["ok"]:
-                hurt = f"{b['damage']}({b['damage_face']})" if b["damage"] else "-"
-                lines.append(f"| {r['seed']} | {b['box']} | {b['product']} | {b['type']} | {b['barcode']} | {hurt} | {b['expected']} | "
-                             f"{b['got']} | {b['first_verdict']} | {b['note'][:60]} |")
+    if not is_baseline and not is_stage1_only:
+        lines += ["", "## 기대와 다른 박스", "", "| seed | 박스 | 상품 | 크기 | 바코드 | 파손 | 기대 | 결과 | 첫 판정 | 메모 |", "|---|---|---|---|---|---|---|---|---|---|"]
+        for r in rows:
+            if r.get("crashed"):
+                lines.append(f"| {r['seed']} | - | - | - | - | - | - | 실행이 멈춤 | - | - |")
+                continue
+            for b in r["boxes"]:
+                if not b["ok"]:
+                    hurt = f"{b['damage']}({b['damage_face']})" if b["damage"] else "-"
+                    lines.append(f"| {r['seed']} | {b['box']} | {b['product']} | {b['type']} | {b['barcode']} | {hurt} | {b['expected']} | "
+                                 f"{b['got']} | {b['first_verdict']} | {b['note'][:60]} |")
+    else:
+        lines += ["", "## 더미별 요약", "", "| seed | 박스 수 | 결과 요약 |", "|---|---|---|"]
+        for r in rows:
+            if r.get("crashed"):
+                lines.append(f"| {r['seed']} | - | 실행이 멈춤 |")
+                continue
+            rs = r["stats"]
+            if is_baseline:
+                lines.append(f"| {r['seed']} | {rs.get('input_boxes', len(r['boxes']))} | "
+                             f"읽힘 {rs.get('baseline_reads', 0)}/{rs.get('input_boxes', len(r['boxes']))}, "
+                             f"위+비가림 {rs.get('baseline_up_uncovered', 0)}, 카메라 {rs.get('baseline_camera_mode', '-')} |")
+            else:
+                lines.append(f"| {r['seed']} | {rs.get('input_boxes', len(r['boxes']))} | "
+                             f"줄 세움 {rs.get('lined_up_boxes', 0)}, 집기 {rs.get('stage1_pick_successes', 0)}/{rs.get('stage1_pick_attempts', 0)}, "
+                             f"밀기 {rs.get('pushes', 0)}, 사람 치움 {rs.get('human_removed', 0)} ({rs.get('human_removed_boxes', [])}), "
+                             f"이중 처리 {rs.get('double_picks', 0)}, 떨어뜨림 {rs.get('dropped', 0)}, Stage 1 {rs.get('stage1_sim_s', 0):.1f}초 |")
     (root / f"{name}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
-    print("\n".join(lines[:12]))
+    print("\n".join(lines[:18]))
 
 
 def main() -> None:
@@ -820,22 +1008,29 @@ def main() -> None:
     ap.add_argument("--perception", choices=("gt", "mask", "model"), default="gt",
                     help="Stage 1 인지 방식 (gt: out/trials, mask: out/trials_mask, model: out/trials_model)")
     ap.add_argument("--weights", default="", help="분할 모델 가중치 경로 (model 모드)")
+    ap.add_argument("--density", choices=("low", "mid", "high"), default=None,
+                    help="KPI 실험용 밀집도 (지정하지 않으면 기존 무작위 더미와 폴더 그대로)")
+    ap.add_argument("--condition", choices=("none", "direct", "push"), default=None,
+                    help="KPI 실험 조건: none(개입 없음), direct(바로 집기), push(밀고 집기)")
+    ap.add_argument("--stage1-only", action="store_true",
+                    help="Stage 1이 끝나면 판정 단계로 가지 않고 종료")
     a = ap.parse_args()
     if a.what == "selftest-density":
         selftest_density()
         return
     seeds = seeds_of(a.seeds)
+    eff_cond = a.condition or ("push" if a.density is not None else None)
     if a.what == "make":
         for seed in seeds:
-            path = write_config(seed, a.perception)
+            path = write_config(seed, a.perception, density=a.density, condition=eff_cond)
             pile = yaml.safe_load(path.read_text(encoding="utf-8"))["pile"]
             print(path.name, [f"{e['type']}/p{e['product']}/{e['barcode']}" + (f"/{e['damage']}@{e['damage_face']}" if e.get("damage") else "")
                               + f"/L{e['layer']}" for e in pile])
     elif a.what == "run":
-        run(seeds, a.jobs, a.perception, a.weights)
-        report(seeds, a.perception)
+        run(seeds, a.jobs, a.perception, a.weights, density=a.density, condition=eff_cond, stage1_only=a.stage1_only)
+        report(seeds, a.perception, density=a.density, condition=eff_cond, stage1_only=a.stage1_only)
     else:
-        report(seeds, a.perception)
+        report(seeds, a.perception, density=a.density, condition=eff_cond, stage1_only=a.stage1_only)
 
 
 if __name__ == "__main__":
