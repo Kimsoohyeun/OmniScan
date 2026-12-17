@@ -55,6 +55,19 @@ def physical_inputs(cfg):
             "sigma_scale": cfg.get("depth_sigma_scale", 1.0), "boxes": boxes}
 
 
+def stationary_drift(events, cfg):
+    if not cfg["belt"].get("measure_drift"):
+        return None
+    records = [e for e in events if e["kind"] == "정지 변위"]
+    expected = {f"pile{i}" for i in range(len(cfg["pile"]))}
+    if len(records) != 1 or records[0].get("seconds") != 2.0:
+        raise ValueError("2초 정지 변위 기록 오류")
+    dx = records[0]["dx_mm"]
+    if set(dx) != expected or not all(np.isfinite(x) for x in dx.values()):
+        raise ValueError("정지 변위 측정 누락 또는 비정상 값")
+    return max(map(abs, dx.values()))
+
+
 def execute(entry, cfg, run, weights):
     print(f"[시작] {entry['condition']} {run}", flush=True)
     with (run / "isaac.log").open("x", encoding="utf-8") as transcript:
@@ -69,11 +82,12 @@ def execute(entry, cfg, run, weights):
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     stats = summary["stats"]
     events = [json.loads(line) for line in (run / "flow/log.jsonl").read_text(encoding="utf-8").splitlines()]
+    drift = stationary_drift(events, cfg)
     pushes = [ev for ev in events if ev["kind"] == "밀기" and "planned" in ev]
     placed = [sim2real.measurements(f"pile{i}", summary, events) for i in range(len(cfg["pile"]))]
     errors = [r["놓기 오차_mm"] for r in placed if "놓기 오차_mm" in r]
     return {"condition": entry["condition"], "factor": entry["factor"], "value": entry["value"],
-            "status": "complete", "lined_up": stats["lined_up_boxes"],
+            "status": "complete", "max_abs_dx_2s_mm": drift, "lined_up": stats["lined_up_boxes"],
             "remaining": stats["input_boxes"] - stats["lined_up_boxes"],
             "pushes": stats["pushes"], "pick_attempts": stats["stage1_pick_attempts"], "placements": stats["line_picks"],
             "dropped": stats["dropped"], "double_picks": stats["double_picks"],
@@ -82,8 +96,11 @@ def execute(entry, cfg, run, weights):
             "max_last_placement_error_mm": max(errors, default=None), "run": entry["run"], "error": ""}
 
 
-def run_study(root, case, factors, weights, jobs):
+def run_study(root, case, factors, weights, jobs, downhill_deg=None):
     base = sim2real.build_config("basic", case, with_pusher=(case == "pair"))
+    if downhill_deg is not None:
+        base["belt"].update(downhill_deg=downhill_deg, measure_drift=True)
+        sim2real.geometry(base["belt"], base["plane_height"])
     study = new_folder(root, case)
     pending = []
     print(f"[실험 폴더] {study}", flush=True)
@@ -92,7 +109,7 @@ def run_study(root, case, factors, weights, jobs):
         entry = {"condition": condition, "factor": factor, "value": value, "run": str(run.relative_to(study)),
                  "inputs": physical_inputs(cfg)}
         pending.append((entry, cfg, run, weights))
-    (study / "study.json").write_text(json.dumps({"case": case, "content_seed": base["content"]["seed"],
+    (study / "study.json").write_text(json.dumps({"case": case, "downhill_deg": downhill_deg, "content_seed": base["content"]["seed"],
                                                  "runs": [row[0] for row in pending]}, indent=2) + "\n",
                                      encoding="utf-8")
 
@@ -111,7 +128,7 @@ def run_study(root, case, factors, weights, jobs):
     first = run_one(pending[0])
     with ThreadPoolExecutor(max_workers=jobs if first["status"] == "complete" else 1) as pool:
         rows = [first, *pool.map(run_one, pending[1:])]
-    fields = ["condition", "factor", "value", "status", "lined_up", "remaining", "pushes", "pick_attempts", "placements",
+    fields = ["condition", "factor", "value", "status", "max_abs_dx_2s_mm", "lined_up", "remaining", "pushes", "pick_attempts", "placements",
               "dropped", "double_picks", "first_push_command_mm", "first_push_movement_mm",
               "max_last_placement_error_mm", "run", "error"]
     with (study / "results.csv").open("x", encoding="utf-8", newline="") as f:
@@ -127,12 +144,13 @@ def main():
     ap.add_argument("--factor", choices=LEVELS, action="append", help="지정하지 않으면 세 요인을 모두 실행")
     ap.add_argument("--weights", type=Path, default=sim2real.HERE / "out/seg/model_v2.pt")
     ap.add_argument("--jobs", choices=(1, 2), type=int, default=1)
+    ap.add_argument("--downhill-deg", type=float, help="경사각과 동작 전 2초 정지 변위 측정")
     args = ap.parse_args()
     weights = args.weights.resolve()
     if not weights.is_file():
         ap.error("분할 모델 파일을 --weights로 지정하세요.")
     factors = list(dict.fromkeys(args.factor or LEVELS))
-    return 0 if run_study(sim2real.HERE / "out/sensitivity", args.case, factors, weights, args.jobs) else 1
+    return 0 if run_study(sim2real.HERE / "out/sensitivity", args.case, factors, weights, args.jobs, args.downhill_deg) else 1
 
 
 if __name__ == "__main__":

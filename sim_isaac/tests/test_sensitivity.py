@@ -8,11 +8,23 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from perception import astra_noise
-from sensitivity import LEVELS, conditions, physical_inputs
+from sensitivity import LEVELS, conditions, physical_inputs, stationary_drift
 from sim2real import build_config
 
 
 class SensitivityTest(unittest.TestCase):
+    def test_stationary_drift(self):
+        cfg = build_config("basic", "pair", with_pusher=True)
+        self.assertIsNone(stationary_drift([], cfg))
+        cfg["belt"].update(measure_drift=True, downhill_deg=2.7)
+        event = {"kind": "정지 변위", "seconds": 2, "dx_mm": {"pile0": -1.5, "pile1": 0.4}}
+        self.assertEqual(stationary_drift([event], cfg), 1.5)
+        for events in ([], [event, event], [dict(event, seconds=1)],
+                       [dict(event, dx_mm={"pile0": 1, "pile1": float("nan")})],
+                       [dict(event, dx_mm={"pile0": 1})]):
+            with self.assertRaises(ValueError):
+                stationary_drift(events, cfg)
+
     def test_conditions_keep_box_mass_and_layout(self):
         cfg = build_config("basic", "pair", with_pusher=True)
         baseline = physical_inputs(cfg)

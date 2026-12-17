@@ -2582,6 +2582,16 @@ class LineFlow(Stage1Planning, flow.Flow):
 
     # -- 전체 --
     def run(self) -> None:
+        if self.cfg["belt"].get("measure_drift"):
+            # 초기 안정화 1초 뒤부터 측정한다. 벨트에서 벗어난 박스도 추적한다.
+            names = [f"pile{i}" for i in range(len(self.cfg["pile"]))]
+            initial = {name: self.cell.box(name).center.copy() for name in names}
+            self.cell.wait(2.0)
+            delta = {name: self.cell.box(name).center - initial[name] for name in names}
+            log("정지 변위", "동작 전 벨트 정지", seconds=2.0,
+                dx_mm={name: float(d[0]) for name, d in delta.items()},
+                dz_mm={name: float(d[2]) for name, d in delta.items()},
+                off_belt=sorted(set(names) - {b.id for b in self.cell.pile()}))
         print(f"[시작] 벨트 위 더미 {len(self.cell.pile())}개", flush=True)
         if "belt_side" in self.cell.cams:
             log("경사", "벨트 기준 중력과 양 끝 높이 차", **self.cell.scene.slope)
