@@ -394,11 +394,11 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
                             (0.55, 0.57, 0.6))
             UsdGeom.XformCommonAPI(slope).SetRotate((-fp["incline"], 0, 0))
 
-    tt = cfg["turntable"]
-    tx, ty = tt["center_xy"]
-    stand = tt["diameter"] + 10
-    s.block("/World/TurntableStand", (tx, ty, z0 / 2 - tt["height"] / 2), (stand, stand, z0 - tt["height"]), gray)
-    s.cylinder("/World/Turntable", (tx, ty, z0 - tt["height"] / 2), tt["diameter"] / 2, tt["height"], tuple(tt.get("color", (0.95, 0.95, 0.95))))
+    if tt := cfg.get("turntable"):
+        tx, ty = tt["center_xy"]
+        stand = tt["diameter"] + 10
+        s.block("/World/TurntableStand", (tx, ty, z0 / 2 - tt["height"] / 2), (stand, stand, z0 - tt["height"]), gray)
+        s.cylinder("/World/Turntable", (tx, ty, z0 - tt["height"] / 2), tt["diameter"] / 2, tt["height"], tuple(tt.get("color", (0.95, 0.95, 0.95))))
 
     motion = cfg["content"]["motion"]
     if motion not in ("fixed", "loose"):
@@ -412,7 +412,10 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
     placed = [(f"pile{i}", b, (b["xy"][0] + px, b["xy"][1] + py,
                               z0 + b["z"] + box_size(cfg, b)[2] / 2 + 1 if "z" in b else z_rest + b["layer"] * box_h))
               for i, b in enumerate(cfg["pile"])]
-    placed += [(name, b, (*xy, z_rest)) for name, b, xy in (("slot", sb, (sx, sy)), ("table", tb, (tx, ty))) if b]
+    if sb:
+        placed.append(("slot", sb, (sx, sy, z_rest)))
+    if tb:
+        placed.append(("table", tb, (*cfg["turntable"]["center_xy"], z_rest)))
     boxes = []
     for name, b, center in placed:
         size = box_size(cfg, b)

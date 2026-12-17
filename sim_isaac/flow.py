@@ -23,8 +23,8 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -34,14 +34,14 @@ import workcell_scene as ws
 import cv2
 import numpy as np
 import omni.replicator.core as rep
-from arms import ArmDriver, Unreachable, pusher_tcp
+from arms import ArmDriver, Unreachable
 from box_model import ean13, sample_content, wxyz_to_matrix
 from cell_logic import WALL_MARGIN, Box, Gallery, Tray, _blocked, decide, face_frame, grasps, grip_depth, judge, project, rect, show_pose
 from config import load_config
 from isaacsim.core.experimental.prims import RigidPrim
 from pxr import Gf, PhysxSchema, UsdPhysics
 from scan_test import flatten_top
-from so101 import GRIP_DEPTH, collision_boxes, finger_spec, grip_offset, jaw_angle, rot_z
+from so101 import FIXED_GAP, GRIP_DEPTH, OPEN_GAP, collision_boxes, finger_spec, grip_offset, jaw_angle, pusher_tcp, rot_z
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--boxes", type=int, default=99, help="이 개수만큼 집으면 멈춘다")
@@ -52,8 +52,6 @@ args, _ = parser.parse_known_args()
 
 OUT = Path(args.out) if args.out else ws.OUT / ("flow" if args.config == "workcell.yaml" else "flow_" + Path(args.config).stem.removeprefix("workcell_"))
 KNOWN = (0, 1, 2)  # DB에 등록된 상품 (설정에 products 표가 없을 때)
-FIXED_GAP = 6.0  # 내려갈 때 고정 손가락과 박스 면 사이
-OPEN_GAP = 56.0  # 내려갈 때 두 손가락 사이
 CLOSED = math.radians(-10)  # 그리퍼를 끝까지 닫는 목표. 토크 제한에 걸려 박스를 쥔 채 멈춘다
 SHOW_HUB_XY = (-80.0, 40.0)  # Stage 2를 시작하고 마치는 자리 (트레이 위, 운반 높이). 검사 카메라 쪽 자세와 가깝다
 LIFT_OK = 15.0  # 30mm 들었을 때 박스가 이만큼 따라 올라오면 집은 것으로 본다
@@ -71,9 +69,12 @@ TRAYS = {"new_product": "new_product", "barcode_damage": "barcode_damage", "item
 
 class Log:
     def __init__(self) -> None:
-        if OUT.exists():  # 앞 실행의 영상과 학습 데이터가 섞이지 않게 비운다 (생성물만 있는 폴더)
-            shutil.rmtree(OUT)
-        OUT.mkdir(parents=True, exist_ok=True)
+        global OUT
+        try:
+            OUT.mkdir(parents=True)
+        except FileExistsError:
+            OUT = Path(tempfile.mkdtemp(prefix=OUT.name + "-", dir=OUT.parent))
+            print(f"기존 결과를 보존하고 새 폴더에 저장합니다. {OUT}", flush=True)
         self.file = (OUT / "log.jsonl").open("w", encoding="utf-8")
         self.t0 = time.time()
 
@@ -123,14 +124,16 @@ class Cell:
             paths.append(path)
             self.meta[name] = dict(product=product, barcode=barcode, size=size)
         self.park_slot = {name: k for k, (name, *_rest) in enumerate(extras)}
-        self._turntable()
+        if cfg.get("turntable"):
+            self._turntable()
         self.belt = PhysxSchema.PhysxSurfaceVelocityAPI(self.scene.stage.GetPrimAtPath("/World/Belt"))
         ws.app_utils.play()
         ws.step(2)
         self.recorder = None
         self.arms = {n: ArmDriver(n, self.cfg, f"/World/{n}", self.tick) for n in ("arm1", "arm2")}
         self.bodies = {p.split("/")[-1]: RigidPrim(p) for p in paths}
-        self.turn_joint = UsdPhysics.DriveAPI(self.scene.stage.GetPrimAtPath("/World/TurntableJoint"), "angular")
+        if cfg.get("turntable"):
+            self.turn_joint = UsdPhysics.DriveAPI(self.scene.stage.GetPrimAtPath("/World/TurntableJoint"), "angular")
         self.turn_angle = 0.0
         self.done_count = 0
         self.wait(1.0)
@@ -426,8 +429,8 @@ class Flow:
         self.show_pose_kw: dict = {}
         self.last_show_code_face: str | None = None
         self.table_cam = "inspect"  # 턴테이블을 찍는 카메라
-        self.blade = cfg["arm1"]["pusher"]
-        self.features = Features()
+        self.blade = cfg["arm1"].get("pusher")
+        self.features = None if cfg.get("equipment_profile") == "basic" else Features()
         self.known = known_products(cfg)
         self.db = {ean13(p)[0]: p for p in self.known}
         self.gallery = Gallery()
@@ -467,7 +470,10 @@ class Flow:
     def let_go(self, name: str) -> None:
         self.held.pop(name, None)
 
-    def grasp_box(self, arm: ArmDriver, name: str, options, record: bool, refresh=None) -> np.ndarray | None:
+    def lift_rise(self, name: str, z_before: float) -> float:
+        return float(self.cell.box(name).center[2] - z_before)
+
+    def grasp_box(self, arm: ArmDriver, name: str, options, record: bool, refresh=None, *, attempts: int = 4) -> np.ndarray | None:
         """박스를 집어 30mm 든다. 성공하면 잡는 점 좌표계에서 본 박스 자세 (4, 4). 네 번까지 해 본다.
 
         refresh: 실패한 뒤 박스 자세를 다시 보고 집기 후보를 새로 내는 함수. 내려가다 막히면 닫지 않고 다음 후보로 간다.
@@ -475,7 +481,7 @@ class Flow:
         self.let_go(name)
         tried: set = set()
         options = list(options)
-        for attempt in range(4):
+        for attempt in range(attempts):
             width = self.held_dims(name)[0]  # 지금 놓인 자세에서 수평으로 짧은 쪽 (박스의 폭 축이 아닐 수 있다)
             tcp_open, tcp_hold = self.grip_offset(width + 2 * FIXED_GAP), self.grip_offset(width)
             options = [o for o in options if (o.shift, round(o.finger_yaw, 1)) not in tried]
@@ -509,8 +515,8 @@ class Flow:
                 arm.gripper(CLOSED, 0.6)
                 arm.wait(0.3)
                 arm.line(hold, at, at + [0, 0, 30], 40)
-                rise = self.cell.box(name).center[2] - z_before
-                ok = rise > LIFT_OK
+                rise = self.lift_rise(name, z_before)
+                ok = bool(rise > LIFT_OK)
                 log("집기", f"{arm.name}가 {name} 집기 {'성공' if ok else '실패'}: {rise:.0f}mm 따라 올라옴, "
                            f"그리퍼 {math.degrees(arm.joints()[5]):.1f}도, 가운데에서 {g.shift:+.0f}mm",
                     box=name, success=ok, rise=rise, attempt=attempt)
@@ -537,7 +543,7 @@ class Flow:
             now = arm.kin.grip(arm.target[:-1], tcp_open)[:3, 3]
             arm.line(lambda p: arm.kin.solve_down(p, g.finger_yaw, tcp_open), now, above, 60)
             self.cell.wait(0.5)
-            if refresh is not None:
+            if refresh is not None and attempt + 1 < attempts:
                 options = refresh()
         return None
 
@@ -762,7 +768,7 @@ class Flow:
         self.stats["pushes"] += 1
         over = f" (벽 위 z {low:.0f}mm)" if low > self.z0 + 10.5 else ""
         log("밀기", f"Arm 1이 {p.box_id}를 {np.round(p.direction, 2).tolist()} 방향으로 {p.distance:.0f}mm 밀기{over}: "
-                   f"실제로 {np.linalg.norm((after - before)[:2]):.0f}mm 움직임", box=p.box_id, planned=p.distance,
+                   f"실제로 {np.linalg.norm((after - before)[:2]):.0f}mm 움직임", box=p.box_id, sim_box=getattr(self.cell, "track_bodies", {}).get(p.box_id, p.box_id), planned=p.distance,
             height=low, moved=float(np.linalg.norm((after - before)[:2])))
 
     # -- Stage 2 --
@@ -1212,5 +1218,6 @@ if __name__ == "__main__":
         traceback.print_exc()  # 종료 과정에서 오류 내용이 사라지지 않게 먼저 출력한다
         sys.stdout.flush()
         sys.stderr.flush()
+        raise
     finally:
         ws.simulation_app.close()

@@ -1,0 +1,349 @@
+"""상부 관측으로 Arm 1의 정렬 동작을 고른다. Isaac, 정답 라벨 없이 재생 가능하다."""
+from __future__ import annotations
+
+import math
+
+import cv2
+import numpy as np
+
+import perception as perc
+from cell_logic import (FINGER_SPAN, FIXED_CLEAR, MAX_TILT, MOVING_CLEAR, Box, Tray,
+                        _blocked, _sep_axis_overlap, covered, grasps, grip_depth, pushes, rect)
+from so101 import FIXED_GAP, GRIP_DEPTH, pusher_tcp
+
+LINE_GAP = 20.0  # 늘어놓을 때 앞뒤 박스 사이 (벨트 방향)
+LINE_GAP_TIGHT = 10.0  # LINE_GAP으로 놓을 자리가 없을 때의 간격
+LINE_GAP_OK = 8.0  # 이만큼 떨어져 있으면 줄 선 것으로 본다 (놓은 자리가 몇 mm 어긋나도 다시 옮기지 않게)
+YAW_OK = math.radians(12)  # 길이 방향이 벨트 방향에서 이만큼 안이면 맞춘 것으로 본다
+Y_OK = 35.0  # 벨트 가운데에서 이만큼 안
+SLOT_MIN_X = -180.0  # Arm 1이 놓는 자리 중 가장 상류 (벨트 시작 -225에서 80mm 박스의 반 길이와 여유를 뺀 자리)
+BELT_END_CLEAR = 5.0  # 놓은 박스의 끝과 벨트 시작 사이
+PILE_MAX_TILT = math.radians(38.0)  # Stage 1에서 집을 것도 밀 것도 없을 때, 위층에 비스듬히 얹힌 박스를 집어 보는 최대 기운 각 (길이 축으로 기운 박스는 _span_along으로 가른다; seed 1, 15)
+LINE_PUSH_DISTANCES = (10.0, 20.0, 30.0, 45.0)  # 벨트 위 밀기 거리 후보. 트레이(cell_logic.PUSH_DISTANCES, 3~5cm)보다 짧은 것도 둔다
+PUSHER_FROM_FACE = (15.0, 31.0)  # Arm 1이 집으러 내려갈 때 푸셔 판이 박스 면에서 떨어진 범위 (arms.PUSHER_X, 판 두께 6, 내려갈 때 틈 6)
+PUSH_FINGER_BACK = (15.0, 52.0)  # 밀 때 푸셔 앞면 뒤쪽(미는 반대 방향)으로 손가락·닫은 턱·쐐기 패드가 차지하는 범위 (실측 18.1~52.2mm, z0+6mm 이상)
+PUSH_FINGER_HALF_W = 10.0  # 푸셔 뒤쪽 손가락·턱 반폭 (실측 ±8.7mm)
+PUSH_ROOT_BACK = (35.0, 63.0)  # 밀 때 움직이는 턱 뿌리가 차지하는 범위 (실측 36.6~62.3mm, z0+37.8mm 이상)
+PUSH_ROOT_HALF_W = 24.0  # 움직이는 턱 뿌리 반폭 (실측 ±23.2mm)
+SHALLOW_DEPTHS = (14.0, 12.0)  # 기본 깊이(22mm)로 이웃의 낮은 박스에 막힐 때 쓰는 얕은 잡기 깊이 (seed 15)
+
+
+def x_span(b: Box) -> tuple[float, float]:
+    fp = b.footprint()
+    return float(fp[:, 0].min()), float(fp[:, 0].max())
+
+
+class Stage1Planning:
+    def is_layer0(self, b: Box) -> bool:
+        """1층(벨트 바닥) 박스인가. 인지 모드에서는 깊이 잡음의 영향이 적은 perceive 분류 층을 쓴다."""
+        if self.perception != "gt" and b.id in self._perc_layer:
+            return self._perc_layer[b.id] == 0
+        return b.bottom < self.z0 + 5
+
+    def lined_up(self, boxes: list[Box], use_gt: bool = False) -> dict[str, bool]:
+        """한 층이고, 길이 방향이 벨트 방향이고, 벨트 가운데 근처이고, 벨트 방향 구간이 다른 박스와 겹치지 않는가."""
+        spans = {b.id: x_span(b) for b in boxes}
+        ok = {}
+        for b in boxes:
+            lo, hi = spans[b.id]
+            layer0 = (b.bottom < self.z0 + 5) if use_gt else self.is_layer0(b)
+            flat = b.tilt < MAX_TILT and layer0 and not covered(b, boxes)
+            square = b.dims[0] - b.dims[1] < 1  # 끝면으로 선 작은 박스는 위에서 보면 정사각형이라 90도 돌아도 같다
+            aligned = abs(math.remainder(b.yaw, math.pi / 2 if square else math.pi)) < YAW_OK
+            alone = all(o == b.id or h + LINE_GAP_OK <= lo or hi + LINE_GAP_OK <= l for o, (l, h) in spans.items())
+            ok[b.id] = flat and aligned and abs(b.center[1]) <= Y_OK and alone
+        return ok
+
+    def slot_band(self) -> list[float]:
+        """Arm 1이 박스를 벨트 가운데에 길이 방향으로 놓을 수 있는 x (손가락이 벨트 폭 방향)."""
+        arm, tcp = self.kinematics["arm1"], self.grip_offset(self.size[1])
+        xs = []
+        for x in np.arange(SLOT_MIN_X, self.scan_xy[0], 5.0):
+            for fy in (math.pi / 2, -math.pi / 2):
+                if all(arm.solve_down([x, 0, z], fy, tcp) is not None for z in (self.z0 + self.grip_h + 1, self.z0 + self.grip_h + 70)):
+                    xs.append(float(x))
+                    break
+        self.plan_log("Stage 1", f"Arm 1이 벨트 가운데에 놓을 수 있는 박스 가운데 x: {min(xs):.0f}~{max(xs):.0f}mm", band=[min(xs), max(xs)])
+        return xs
+
+    def slot_min(self, half: float) -> float:
+        """반 길이가 half인 박스를 놓을 수 있는 가장 상류 자리. 긴 박스는 벨트 시작 밖으로 나가지 않게 더 하류에 놓는다."""
+        return max(SLOT_MIN_X, self.belt_start + half + BELT_END_CLEAR)
+
+    def free_slot(self, boxes: list[Box], moving: str, max_x: float | None = None, check_depth: bool = False, *, off_belt: Box | None = None) -> float | None:
+        """moving을 놓을 빈자리. 다른 박스와 벨트 방향 구간이 LINE_GAP 이상 떨어진 곳 중 가장 하류. 없으면 간격을 좁혀 다시 찾는다.
+        check_depth가 참(인지 모드)이면 같은 인지 호출의 잡음 깊이로 발자국 안에 미검출 박스가 없는지 한 번 더 확인한다."""
+        spans = [x_span(o) for o in boxes if o.id != moving]
+        target = next((o for o in boxes if o.id == moving), None)
+        ref_box = target if target is not None else off_belt
+        if ref_box is None:
+            raise ValueError(f"놓을 박스가 관측되지 않았습니다. {moving}")
+        half = ref_box.dims[0] / 2
+        size_xy = (float(ref_box.dims[0]), float(ref_box.dims[1]))
+        use_depth = check_depth and self.perception != "gt" and self._perc_depth is not None and self._perc_cam is not None
+        excl = self._perc_masks.get(moving) if use_depth else None
+        depth_skipped: set[float] = set()
+        for gap in (LINE_GAP, LINE_GAP_TIGHT):
+            for x in sorted(self.slot_xs, reverse=True):
+                if (max_x is None or x <= max_x) and x >= self.slot_min(half) \
+                        and all(h + gap <= x - half or x + half + gap <= l for l, h in spans):
+                    if use_depth:
+                        if x in depth_skipped:
+                            continue
+                        occ, n_high, n_valid = perc.slot_occupied(
+                            self._perc_cam, self._perc_depth, self.z0, (x, 0.0), size_xy, exclude_mask=excl
+                        )
+                        if occ:
+                            depth_skipped.add(x)
+                            self.plan_log("인지", f"놓을 자리 x {x:.0f}에 벨트보다 {perc.SLOT_DEPTH_HEIGHT:.0f}mm 넘게 높은 깊이 점 "
+                                        f"{n_high}/{n_valid}개가 있어 빈자리가 아닌 것으로 보고 건너뜀",
+                                mode=self.perception, box=moving, slot=x, high_pts=n_high, valid_pts=n_valid)
+                            continue
+                    return x
+        return None
+
+    def _reachable_at(self, arm: str, b: Box, boxes: list[Box], depth: float, max_tilt: float) -> list:
+        kin, width = self.kinematics[arm], b.dims[1]
+        tcp_open, tcp_hold = self.grip_offset(width + 2 * FIXED_GAP), self.grip_offset(width)
+        return [g for g in grasps(b, boxes, self.tray, depth, GRIP_DEPTH, max_tilt)
+                if all(kin.solve_down(g.point + [0, 0, up], g.finger_yaw, tcp) is not None for up, tcp in ((60, tcp_open), (0, tcp_open), (30, tcp_hold)))]
+
+    def _grasp_depths(self, b: Box) -> list[float]:
+        """기본 깊이와, 이웃의 낮은 박스 위로 집을 때 쓸 얕은 깊이 후보."""
+        base_d = grip_depth(b, self.depth)
+        return [self.depth, *(d for d in SHALLOW_DEPTHS if d < base_d - 0.5)]
+
+    def reachable(self, arm: str, b: Box, boxes: list[Box], max_tilt: float = MAX_TILT) -> list:
+        """이 팔이 닿는 집기만. 기본 깊이로 막히면(옆의 낮은 박스에 손끝이 걸리는 경우, seed 15) 얕은 깊이로 다시 찾는다."""
+        for d in self._grasp_depths(b):
+            out = self._reachable_at(arm, b, boxes, d, max_tilt)
+            if out:
+                return out
+        return []
+
+    def plate_free(self, g, b: Box, boxes: list[Box]) -> bool:
+        """Arm 1은 고정 손가락 바깥에 푸셔 판(폭 60mm, 손가락 끝 높이까지 내려옴)이 있어 그 자리도 비어 있어야 한다."""
+        if self.blade is None:
+            return True
+        f = np.array([math.cos(g.finger_yaw), math.sin(g.finger_yaw)])  # 고정 손가락 → 움직이는 손가락
+        face = g.point[:2] - f * b.dims[1] / 2
+        mid = face - f * sum(PUSHER_FROM_FACE) / 2
+        plate = rect(mid, np.array([-f[1], f[0]]), f, self.blade[0] / 2, (PUSHER_FROM_FACE[1] - PUSHER_FROM_FACE[0]) / 2)
+        return not _blocked(plate, float(g.point[2] - GRIP_DEPTH), boxes, b.id, self.tray)
+
+    @staticmethod
+    def _span_along(b: Box, yaw: float) -> float:
+        """박스 꼭짓점 8개를 수평 방향 yaw로 투영한 폭 (mm). 기운 박스가 벌린 손가락 사이에 들어가는지 확인한다."""
+        u = np.array([math.cos(yaw), math.sin(yaw)])
+        corners = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]) * (np.asarray(b.size) / 2)
+        proj = (corners @ b.rot.T)[:, :2] @ u
+        return float(proj.max() - proj.min())
+
+    @staticmethod
+    def _poly_overlap_area(p: np.ndarray, q: np.ndarray) -> float:
+        """볼록 다각형 두 개의 2D 겹침 넓이 (mm^2). 겹치지 않으면 0."""
+        if not _sep_axis_overlap(p, q):
+            return 0.0
+        area, _ = cv2.intersectConvexConvex(np.asarray(p, np.float32), np.asarray(q, np.float32))
+        return max(0.0, float(area))
+
+    def _grasp_neighbor_overlap(self, g, b: Box, boxes: list[Box]) -> float:
+        """집기 후보 g의 두 손가락 자리가 이웃 박스들과 겹치는 총 넓이 (mm^2). --no-push 정렬용."""
+        f = np.array([math.cos(g.finger_yaw), math.sin(g.finger_yaw)])
+        along = np.array([-f[1], f[0]])
+        width = b.dims[1]
+        mid = g.point[:2]
+        low = float(g.point[2] - GRIP_DEPTH)
+        fixed_poly = rect(mid - f * (width / 2 + FIXED_CLEAR / 2), along, f, FINGER_SPAN / 2, FIXED_CLEAR / 2)
+        moving_poly = rect(mid + f * (width / 2 + MOVING_CLEAR / 2), along, f, FINGER_SPAN / 2, MOVING_CLEAR / 2)
+        total = 0.0
+        for o in boxes:
+            if o.id == b.id or o.top <= low + 1:
+                continue
+            fp = o.footprint()
+            total += self._poly_overlap_area(fixed_poly, fp) + self._poly_overlap_area(moving_poly, fp)
+        return total
+
+    def arm1_grasps(self, b: Box, boxes: list[Box], max_tilt: float = MAX_TILT) -> list:
+        """Arm 1이 닿고 푸셔 판 자리까지 빈 집기. 기본 깊이로 막히면 얕은 깊이로 다시 찾는다. --no-push면 푸셔 판 자리 확인을 끈다."""
+        span_limit = self.open_gap(b.dims[1]) - 6.0 if max_tilt > MAX_TILT else None
+        for d in self._grasp_depths(b):
+            out = [g for g in self._reachable_at("arm1", b, boxes, d, max_tilt)
+                   if (self.no_push or self.plate_free(g, b, boxes))
+                   and (span_limit is None or self._span_along(b, g.finger_yaw) <= span_limit)]
+            if out:
+                return out
+        return []
+
+    def arm1_grasps_direct(self, b: Box, boxes: list[Box], max_tilt: float = MAX_TILT) -> list:
+        """--no-push 대안: 이웃 박스를 무시하고 구한 Arm 1 집기 후보를 이웃과 덜 겹치는 순서로 돌려준다 (푸셔 판 확인 안 함)."""
+        if b.tilt > max_tilt or covered(b, boxes):
+            return []
+        span_limit = self.open_gap(b.dims[1]) - 6.0 if max_tilt > MAX_TILT else None
+        for d in self._grasp_depths(b):
+            cands = [g for g in self._reachable_at("arm1", b, [b], d, max_tilt)
+                     if span_limit is None or self._span_along(b, g.finger_yaw) <= span_limit]
+            if cands:
+                cands.sort(key=lambda g: (self._grasp_neighbor_overlap(g, b, boxes), abs(g.shift)))
+                return cands
+        return []
+
+    def _push_back_free(self, p, boxes: list[Box], back_range: tuple[float, float], half_w: float, low_z: float) -> bool:
+        d = p.direction
+        side = np.array([-d[1], d[0]])
+        span = float(np.linalg.norm(p.end - p.start))
+        b0, b1 = back_range
+        center = p.start + d * ((span - b0 - b1) / 2)
+        sweep = rect(center, d, side, (span - b0 + b1) / 2, half_w)
+        return not _blocked(sweep, low_z, boxes, p.box_id, self.tray)
+
+    def push_finger_free(self, p, boxes: list[Box]) -> bool:
+        """밀 때 푸셔 판 앞면 뒤쪽(미는 반대 방향)으로 뻗은 고정 손가락과 닫은 움직이는 턱이 이웃 박스를 건드리지 않는가 (seed 10, 17)."""
+        return self._push_back_free(p, boxes, PUSH_FINGER_BACK, PUSH_FINGER_HALF_W, self.z0 + 6.0)
+
+    def push_root_free(self, p, boxes: list[Box]) -> bool:
+        """밀 때 움직이는 턱 뿌리(z0+37mm 이상)가 이웃의 키 큰 박스를 건드리지 않는가."""
+        return self._push_back_free(p, boxes, PUSH_ROOT_BACK, PUSH_ROOT_HALF_W, self.z0 + 37.0)
+
+    def push_options(self, boxes: list[Box], todo: list[Box], allow_hit_ready: bool = True) -> list:
+        """밀기 후보 (줄 서지 않은 박스만). 민 뒤에도 벨트 폭 안(트레이 벽처럼 가장자리에서 3mm), Arm 1이 놓을 수 있는 구간 안에 있어야 한다.
+        푸셔 뒤쪽 손가락·턱이 이웃을 건드리지 않는 후보를 우선 고르되, 그런 후보가 전혀 없으면(seed 5, 8) 남은 후보를 쓴다.
+        단, 이미 줄 선 박스(ready)를 뒤쪽 손가락·턱으로 치는 후보는 하류(+x)나 벨트 옆으로 밀어 Arm 1 범위 밖으로 보내므로(seed 16),
+        하류(+x)로 밀면서 치는 대상이 미는 박스보다 상류이고 도달 여유가 충분한 경우만 예외로 허용한다."""
+        if self.blade is None:
+            return []
+        half_w = self.cfg["belt"]["width"] / 2 - 3
+        bounds = (self.belt_start + 3, max(self.slot_xs) + 40, -half_w, half_w)
+        # 밀어서 늘어나는지는 푸셔 판 자리까지 빈 집기로 센다. 집기 후보는 있는데 판 자리가 막힌 박스(seed 17)를 그냥 두면
+        # 밀기 후보가 없어 멈췄다 (팔이 닿는지는 계산이 무거워 여기서는 보지 않는다)
+        free = lambda b, layout: any(self.plate_free(g, b, layout) for d in self._grasp_depths(b)  # noqa: E731
+                                     for g in grasps(b, layout, self.tray, d, GRIP_DEPTH))
+        # 벨트는 폭이 150mm라 나란히 누운 두 박스를 3cm 넘게 밀면 벨트 밖으로 나간다. 1~2cm만 밀어 틈을 벌리는 후보도 둔다
+        push_tray = Tray(1e4, self.z0 + 15.0, self.z0) if self.perception != "gt" else self.tray
+        out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, self.blade[:2], self.z0 + 10, bounds, free, LINE_PUSH_DISTANCES)
+        todo_ids = {b.id for b in todo}
+        ids = {b.id for b in todo if self.is_layer0(b)} if self.perception != "gt" else todo_ids
+        by_id = {b.id: b for b in boxes}
+        ready = [b for b in boxes if b.id not in todo_ids]
+        safe_ready_x = max(self.slot_xs) - 70.0
+        arm, tcp = self.kinematics["arm1"], pusher_tcp(self.blade, self.finger_trim)
+        ok = []
+        for p in out:
+            yaw = math.atan2(-p.direction[1], -p.direction[0])
+            if p.box_id not in ids or not all(arm.solve_down([*q, self.z0 + 10 + dz], yaw, tcp) is not None for q in (p.start, p.end, p.end - p.direction * 8) for dz in (0, 70)):
+                continue
+            hit_ready = [r for r in ready if not self.push_finger_free(p, [r]) or not self.push_root_free(p, [r])]
+            if hit_ready:
+                target_x = float(by_id[p.box_id].center[0])
+                if not allow_hit_ready or p.direction[0] <= 0.3 or any(r.center[0] >= target_x - 10.0 or r.center[0] > safe_ready_x for r in hit_ready):
+                    continue
+            ok.append((p, bool(hit_ready)))
+        ok.sort(key=lambda item: (item[1], not self.push_finger_free(item[0], boxes), not self.push_root_free(item[0], boxes)))
+        return [p for p, _ in ok]
+
+    def fails(self, b: Box) -> int:
+        """지금 자리에서 집기에 실패한 횟수. 박스가 5mm 넘게 움직였으면 다시 센다."""
+        count, at = self.pick_fails.get(b.id, (0, b.center))
+        return count if np.linalg.norm(b.center - at) < 5 else 0
+
+    def choose_slot(self, boxes, pickable, presorted=False):
+        if not presorted:
+            pickable.sort(key=lambda x: (-round(x[0].top), abs(x[1][0].shift)))
+        choice = next(((b, g, s) for b, g in pickable if (s := self.free_slot(boxes, b.id, check_depth=self.perception != "gt")) is not None), None)
+        return choice
+
+    def observe(self, depth, masks):
+        """검출 순서와 무관하게 기하를 추정한다. 정답 매칭 이전에 모든 후보를 확정한다."""
+        # 지지면 추정에도 동일한 순서를 사용한다. 원래 마스크 번호는 평가용으로 돌려준다.
+        order = sorted(range(len(masks)), key=lambda i: np.packbits(masks[i]).tobytes())
+        found = perc.perceive_belt(self.cfg, depth, [masks[i] for i in order])
+        for f in found:
+            f["mask_index"] = order[f["mask_index"]]
+        found.sort(key=lambda f: tuple(f["center"]))
+        names = self.tracks.update([f["center"] for f in found])
+        self._perc_depth = depth
+        self._perc_layer = {n: int(f["layer"]) for n, f in zip(names, found)}
+        self._perc_masks = {n: masks[f["mask_index"]] for n, f in zip(names, found)}
+        return found, [perc.perceived_box(f, n, self.cfg, self.z0) for n, f in zip(names, found)]
+
+    def note_command(self, decision, boxes):
+        """재시도 제한도 같은 관측·명령 이력만 쓴다. 같은 위치에서는 두 번까지 시도한다."""
+        self.tracks.predict(decision, boxes)
+        if decision["action"] == "pick":
+            n = decision["track"]
+            b = next(b for b in boxes if b.id == n)
+            self._stage1_picks[n] = self._stage1_picks.get(n, 0) + 1
+            self.pick_fails[n] = (self.fails(b) + 1, b.center.copy())
+
+    @staticmethod
+    def observations(boxes):
+        return {b.id: b.center.round(2).tolist() for b in boxes}
+
+    def basic_choices(self, boxes, todo):
+        """일반 집기 → 밀기 → 기운 박스 집기. 실행 중 닿지 않은 밀기만 다음 후보로 넘긴다."""
+        eligible = [b for b in todo if self.fails(b) < 2 and self._stage1_picks.get(b.id, 0) < 3]
+        for tilt in (MAX_TILT, PILE_MAX_TILT):
+            if tilt != MAX_TILT:
+                for p in self.push_options(boxes, todo)[:4]:
+                    yield {"action": "push", "track": p.box_id, "distance": float(p.distance),
+                           "start": p.start.round(2).tolist(), "direction": np.asarray(p.direction).tolist()}, p
+                eligible = [b for b in eligible if MAX_TILT < b.tilt <= tilt]
+            picks = [(b, g) for b in eligible if (g := self.arm1_grasps(b, boxes, max_tilt=tilt))]
+            if picks:
+                choice = self.choose_slot(boxes, picks)
+                if choice is None:
+                    yield {"action": "no_room"}, None
+                else:
+                    b, options, slot = choice
+                    yield {"action": "pick", "track": b.id, "slot": slot,
+                           "point": options[0].point.round(2).tolist(),
+                           "finger_yaw": round(float(options[0].finger_yaw), 6), "shift": float(options[0].shift)}, (choice, tilt)
+                return
+        yield {"action": "stuck"}, None
+
+
+class Tracks:
+    """벨트 좌표(mm)에서 직전 관측과 일대일 대응. 사라진 상자의 ID는 재사용하지 않는다."""
+
+    def __init__(self):
+        self.positions = {}
+        self.next_id = 0
+        self.previous = {}
+
+    def update(self, centers):
+        candidates = []
+        for i, center in enumerate(centers):
+            for name, pos in self.positions.items():
+                # 명령이 실패해 제자리인 경우도 고려한다. 같은 거리라면 명령 위치를 우선한다.
+                refs = (pos, self.previous[name]) if name in self.previous else (pos,)
+                for fallback, ref in enumerate(refs):
+                    diff = np.asarray(center) - ref
+                    distance = np.linalg.norm(diff)
+                    if distance <= 35 and abs(diff[2]) <= 15:
+                        candidates.append((distance, fallback, name, i))
+        used = set()
+        assigned = {}
+        for _, _, name, i in sorted(candidates):
+            if name not in used and i not in assigned:
+                assigned[i] = name
+                used.add(name)
+        names = []
+        for i in range(len(centers)):
+            if i not in assigned:
+                assigned[i] = f"track{self.next_id}"
+                self.next_id += 1
+            names.append(assigned[i])
+        self.previous.clear()
+        self.positions = {n: np.array(c, float) for n, c in zip(names, centers)}
+        return names
+
+    def predict(self, decision, boxes):
+        """다음 대응에 명령값만 쓴다. 실제 움직인 거리는 사용하지 않는다."""
+        name = decision["track"]
+        pos = self.positions[name]
+        self.previous[name] = pos.copy()
+        if decision["action"] == "push":
+            pos[:2] += np.asarray(decision["direction"]) * decision["distance"]
+        else:
+            b = next(b for b in boxes if b.id == name)
+            pos[:] = [decision["slot"], 0, b.dims[2] / 2]

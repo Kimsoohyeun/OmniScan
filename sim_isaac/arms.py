@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 from pxr import Gf, PhysxSchema, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 from scipy.spatial.transform import Rotation
-from so101 import GRIPPER, So101, collision_boxes, finger_spec, finger_tip_z, wedge_pad, write_simple_urdf
+from so101 import GRIPPER, PUSHER_X, So101, collision_boxes, finger_spec, finger_tip_z, wedge_pad, write_simple_urdf
 
 # 서보를 흉내 낸 값. 실물에서 잰 값이 아니다
 ARM_STIFFNESS, ARM_DAMPING = 1000.0, 40.0  # Nm/rad, Nm·s/rad
@@ -23,7 +23,6 @@ JOINT_SPEED = 1.6  # 빈 곳을 움직일 때 관절의 최고 속도 (rad/s)
 LINE_STEP = 5.0  # 직선 이동을 나누는 간격 (mm)
 PARK_DEG = (0, -100, 92, 70, 0)  # 대기 자세: 팔을 어깨 위로 접는다. 어깨 회전은 설정에서 정한다
 PARK_GRIPPER_DEG = -10
-PUSHER_X = -25.0  # 푸셔 판의 안쪽 면 (gripper_link의 x). 고정 손가락 바깥쪽이다
 COLORS = {"arm1": (0.95, 0.75, 0.1), "arm2": (0.9, 0.35, 0.2)}
 
 
@@ -246,8 +245,3 @@ class ArmDriver:
 
 class Unreachable(RuntimeError):
     """팔이 닿지 않는 자리로 가라는 요청."""
-
-
-def pusher_tcp(pusher, trim: float = 0.0) -> np.ndarray:
-    """푸셔 판 바깥 면의 가운데에서 아래 끝으로 4mm 위인 점 (gripper_link 좌표). 미는 방향은 gripper_link의 -x다."""
-    return np.array([PUSHER_X - pusher[1], 0.0, finger_tip_z(trim) + 4.0])

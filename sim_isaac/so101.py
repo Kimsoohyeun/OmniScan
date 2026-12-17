@@ -25,6 +25,10 @@ from pathlib import Path
 
 import numpy as np
 
+FIXED_GAP = 6.0  # 내려갈 때 고정 손가락과 박스 면 사이
+OPEN_GAP = 56.0  # 내려갈 때 두 손가락 사이
+PUSHER_X = -25.0  # 푸셔 판의 안쪽 면 (gripper_link의 x). 고정 손가락 바깥쪽이다
+
 HERE = Path(__file__).resolve().parent
 JOINTS = ("shoulder_pan", "shoulder_lift", "elbow_flex", "wrist_flex", "wrist_roll")
 GRIPPER = "gripper"
@@ -258,6 +262,10 @@ class So101:
         q = np.array([-pan, lift, wrap(fore - lift), wrap(pitch - fore), roll])
         return q if np.all(q >= self.lower5) and np.all(q <= self.upper5) else None
 
+
+def pusher_tcp(pusher, trim: float = 0.0) -> np.ndarray:
+    """푸셔 판 바깥 면의 가운데에서 아래 끝으로 4mm 위인 점 (gripper_link 좌표). 미는 방향은 gripper_link의 -x다."""
+    return np.array([PUSHER_X - pusher[1], 0.0, finger_tip_z(trim) + 4.0])
 
 def grip_offset(width: float, depth: float = GRIP_DEPTH, trim: float = 0.0) -> np.ndarray:
     """gripper_link에서 본 잡는 점: 폭 width인 물건을 고정 손가락에 붙여 잡았을 때 물건의 가운데."""
