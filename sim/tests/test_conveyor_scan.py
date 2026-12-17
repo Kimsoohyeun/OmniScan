@@ -71,14 +71,18 @@ class FakeScanLine(FakeLine, HandScanner):
     def show_delay(self, box, stamp, velocity, station):
         return 0.0 if self.reach[0] <= box.position[0] <= self.reach[1] else None
 
-    def pick_show_place(self, box, stamp, velocity, station, read, fallback, regrasp=False):
+    def pick_show_place(self, box, stamp, velocity, station, read, fallback, regrasp=False, show_all=False, glance=None):
         self.shown.append(box.id)
+        self.show_all = show_all
         status = self.statuses.pop(0) if self.statuses else "placed"
         self.clock.t += 8.0  # 집어서 판독 자리까지
         if status != "placed":
             return SkillResult(False, status, 8.0)
         self.gone.add(box.id)
-        self.target = read() or fallback
+        self.target = read()
+        if show_all:  # 남은 자세도 보인다. 마지막에 받은 자리에 놓는다
+            self.target = read() or self.target
+        self.target = self.target or fallback
         self.clock.t += 3.0  # 놓고 돌아오기
         return SkillResult(True, "placed", 11.0, "unread" if self.target is fallback else "read:0")
 
@@ -92,10 +96,10 @@ class FakeScanLine(FakeLine, HandScanner):
 
 
 def test_box_with_the_barcode_up_is_picked_only_after_the_belt_camera_reads_it():
-    line = FakeScanLine({0: -0.05}, {0: "A"}, {0: BarcodeFace.TOP}, belt_read_x=0.04, reach=(-0.1, 0.22))
+    line = FakeScanLine({0: -0.05}, {0: "A"}, {0: BarcodeFace.TOP}, belt_read_x=-0.02, reach=(-0.1, 0.22))
     result = run_line(line.cell(), PARAMS)
     assert line.picked == [0] and line.shown == []
-    assert result.records[0].started_at == pytest.approx(0.09 / SPEED, abs=0.25)  # 닿는 범위 안이었지만 읽힐 때까지 기다렸다
+    assert result.records[0].started_at == pytest.approx(0.03 / SPEED, abs=0.25)  # 닿는 범위 안이었지만 읽힐 때까지 기다렸다
     assert result.records[0].outcome == PLACED and result.records[0].read_by == "belt"
 
 
@@ -227,7 +231,7 @@ def test_stream_without_scanning_is_the_same_stream_with_every_barcode_up(cfg):
     assert not scan_enabled(plain)
     with_scan, feed_a = generate_stream(cfg, 3)
     without, feed_b = generate_stream(plain, 3)
-    assert feed_a == feed_b
+    assert [replace(item, product=None) for item in feed_a] == feed_b  # 상품은 바코드를 읽을 때만 뜻이 있다
     assert [(a.size, a.pos, a.quat, a.rgba) for a in with_scan] == [(b.size, b.pos, b.quat, b.rgba) for b in without]
     assert {barcode_toward(b.barcode_face, lies_on_side(b)) for b in without} == {"up"}
 
@@ -254,6 +258,7 @@ def test_line_without_scanning_knows_the_destination_from_the_start(cfg):
 
 def test_box_under_another_is_read_only_after_the_box_on_top_is_taken_away(cfg):
     """겹쳐 들어온 박스: 위의 것이 아래 것의 바코드를 가린다. 위의 것을 집어 내면 아래 것이 읽힌다."""
+    cfg = load_config("conveyor", {"conveyor": {"defect": {"inspect": "seen"}}})  # 벨트 위에서 읽힌 박스를 들어 보이지 않게 한다
     x = conveyor_spawn_x(cfg)
     specs = [box_at(0, (0.08, 0.04, 0.03), x, 0.0, mass=0.06), box_at(1, (0.06, 0.035, 0.025), x, 0.0, yaw=0.5, mass=0.05)]
     with SimWorld(cfg, specs) as world:
@@ -278,7 +283,7 @@ def test_box_with_a_hidden_barcode_is_picked_shown_to_the_station_and_placed(cfg
     result, conveyor, pallets, pos, checks = run_one(cfg, box_with_barcode(cfg, face, on_side=on_side, yaw=20.0), "B")
     record = result.records[0]
     assert record.outcome == PLACED and record.destination == "B" and record.read_by == "hand", result.events
-    assert conveyor.read_at[0][1] == f"hand:{camera}"
+    assert conveyor.read_at[0][1] in (f"hand:{camera}", "hand:side_x")  # 돌리는 도중에 옆 카메라(side_x)가 먼저 읽기도 한다
     assert pallets.filled["B"] == {0: 0} and not conveyor.fell_at
     slot = pallets.slots["B"][0]
     assert np.linalg.norm(pos[:2] - np.array(slot.target.center)) < float(cfg.conveyor.tolerance.position)
