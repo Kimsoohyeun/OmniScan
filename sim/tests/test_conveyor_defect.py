@@ -136,9 +136,16 @@ def test_summarize_counts_boxes_sent_to_the_defect_tray():
 # ------------------------------------------------------------ 시뮬레이션
 
 
+VISIBLE = {"check": "visible"}  # 이 파일은 줄의 동작을 본다. 파손은 카메라를 향한 면에 있으면 보인다고 친다(영상 검사는 test_surface_check.py)
+
+
+def conf(**defect):
+    return load_config("conveyor", {"conveyor": {"defect": {**VISIBLE, **defect}}})
+
+
 @pytest.fixture(scope="module")
 def cfg():
-    return load_config("conveyor")
+    return conf()
 
 
 def damaged_box(cfg, barcode: str, damage: str | None, size=(0.05, 0.04, 0.04)) -> BoxSpec:
@@ -199,11 +206,11 @@ def test_damage_on_the_top_face_is_seen_on_the_belt_and_the_box_goes_to_the_defe
 def test_damage_on_an_unseen_face_escapes_unless_all_faces_are_inspected(cfg):
     """벨트 위에서 읽힌 박스는 윗면만 보인다. 아랫면의 파손은 모든 면을 보게 해야 찾는다."""
     spec = damaged_box(cfg, "top", "bottom")
-    seen = load_config("conveyor", {"conveyor": {"defect": {"inspect": "seen"}}})
+    seen = conf(inspect="seen")
     result, conveyor, _, _ = run_one(seen, spec, "item")
     assert result.records[0].destination == "A" and result.records[0].outcome == PLACED  # 정상 팔레트로 나갔다
     assert conveyor.expected(0) == DEFECT and not conveyor.defect_found
-    every = load_config("conveyor", {"conveyor": {"defect": {"inspect": "all"}}})
+    every = conf(inspect="all")
     result, conveyor, _, _ = run_one(every, spec, "item")
     record = result.records[0]
     assert conveyor.defect_found[0][1] == "hand:bottom"
@@ -211,7 +218,7 @@ def test_damage_on_an_unseen_face_escapes_unless_all_faces_are_inspected(cfg):
 
 
 def test_inspecting_all_faces_still_places_a_good_box_on_its_pallet(cfg):
-    every = load_config("conveyor", {"conveyor": {"defect": {"inspect": "all"}}})
+    every = conf(inspect="all")
     result, conveyor, _, _ = run_one(every, damaged_box(every, "top", "end"), "", destination="B")
     record = result.records[0]
     assert (record.outcome, record.destination, record.read_by, record.shown) == (PLACED, "B", "belt", True)
