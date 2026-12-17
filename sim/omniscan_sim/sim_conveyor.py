@@ -33,6 +33,7 @@ from .product_db import ProductDatabase, barcode_of
 from .scene import BARCODE_AXES, BoxSpec, box_at, conveyor_spawn_x, conveyor_tunnel_x, flip_plate, product_catalog, product_skin, scan_camera_name
 from .sim_backend import HIDDEN_GROUP, SimGraspMonitor, SimWorld
 from .sim_products import SimProductDesk, make_database
+from .sim_surface import ImageDamageSpotter
 from .sim_workcell import make_driver, shared_gripper
 
 FALL_Z = -0.012  # 박스 중심이 이보다 낮으면 벨트나 팔레트에서 떨어진 것이다
@@ -321,9 +322,14 @@ class SimConveyor(Belt, Sorter):
             return NEW_PRODUCT  # 읽은 바코드가 DB에 없다. 등록해야 목적지를 안다
         return self.destinations.get(box_id)
 
-    def mark_defect(self, box_id: int, where: str) -> None:
-        """그 박스의 겉면에서 파손을 찾았다고 적는다."""
-        if self.defects.get(box_id) == "item" and box_id not in self.defect_found:
+    def mark_defect(self, box_id: int, where: str, found_by_image: bool = False) -> None:
+        """그 박스의 겉면에서 파손을 찾았다고 적는다.
+
+        `found_by_image`가 참이면 영상 검사가 판단한 것이다. 정상 박스를 파손으로 잘못 본 것도 그대로 적는다.
+        """
+        if box_id in self.defect_found or box_id not in self.destinations:
+            return
+        if found_by_image or self.defects.get(box_id) == "item":
             self.defect_found[box_id] = (self.now(), where)
 
     def expected(self, box_id: int) -> str | None:
@@ -609,7 +615,7 @@ class ScanningPerception(Perception):
     `spotter`를 주면 같은 카메라로 위를 향한 면의 파손도 찾는다.
     """
 
-    def __init__(self, inner: Perception, conveyor: SimConveyor, spotter: DamageSpotter | None = None):
+    def __init__(self, inner: Perception, conveyor: SimConveyor, spotter: "DamageSpotter | ImageDamageSpotter | None" = None):
         self.inner, self.conveyor, self.spotter = inner, conveyor, spotter
 
     @property
@@ -623,7 +629,7 @@ class ScanningPerception(Perception):
         for box in obs.boxes:
             if self.conveyor.scan and box.barcode_face == BarcodeFace.TOP:
                 self.conveyor.mark_read(box.id, "belt")
-            if self.spotter is not None and box.id in self.conveyor.defects:
+            if self.spotter is not None:
                 self.spotter.look(box.id, camera.name, camera.position, "belt")
         return obs
 
@@ -637,7 +643,7 @@ class SimHandScanner(HandScanner):
 
     MIN_PIXELS = 200  # 판이 이보다 작게 보이면 읽지 못한다
 
-    def __init__(self, world: SimWorld, conveyor: SimConveyor, station: Config, spotter: DamageSpotter | None = None, where: str = "hand"):
+    def __init__(self, world: SimWorld, conveyor: SimConveyor, station: Config, spotter: "DamageSpotter | ImageDamageSpotter | None" = None, where: str = "hand"):
         self.world, self.conveyor, self.spotter = world, conveyor, spotter
         self.where = where  # 읽힌 곳의 이름: hand(판독 자리) 또는 plate(뒤집기 받침)
         self.min_visible = float(station.min_visible)
@@ -660,20 +666,19 @@ class SimHandScanner(HandScanner):
         body = self.conveyor.body_of.get(box_id)
         if body is None or box_id not in self.conveyor.destinations:
             return False
-        if self.spotter is not None and box_id in self.conveyor.defects:  # 같은 카메라들로 보이는 면의 파손도 찾는다
+        if box_id not in self.conveyor.read_at:
+            for camera in self.cameras:
+                ratio, facing = self.visible(body, camera)
+                self.checks.append({"box": box_id, "camera": camera, "visible": round(ratio, 3), "facing": round(facing, 3)})
+                if ratio >= self.min_visible:
+                    self.conveyor.mark_read(box_id, f"{self.where}:{camera}")
+                    if box_id in self.conveyor.read_at:  # 훼손된 바코드는 보여도 읽히지 않는다
+                        break
+        if self.spotter is not None:  # 같은 카메라들로 보이는 면의 파손도 찾는다(영상 검사는 바코드로 상품을 알아야 하므로 읽은 뒤에 본다)
             for camera, position in self.cameras.items():
                 if self.spotter.look(box_id, scan_camera_name(camera), position, f"{self.where}:{camera}"):
                     break
-        if box_id in self.conveyor.read_at:
-            return True
-        for camera in self.cameras:
-            ratio, facing = self.visible(body, camera)
-            self.checks.append({"box": box_id, "camera": camera, "visible": round(ratio, 3), "facing": round(facing, 3)})
-            if ratio >= self.min_visible:
-                self.conveyor.mark_read(box_id, f"{self.where}:{camera}")
-                if box_id in self.conveyor.read_at:  # 훼손된 바코드는 보여도 읽히지 않는다
-                    return True
-        return False
+        return box_id in self.conveyor.read_at
 
 
 class SimFlipStation(FlipStation):
@@ -683,7 +688,7 @@ class SimFlipStation(FlipStation):
     인지 오차(`conveyor.perception_error`)는 받침 위의 박스에는 씌우지 않는다.
     """
 
-    def __init__(self, world: SimWorld, conveyor: SimConveyor, spotter: "DamageSpotter | None" = None):
+    def __init__(self, world: SimWorld, conveyor: SimConveyor, spotter: "DamageSpotter | ImageDamageSpotter | None" = None):
         self.world, self.conveyor, self.spotter = world, conveyor, spotter
         self._describe = GroundTruthPerception(world)._describe
         self._nothing = HeightMap(points=np.zeros((0, 3)), owner=np.zeros(0, dtype=int))
@@ -843,7 +848,10 @@ def make_line(world: SimWorld, feed: list[FeedItem], endless_seed: int | None = 
     scanner, station, flip = None, None, None
     flipping = flip_plate(world.cfg) is not None  # 위에서 읽히지 않는 박스를 뒤집기 받침에서 굴려 읽는다(판독 자리는 쓰지 않는다)
     # 불량품이 섞여 들어오면 카메라에 보이는 면의 파손을 찾는다(벨트 위에서는 상단 카메라로, 들어 보일 때는 판독 카메라로).
-    spotter = DamageSpotter(world, conveyor, world.cfg.conveyor.defect) if conveyor.defect else None
+    spotter = None
+    if conveyor.defect:
+        image_check = str(world.cfg.conveyor.defect.get("check") or "visible") == "image" and products_enabled(world.cfg)
+        spotter = ImageDamageSpotter(world, conveyor, seed) if image_check else DamageSpotter(world, conveyor, world.cfg.conveyor.defect)
     if spotter is not None and not conveyor.scan:
         perception = ScanningPerception(perception, conveyor, spotter)
     if conveyor.scan:  # 바코드를 읽어야 목적지를 안다: 벨트 위에서는 상단 카메라로, 안 읽히면 팔이 판독 자리에 들어 보여서

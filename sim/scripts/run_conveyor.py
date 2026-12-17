@@ -11,6 +11,7 @@
   python sim/scripts/run_conveyor.py --sweep perception      # 인지 오차를 없음 / 잰 값 / 2배 / 4배로 키워 가며
   python sim/scripts/run_conveyor.py --sweep perception_parts  # 인지 오차를 종류별로 하나씩만 켜서(4배)
   python sim/scripts/run_conveyor.py --sweep defect          # 불량품 없음 / 본 면만 검사 / 모든 면 검사(밀리면 바로 놓음, 밀려도 모두 봄)
+  python sim/scripts/run_conveyor.py --sweep damage          # 파손을 알아보는 방법: 자국이 보이면 찾음 / 영상을 등록 사진과 견줌
   python sim/scripts/run_conveyor.py --sweep flip            # 위에서 안 읽히는 박스: 들어 보이기 / 뒤집기 받침에서 굴리기
   python sim/scripts/run_conveyor.py --sweep products        # 신상품 없음 / 찍어서 등록 / 등록하지 않고 예외 받침
   python sim/scripts/run_conveyor.py --seeds 3 --set conveyor.speed=0.05 --tag fast
@@ -70,6 +71,10 @@ SWEEP_DEFECT = (  # (이름, conveyor.defect에 덮어쓸 값)
     ("본 면만 검사", {"inspect": "seen"}),
     ("모든 면 검사(밀리면 바로 놓음)", {"inspect": "all"}),
     ("모든 면 검사(밀려도 모두 봄)", {"inspect": "all", "inspect_cycle": 0.0}),
+)
+SWEEP_DAMAGE = (  # (이름, conveyor.defect에 덮어쓸 값). 파손을 알아보는 방법
+    ("자국이 보이면 찾음", {"check": "visible"}),
+    ("영상을 등록 사진과 견줌", {"check": "image"}),
 )
 SWEEP_FLIP = (  # (이름, conveyor.scan에 덮어쓸 값)
     ("집어서 판독 자리에 들어 보이기", {"hidden": "show"}),
@@ -378,7 +383,7 @@ def main() -> int:
     parser.add_argument("--config", default="conveyor")
     parser.add_argument("--seeds", type=int, default=10, help="시드 수")
     parser.add_argument("--first-seed", type=int, default=0, help="첫 시드. 고치면서 본 시드(0~19)와 다른 시드로 재려면 100처럼 준다")
-    parser.add_argument("--sweep", choices=("mode", "load", "speed_error", "perception", "perception_parts", "scan", "defect", "flip", "products"), default=None, help="products: 신상품 없음, 찍어서 등록, 등록하지 않음. flip: 위에서 읽히지 않는 박스를 들어 보이기, 뒤집기 받침에서 굴리기. defect: 불량품 없음, 본 면만 검사, 모든 면 검사. scan: 바코드가 위로 놓여 들어오는 비율을 바꿔 가며. mode: 처리 방식 비교. load: 벨트 속도와 들어오는 간격을 바꿔 가며. speed_error: 팔이 아는 벨트 속도의 오차를 바꿔 가며. perception: 인지 오차의 크기를 바꿔 가며. perception_parts: 인지 오차를 종류별로 하나씩만 켜서")
+    parser.add_argument("--sweep", choices=("mode", "load", "speed_error", "perception", "perception_parts", "scan", "defect", "damage", "flip", "products"), default=None, help="damage: 파손을 자국이 보이면 찾음, 영상을 등록 사진과 견줌. products: 신상품 없음, 찍어서 등록, 등록하지 않음. flip: 위에서 읽히지 않는 박스를 들어 보이기, 뒤집기 받침에서 굴리기. defect: 불량품 없음, 본 면만 검사, 모든 면 검사. scan: 바코드가 위로 놓여 들어오는 비율을 바꿔 가며. mode: 처리 방식 비교. load: 벨트 속도와 들어오는 간격을 바꿔 가며. speed_error: 팔이 아는 벨트 속도의 오차를 바꿔 가며. perception: 인지 오차의 크기를 바꿔 가며. perception_parts: 인지 오차를 종류별로 하나씩만 켜서")
     parser.add_argument("--set", dest="overrides", action="append", default=[], help="설정 덮어쓰기. 예: conveyor.speed=0.05")
     parser.add_argument("--tag", default=None, help="결과 폴더 이름")
     parser.add_argument("--workers", type=int, default=min(6, os.cpu_count() or 1))
@@ -409,8 +414,8 @@ def main() -> int:
             for key, value in values.items():
                 set_by_path(overrides, f"conveyor.products.{key}", value)
             conditions.append((name, overrides))
-    elif args.sweep == "defect":
-        for name, values in SWEEP_DEFECT:
+    elif args.sweep in ("defect", "damage"):
+        for name, values in SWEEP_DEFECT if args.sweep == "defect" else SWEEP_DAMAGE:
             overrides = json.loads(json.dumps(base))
             for key, value in values.items():
                 set_by_path(overrides, f"conveyor.defect.{key}", value)
