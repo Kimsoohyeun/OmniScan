@@ -348,6 +348,8 @@ def product_size(cfg: dict, product: int) -> list[float]:
 
 
 def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[str]]:
+    if "intrinsics" in cfg["cameras"]["top"]:
+        raise ValueError("실측 상부 카메라 intrinsics는 RGB-D 재생에서 사용하세요.")
     trim, thickness = finger_spec(cfg)
     arm_usd = {name: ensure_usd(OUT, name, trim=trim, thickness=thickness) for name in ("arm1", "arm2")}  # 변환기가 장면을 바꾸므로 먼저 끝낸다
     s = Scene(cfg)

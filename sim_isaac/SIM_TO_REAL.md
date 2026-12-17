@@ -356,3 +356,8 @@ RUN의 프레임은 위에 설명한 RGB와 정합 깊이 NPZ 규격을 사용�
 `--independent`는 각 프레임의 추적과 시도 이력을 초기화한다. 고정된 장면에서 같은 집기 제안이 반복되어도 실행된 횟수로 세지 않는다.
 출력의 `tracks` ID는 프레임 안에서만 유효하고 `decision`은 계획 결과다.
 실제 동작 후 재관측을 따라가는 검증에는 기존 순차 재생을 사용한다.
+
+실물 재생의 `workcell.yaml`에는 `cameras.top.intrinsics` 아래에 정합 RGB-D 영상의 `fx`, `fy`, `cx`, `cy`를 픽셀 단위로 기록할 수 있다.
+값은 같은 해상도로 왜곡 보정된 프레임의 OpenCV 내부 행렬 기준이다. 프레임을 잘라내거나 크기를 바꿨다면 그 결과 영상의 내부 값을 사용한다.
+`eye`, `target`, `up`에는 별도로 구한 장착 보정값을 적용한다. [OpenCV 카메라 모델](https://docs.opencv.org/4.x/d9/d0c/group__calib3d.html)
+Isaac 렌더링 설정은 기존 `hfov`를 사용한다. 실측 내부 파라미터는 재생용 설정에 넣는다.

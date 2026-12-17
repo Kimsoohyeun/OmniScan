@@ -8,11 +8,30 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from calibration import calibration_report, fit_camera, JointPlay
 from calibration_study import conditions
-from perception import camera
+from perception import camera, project, to_world
 from sim2real import build_config
 
 
 class CalibrationTest(unittest.TestCase):
+    def test_measured_intrinsics_use_both_axes_and_opencv_pixel_centers(self):
+        import cv2
+
+        cfg = build_config("basic", "single")
+        intrinsics = dict(fx=500.0, fy=600.0, cx=315.0, cy=220.0)
+        cfg["cameras"]["top"]["intrinsics"] = intrinsics
+        cam = camera(cfg)
+        depth = np.zeros((480, 640))
+        depth[232, 335] = 500
+        expected_camera = np.array([[20.0, 10.0, 500.0]])
+        actual = to_world(cam, depth, depth > 0)
+        np.testing.assert_allclose(actual, expected_camera @ cam["R"] + cam["eye"])
+        k = np.array([[500., 0., 315.], [0., 600., 220.], [0., 0., 1.]])
+        pixel, _ = cv2.projectPoints(expected_camera, np.zeros(3), np.zeros(3), k, None)
+        np.testing.assert_allclose(project(cam, actual) - 0.5, pixel.reshape(-1, 2))
+        intrinsics["fy"] = 0
+        with self.assertRaises(ValueError):
+            camera(cfg)
+
     def test_holdout_and_origin(self):
         marks = np.array([[x, y, 0] for x in (-150, 150) for y in (-60, 60)])
         train = np.c_[(marks - [10, 60, 600]) * [1, -1, -1], marks]

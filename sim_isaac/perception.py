@@ -51,7 +51,7 @@ SLOT_DEPTH_MARGIN = 5.0  # 놓을 박스 발자국 사방에 더하는 여유 (m
 
 
 def camera(cfg: dict, name: str = "top") -> dict:
-    """설정의 고정 카메라 (workcell_scene.line_cameras와 같은 식). 화면 가로가 hfov."""
+    """설정의 고정 카메라. 실물 재생은 정합 영상의 내부 보정값을 받을 수 있다."""
     c = cfg["cameras"][name]
     z0 = cfg["plane_height"]
     eye = np.array(c["eye"], float) + [0, 0, z0]
@@ -61,21 +61,36 @@ def camera(cfg: dict, name: str = "top") -> dict:
     right /= np.linalg.norm(right)
     down = np.cross(fwd, right)
     w, h = c["resolution"]
-    f = (w / 2) / math.tan(math.radians(c["hfov"] / 2))
-    return {"eye": eye, "R": np.stack([right, down, fwd]), "f": f, "cx": w / 2, "cy": h / 2, "res": (w, h)}
+    if "intrinsics" in c:
+        intrinsic = c["intrinsics"]
+        if not isinstance(intrinsic, dict) or intrinsic.keys() != {"fx", "fy", "cx", "cy"}:
+            raise ValueError("intrinsics에는 fx, fy, cx, cy를 픽셀 단위로 지정하세요.")
+        try:
+            fx, fy, cx, cy = (float(intrinsic[k]) for k in ("fx", "fy", "cx", "cy"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("카메라 내부 보정값은 숫자로 지정하세요.") from exc
+        if not np.isfinite([fx, fy, cx, cy]).all() or min(fx, fy) <= 0:
+            raise ValueError("카메라 내부 보정값은 유한해야 하며 초점거리는 양수여야 합니다.")
+        # OpenCV의 정수 픽셀 중심을 기존 영상 경계 기준 좌표로 옮긴다.
+        cx, cy = cx + 0.5, cy + 0.5
+    else:
+        fx = fy = (w / 2) / math.tan(math.radians(c["hfov"] / 2))
+        cx, cy = w / 2, h / 2
+    return {"eye": eye, "R": np.stack([right, down, fwd]), "fx": fx, "fy": fy,
+            "cx": cx, "cy": cy, "res": (w, h)}
 
 
 def to_world(cam: dict, depth: np.ndarray, mask: np.ndarray) -> np.ndarray:
     """마스크 안의 픽셀을 월드 좌표 점으로 (mm). depth는 영상 평면까지의 거리 (mm)."""
     v, u = np.nonzero(mask & np.isfinite(depth) & (depth > 0))
     z = depth[v, u].astype(float)
-    pc = np.stack([(u + 0.5 - cam["cx"]) / cam["f"] * z, (v + 0.5 - cam["cy"]) / cam["f"] * z, z], 1)
+    pc = np.stack([(u + 0.5 - cam["cx"]) / cam["fx"] * z, (v + 0.5 - cam["cy"]) / cam["fy"] * z, z], 1)
     return pc @ cam["R"] + cam["eye"]
 
 
 def project(cam: dict, pts: np.ndarray) -> np.ndarray:
     pc = (np.asarray(pts, float) - cam["eye"]) @ cam["R"].T
-    return np.stack([cam["f"] * pc[:, 0] / pc[:, 2] + cam["cx"], cam["f"] * pc[:, 1] / pc[:, 2] + cam["cy"]], 1)
+    return np.stack([cam["fx"] * pc[:, 0] / pc[:, 2] + cam["cx"], cam["fy"] * pc[:, 1] / pc[:, 2] + cam["cy"]], 1)
 
 
 def astra_noise(depth: np.ndarray, rng: np.random.Generator, sigma_scale: float = 1.0) -> np.ndarray:
@@ -166,8 +181,8 @@ def _support_height(cam: dict, depth: np.ndarray, mask: np.ndarray, z0: float, t
     distance = cam["eye"][2] - z0 - top_h
     if distance < 15:  # 카메라 바로 앞의 잘못된 깊이
         return None
-    radius = max(1, round(15 * cam["f"] / distance))
-    ring = cv2.dilate(mask.astype(np.uint8), np.ones((2 * radius + 1,) * 2, np.uint8)).astype(bool) & ~mask
+    rx, ry = (max(1, round(15 * cam[k] / distance)) for k in ("fx", "fy"))
+    ring = cv2.dilate(mask.astype(np.uint8), np.ones((2 * ry + 1, 2 * rx + 1), np.uint8)).astype(bool) & ~mask
     z = to_world(cam, depth, ring)[:, 2] - z0
     candidates = [h for h in heights if h + min(heights) <= top_h + TOP_BAND]
     if not candidates:
