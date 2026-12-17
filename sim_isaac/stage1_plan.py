@@ -205,7 +205,7 @@ class Stage1Planning:
         """밀 때 움직이는 턱 뿌리(z0+37mm 이상)가 이웃의 키 큰 박스를 건드리지 않는가."""
         return self._push_back_free(p, boxes, PUSH_ROOT_BACK, PUSH_ROOT_HALF_W, self.z0 + 37.0)
 
-    def push_options(self, boxes: list[Box], todo: list[Box], allow_hit_ready: bool = True) -> list:
+    def push_options(self, boxes: list[Box], todo: list[Box], allow_hit_ready: bool = True, *, correcting=False) -> list:
         """밀기 후보 (줄 서지 않은 박스만). 민 뒤에도 벨트 폭 안(트레이 벽처럼 가장자리에서 3mm), Arm 1이 놓을 수 있는 구간 안에 있어야 한다.
         푸셔 뒤쪽 손가락·턱이 이웃을 건드리지 않는 후보를 우선 고르되, 그런 후보가 전혀 없으면(seed 5, 8) 남은 후보를 쓴다.
         단, 이미 줄 선 박스(ready)를 뒤쪽 손가락·턱으로 치는 후보는 하류(+x)나 벨트 옆으로 밀어 Arm 1 범위 밖으로 보내므로(seed 16),
@@ -220,14 +220,15 @@ class Stage1Planning:
                                      for g in grasps(b, layout, self.tray, d, GRIP_DEPTH))
         # 벨트는 폭이 150mm라 나란히 누운 두 박스를 3cm 넘게 밀면 벨트 밖으로 나간다. 1~2cm만 밀어 틈을 벌리는 후보도 둔다
         push_tray = Tray(1e4, self.z0 + 15.0, self.z0) if self.perception != "gt" else self.tray
-        out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, self.blade[:2], self.z0 + 10, bounds, free, LINE_PUSH_DISTANCES)
-        correcting = not out and self.perception == "model" and self.cfg.get("equipment_profile") == "basic"
         if correcting:
             # 집기 여유가 있어도 관절이 닿지 않는 경우 중앙으로 밀어 정렬한다.
             def centered(b, layout):
                 return abs(b.center[1]) <= Y_OK
             out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, self.blade[:2],
                          self.z0 + 10, bounds, centered, (25, 35, 45))
+        else:
+            out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, self.blade[:2],
+                         self.z0 + 10, bounds, free, LINE_PUSH_DISTANCES)
         todo_ids = {b.id for b in todo}
         ids = {b.id for b in todo if self.is_layer0(b)} if self.perception != "gt" else todo_ids
         by_id = {b.id: b for b in boxes}
@@ -247,6 +248,8 @@ class Stage1Planning:
                 if not allow_hit_ready or p.direction[0] <= 0.3 or any(r.center[0] >= target_x - 10.0 or r.center[0] > safe_ready_x for r in hit_ready):
                     continue
             ok.append((p, bool(hit_ready)))
+        if not ok and not correcting and self.perception == "model" and self.cfg.get("equipment_profile") == "basic":
+            return self.push_options(boxes, todo, allow_hit_ready=False, correcting=True)
         ok.sort(key=lambda item: (item[1], not self.push_finger_free(item[0], boxes), not self.push_root_free(item[0], boxes)))
         return [p for p, _ in ok]
 
@@ -259,14 +262,15 @@ class Stage1Planning:
         if not presorted:
             pickable.sort(key=lambda x: (-round(x[0].top), abs(x[1][0].shift)))
         margin = self.cfg.get("recovery_slot_margin_mm", 0) if self.perception == "model" else 0
-        if margin:
-            # 하류 끝에서 횡방향 오차가 생겨도 재집기할 수 있도록 여유를 우선한다.
-            for b, g in pickable:
+        for b, g in pickable:
+            if margin:
                 slot = self.free_slot(boxes, b.id, max_x=max(self.slot_xs) - margin, check_depth=True)
                 if slot is not None:
                     return b, g, slot
-        choice = next(((b, g, s) for b, g in pickable if (s := self.free_slot(boxes, b.id, check_depth=self.perception != "gt")) is not None), None)
-        return choice
+            slot = self.free_slot(boxes, b.id, check_depth=self.perception != "gt")
+            if slot is not None:
+                return b, g, slot
+        return None
 
     def observe(self, depth, masks):
         """검출 순서와 무관하게 기하를 추정한다. 정답 매칭 이전에 모든 후보를 확정한다."""
@@ -333,6 +337,8 @@ class Tracks:
         for i, center in enumerate(centers):
             for name, pos in self.positions.items():
                 # 명령이 실패해 제자리인 경우도 고려한다. 같은 거리라면 명령 위치를 우선한다.
+                if name == self.placed and types is not None and self.types.get(name) != types[i]:
+                    continue
                 refs = (pos, self.previous[name]) if name in self.previous else (pos,)
                 for fallback, ref in enumerate(refs):
                     diff = np.asarray(center) - ref
@@ -348,12 +354,14 @@ class Tracks:
         # 정상 대응을 우선하고, 놓기 직후 유일하게 남은 근거리 후보만 복구한다.
         remaining = set(self.positions) - used
         unmatched = set(range(len(centers))) - assigned.keys()
-        if remaining == {self.placed} and len(unmatched) == 1:
-            i = next(iter(unmatched))
-            dx, dy, dz = np.asarray(centers[i]) - self.positions[self.placed]
-            same_type = types is not None and self.types.get(self.placed) == types[i]
-            if same_type and abs(dx) <= 15 and abs(dy) <= 50 and abs(dz) <= 10:
-                assigned[i] = self.placed
+        if remaining == {self.placed} and types is not None:
+            matches = []
+            for i in unmatched:
+                dx, dy, dz = np.asarray(centers[i]) - self.positions[self.placed]
+                if self.types.get(self.placed) == types[i] and abs(dx) <= 20 and abs(dy) <= 50 and abs(dz) <= 10:
+                    matches.append(i)
+            if len(matches) == 1:
+                assigned[matches[0]] = self.placed
         self.placed = None
         names = []
         for i in range(len(centers)):

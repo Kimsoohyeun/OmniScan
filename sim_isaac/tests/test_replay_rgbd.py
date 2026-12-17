@@ -136,10 +136,26 @@ class ReplayTest(unittest.TestCase):
         planner._perc_depth = None
         _, _, slot = planner.choose_slot([b], [(b, [])], presorted=True)
         self.assertEqual(slot, max(planner.slot_xs) - 30)
-        with patch.object(planner, "arm1_grasps", return_value=[]):
+        from types import SimpleNamespace
+        import stage1_plan
+        # 일반 후보가 있어도 대상 필터를 통과하지 못하면 중앙 밀기를 검토한다.
+        original = stage1_plan.pushes
+        def candidates(*args):
+            if args[-1] == stage1_plan.LINE_PUSH_DISTANCES:
+                return [SimpleNamespace(box_id="ready", direction=np.array([1., 0.]))]
+            return original(*args)
+        with patch.object(planner, "arm1_grasps", return_value=[]), patch("stage1_plan.pushes", candidates):
             cmd, _ = next(planner.basic_choices([b], [b]))
         self.assertEqual(cmd["action"], "push")
         self.assertGreater(cmd["direction"][1], 0)
+
+    def test_recovery_margin_preserves_priority(self):
+        from types import SimpleNamespace
+        planner = Replay(build_config("basic", "pair"), Reachable())
+        choices = [(SimpleNamespace(id=name), []) for name in ("upper", "lower")]
+        with patch.object(planner, "free_slot", side_effect=[None, 90, 60]):
+            box, _, slot = planner.choose_slot([], choices, presorted=True)
+        self.assertEqual((box.id, slot), ("upper", 90))
 
     def test_retry_preserves_upper_id_when_lower_box_appears(self):
         from types import SimpleNamespace
