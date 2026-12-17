@@ -49,7 +49,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from arms import add_arm, ensure_usd
 from config import load_config
-from incline import geometry
+from incline import belt_center, desk_z, geometry
 from box_model import Content, box_mass_properties, box_mesh, content_inertia, make_atlas, sample_content
 from so101 import GRIP_DEPTH, So101, finger_spec, wrist_camera_mount
 
@@ -354,13 +354,13 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
     z0, box_h = cfg["plane_height"], cfg["box"]["size"][2]
     gray, dark, blue = (0.75, 0.75, 0.73), (0.12, 0.12, 0.13), (0.25, 0.4, 0.6)
     angle = s.slope["downhill_deg"]
-    desk_x = cfg["belt"].get("center_x", 0) if angle else 120
+    desk_x = 120
     desk = s.block("/World/Desk", (desk_x, 0, -10), (1200, 900, 20), gray)
     if angle:
         api = UsdGeom.XformCommonAPI(desk)
         api.SetRotate((0, -angle, 0))
         gx, _, gz = s.slope["gravity"]
-        api.SetTranslate(mm(desk_x + 10 * gx, 0, 10 * gz))
+        api.SetTranslate(mm(desk_x + 10 * gx, 0, desk_z(cfg, desk_x) + 10 * gz))
 
     if cfg.get("tray"):
         tw, td = cfg["tray"]["size"]
@@ -373,7 +373,7 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
             s.block(f"/World/Tray/wall{i}", (x, y, z0 + wh / 2), (sx, sy, wh), blue)
 
     belt = cfg["belt"]
-    belt_x = belt.get("center_x", belt.get("start_x", 0) + belt["length"] / 2)
+    belt_x = belt_center(belt)
     thickness = s.slope["thickness_mm"]
     cube = s.block("/World/Belt", (belt_x, 0, z0 - thickness / 2), (belt["length"], belt["width"], thickness), dark)
     if "friction_scale" in belt:
@@ -496,7 +496,8 @@ def line_cameras(s: Scene, cfg: dict, links: dict) -> dict[str, tuple[str, list]
     cams["overview"] = (s.camera("overview", eye, target, 50, (1280, 720)), [1280, 720])
     if s.slope["downhill_deg"]:
         up = tuple(-v for v in s.slope["gravity"])
-        cams["belt_side"] = (s.camera("belt_side", (0, -900, z0), (0, 0, z0), 34, (1280, 480), up), [1280, 480])
+        x = belt_center(cfg["belt"])
+        cams["belt_side"] = (s.camera("belt_side", (x, -900, z0), (x, 0, z0), 34, (1280, 480), up), [1280, 480])
     for name, m in cfg.get("movie_views", {}).items():
         eye, target = np.array(m["eye"], float) + [0, 0, z0], np.array(m["target"], float) + [0, 0, z0]
         cams[f"movie_{name}"] = (s.camera(f"movie_{name}", eye, target, m["hfov"], (1280, 720)), [1280, 720])

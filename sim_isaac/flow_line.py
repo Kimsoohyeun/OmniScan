@@ -67,6 +67,7 @@ import flow  # noqa: E402  (Isaac Sim을 띄운다)
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 import perception as perc  # noqa: E402
+from incline import resting_z  # noqa: E402
 from stage1_feedback import landed_on_belt, lifted_body  # noqa: E402
 from stage1_plan import Stage1Planning, Tracks, x_span, LINE_GAP, LINE_GAP_TIGHT, LINE_GAP_OK, YAW_OK, SLOT_MIN_X, PILE_MAX_TILT  # noqa: E402
 from arms import Unreachable, park_q  # noqa: E402
@@ -279,7 +280,8 @@ class LineCell(flow.Cell):
     def parking(self, k: int) -> tuple[float, float, float]:
         # parking_yaw=90이라 긴 박스(150mm)가 y로 150mm를 차지한다. 기본 75mm 줄 간격에서는 ref1·ref5s와 ref7·ref1e가 겹쳐
         # 시작 직후 PhysX가 ref5s를 뒤집기 받침으로 튕겨 냈다. 7열(x 55mm)·줄 간격 170mm로 띄워 겹치지 않게 한다
-        return (360 + 55 * (k % 7), -365 + 170 * (k // 7), self.size[2] / 2 + 1)
+        x = 360 + 55 * (k % 7)
+        return (x, -365 + 170 * (k // 7), resting_z(self.cfg, x, self.size[2]))
 
     def extra_boxes(self, cfg: dict, known, new) -> list[tuple[str, int, str]]:
         if cfg.get("equipment_profile") == "basic":
@@ -306,7 +308,8 @@ class LineCell(flow.Cell):
 
     def put_away(self, name: str) -> None:
         n = self.done_count
-        self.teleport(name, (300 + 70 * (n % 6), 330 + 60 * (n // 6), self.size[2] / 2 + 1), math.pi / 2)  # 책상 끝(x 720) 안에 여섯 개씩
+        x = 300 + 70 * (n % 6)
+        self.teleport(name, (x, 330 + 60 * (n // 6), resting_z(self.cfg, x, self.meta[name]["size"][2])), math.pi / 2)  # 책상 끝(x 720) 안에 여섯 개씩
         self.done_count += 1
 
     def pile(self) -> list[Box]:
