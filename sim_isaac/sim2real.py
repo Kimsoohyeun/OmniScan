@@ -83,6 +83,8 @@ def prepare(root: Path, cfg: dict, case: str, perception: str, weights: Path | N
     run = Path(tempfile.mkdtemp(dir=folder, prefix=perception + "-")).resolve()
     (run / "workcell.yaml").write_text(yaml.safe_dump(cfg, sort_keys=False, allow_unicode=True), encoding="utf-8")
     scene = {k: cfg[k] for k in ("pile", "pile_zone_xy", "box", "box_types", "content", "belt")}
+    if "test_offset_y" in cfg:
+        scene["test_offset_y"] = cfg["test_offset_y"]
     weights_hash = digest(weights) if weights else None
     manifest = {
         "profile": profile, "case": case, "perception": perception, "pusher": bool(cfg["arm1"].get("pusher")),
@@ -128,6 +130,8 @@ def write_sheet(run: Path) -> None:
         summary = json.loads(summary_path.read_text(encoding="utf-8"))
         events = [json.loads(line) for line in (run / "flow/log.jsonl").read_text(encoding="utf-8").splitlines()]
         validate_end(events, summary["stats"])
+        if "test_offset_y" in cfg and [e.get("offset") for e in events if e["kind"] == "시험"] != [cfg["test_offset_y"]]:
+            raise ValueError("첫 놓기 횡변위 시험 누락 또는 중복")
         if meta["config_sha256"] != fingerprint(cfg) or summary["stats"]["perception"] != meta["perception"]:
             raise ValueError("실행 설정 또는 인지 방식 불일치")
         if summary["stats"]["input_boxes"] != len(cfg["pile"]) or summary["stats"]["stage1_only"] != meta["stage1_only"]:
@@ -176,6 +180,8 @@ def main() -> int:
     parser.add_argument("--perception", choices=("gt", "mask", "model"), default="gt")
     parser.add_argument("--weights", type=Path, help="분할 가중치 (기본 out/seg/model_v2.pt)")
     parser.add_argument("--downhill-deg", type=float, default=0.0, help="진행 방향 내리막은 양수, 오르막은 음수")
+    parser.add_argument("--test-offset-y", type=int, choices=(-40, 40),
+                        help="basic pair 모델 시험 전용. 첫 놓기 후 y 변위(mm) 주입")
     parser.add_argument("--prepare-only", action="store_true", help="Isaac을 켜지 않고 설정과 비교표 작성")
     args = parser.parse_args()
     if args.weights and args.perception != "model":
@@ -193,6 +199,11 @@ def main() -> int:
     except (ValueError, TypeError, KeyError, OSError, yaml.YAMLError) as e:
         parser.error(str(e))
     case = "replay" if args.pile_from else args.case
+    if args.test_offset_y:
+        if (args.profile, case, args.perception, args.with_pusher) != ("basic", "pair", "model", True):
+            parser.error("횡변위 시험은 basic --case pair --perception model --with-pusher 전용입니다.")
+        cfg["test_offset_y"] = args.test_offset_y
+        case = f"pair-offset-{args.test_offset_y:+d}"
     run = prepare(HERE / "out/sim2real", cfg, case, args.perception, weights)
     print(f"실행 폴더 {run}", flush=True)
     if args.perception == "gt":

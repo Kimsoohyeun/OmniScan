@@ -1931,6 +1931,15 @@ class LineFlow(Stage1Planning, flow.Flow):
                 arm.park()
                 self.box_pick_fails[b.id] = self.box_pick_fails.get(b.id, 0) + 1
                 return "picked"
+        # 재관측 회귀 시험 전용. 이 값은 계획기와 추적기에 전달하지 않는다.
+        offset = self.cfg.get("test_offset_y")
+        if self.sensor_plan and offset in (-40, 40) and not getattr(self, "_offset_applied", False):
+            actual = self.cell.box(b.id)
+            if b.id in self.cell.track_bodies and actual.bottom >= self.z0 - 5:
+                self.cell.teleport_pose(self.cell.track_bodies[b.id], actual.center + [0, offset, 0], actual.rot)
+                self.cell.wait(0.5)
+                self._offset_applied = True
+                log("시험", "첫 놓기 후 횡변위 주입", offset=offset)
         now = self.cell.box(b.id)
         if not self._placed_on_belt(b.id, now):
             return "picked"
