@@ -19,6 +19,7 @@ from .scene import BELT_JOINT, BELT_MARKS, LAYOUT_CONVEYOR, LAYOUT_TRAY, PARKING
 
 
 _SOLO_GROUP = 5  # 박스 하나만 그릴 때 잠깐 쓰는 geom 그룹
+HIDDEN_GROUP = 4  # 그리지 않는 geom 그룹(파손이 없는 박스의 파손 자국을 여기에 둔다)
 
 
 class SimArm(RobotArm):
@@ -209,12 +210,15 @@ class SimWorld:
         self.box_body = {i: model.body(n).id for i, n in self.info.box_body.items()}
         self.box_geom = {i: model.geom(n).id for i, n in self.info.box_geom.items()}
         self.barcode_geom = {i: model.geom(n).id for i, n in self.info.barcode_geom.items()}
+        self.damage_geom = {i: model.geom(n).id for i, n in self.info.damage_geom.items()}  # 파손 자국(있는 박스만)
         self.box_qadr = {i: int(model.jnt_qposadr[model.body_jntadr[b]]) for i, b in self.box_body.items()}
         self.box_dadr = {i: int(model.jnt_dofadr[model.body_jntadr[b]]) for i, b in self.box_body.items()}
         self.geom_to_box = np.full(model.ngeom, -1, dtype=int)
         for box_id in self.box_ids:
             self.geom_to_box[self.box_geom[box_id]] = box_id
             self.geom_to_box[self.barcode_geom[box_id]] = box_id
+            if box_id in self.damage_geom:
+                self.geom_to_box[self.damage_geom[box_id]] = box_id
         self.removed: set[int] = set()
         self.arms = {name: SimArm(self, name) for name in arm_names(cfg)}
         # 박스가 "아직 처리 대상"인 곳. 벨트 구조는 벨트 윗면, 트레이 구조는 트레이 안쪽과 벨트 윗면이다.
@@ -394,6 +398,8 @@ class SimWorld:
     def render_solo_geom_ids(self, camera: str, box_id: int) -> np.ndarray:
         """그 박스만 있을 때 픽셀마다 보이는 geom의 id. 가려짐 비율의 분모를 구하는 데 쓴다."""
         geoms = [self.box_geom[box_id], self.barcode_geom[box_id]]
+        if box_id in self.damage_geom and self.model.geom_group[self.damage_geom[box_id]] != HIDDEN_GROUP:
+            geoms.append(self.damage_geom[box_id])
         saved = self.model.geom_group[geoms].copy()
         self.model.geom_group[geoms] = _SOLO_GROUP
         try:
