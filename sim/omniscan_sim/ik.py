@@ -217,6 +217,80 @@ class ArmKinematics:
         success = pos_err < pos_tol and tilt < rot_tol and yaw_err < rot_tol
         return IKResult(q.copy(), bool(success), pos_err, tilt, float(yaw_err), iteration)
 
+    def solve_tilted(
+        self,
+        target_pos: np.ndarray,
+        tilt: float,
+        roll: float = 0.0,
+        q_init: np.ndarray | None = None,
+        *,
+        pos_tol: float = 5e-4,
+        rot_tol: float = math.radians(1.0),
+        max_iter: int = 200,
+        damping: float = 0.03,
+        rot_weight: float = 0.15,
+    ) -> IKResult:
+        """그리퍼 끝을 `target_pos`에 두고 도구 축을 수직에서 `tilt`(rad)만큼 바깥쪽으로 기울인 관절각을 찾는다.
+
+        5자유도 팔은 도구 축을 팔이 뻗은 수직 평면 안에서만 기울일 수 있다. 그래서 기울이는 방향은 따로 받지 않는다.
+        양의 `tilt`는 그리퍼 끝이 손목보다 어깨에서 먼 쪽으로 나가는 방향이다(든 박스의 윗면이 팔 쪽으로 눕는다).
+        `roll`은 도구 축 둘레의 회전이다. 0이면 집는 방향(고정 손가락에서 움직이는 손가락 쪽)이 그 평면 안에서
+        바깥·위쪽을 향한다(고정 손가락이 팔 쪽, 아래에 온다). pi면 반대다. +pi/2면 집는 방향이 평면과 직각이고
+        바깥쪽을 볼 때 왼쪽(위에서 보아 바깥 방향을 반시계로 90° 돌린 쪽)을 향한다. 기울이지 않았을 때(`tilt`=0)는
+        위에서 내려 집는 자세이고, 집는 방향의 방향각이 "바깥 방향의 방향각 + `roll`"이다.
+        결과의 `tilt_error`는 도구 축이 목표 방향에서 벗어난 각, `yaw_error`는 집는 방향이 벗어난 각이다.
+        """
+        target = np.asarray(target_pos, dtype=float)
+        lift = self.model.joint("shoulder_lift").id
+        best: IKResult | None = None
+        best_cost = math.inf
+        for seed in self._seeds(target, q_init):
+            q = np.clip(seed, self.lower, self.upper)
+            pos_err = axis_err = jaw_err = math.inf
+            iteration = 0
+            for iteration in range(1, max_iter + 1):
+                self._set_q(q)
+                pos = self.data.site_xpos[self.site_id]
+                rot = self.data.site_xmat[self.site_id].reshape(3, 3)
+                jacp, jacr = self.jacobian()
+                normal = self.data.xaxis[lift].copy()  # 팔이 뻗은 평면의 법선(수평)
+                normal[2] = 0.0
+                normal /= np.linalg.norm(normal)
+                out = np.cross(normal, -DOWN)  # 그 평면 안의 수평 방향
+                if out[:2] @ (pos[:2] - self.pan_origin) < 0.0:
+                    out, normal = -out, -normal
+                tool_des = math.sin(tilt) * out + math.cos(tilt) * DOWN
+                up_out = math.cos(tilt) * out - math.sin(tilt) * DOWN  # 도구 축과 직각이고 평면 안에 있다
+                z_des = math.cos(roll) * up_out + math.sin(roll) * normal
+                desired = np.column_stack([tool_des, np.cross(z_des, tool_des), z_des])
+                e_pos = target - pos
+                e_rot = 0.5 * sum(np.cross(rot[:, i], desired[:, i]) for i in range(3))
+                pos_err = float(np.linalg.norm(e_pos))
+                axis_err = float(math.acos(float(np.clip(rot[:, 0] @ tool_des, -1.0, 1.0))))
+                jaw_err = float(math.acos(float(np.clip(rot[:, 2] @ z_des, -1.0, 1.0))))
+                if pos_err < pos_tol and axis_err < rot_tol and jaw_err < rot_tol:
+                    break
+                jac = np.vstack([jacp, rot_weight * jacr])
+                err = np.concatenate([e_pos, rot_weight * e_rot])
+                dq = jac.T @ np.linalg.solve(jac @ jac.T + damping**2 * np.eye(6), err)
+                step = float(np.abs(dq).max())
+                if step > 0.3:
+                    dq *= 0.3 / step
+                q = np.clip(q + dq, self.lower, self.upper)
+            success = pos_err < pos_tol and axis_err < rot_tol and jaw_err < rot_tol
+            result = IKResult(q.copy(), bool(success), pos_err, axis_err, jaw_err, iteration)
+            if success:
+                ref = seed if q_init is None else np.asarray(q_init, dtype=float)
+                cost = float(np.abs(result.q - ref).max())
+            else:
+                cost = 1e3 + pos_err * 1e3 + axis_err + jaw_err
+            if cost < best_cost:
+                best, best_cost = result, cost
+            if best is not None and best.success and q_init is not None:
+                break
+        assert best is not None
+        return best
+
     # ---- 그리퍼 ----
     def _jaw_tip_point(self) -> tuple[int, np.ndarray]:
         """움직이는 손가락 끝 안쪽의 한 점(손가락 몸체 좌표). 닫은 자세의 메시에서 찾는다."""
@@ -338,3 +412,6 @@ class ArmMount:
 
     def yaw_to_base(self, yaw: float) -> float:
         return wrap_angle(yaw - self.yaw)
+
+    def yaw_to_world(self, yaw: float) -> float:
+        return wrap_angle(yaw + self.yaw)

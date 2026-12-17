@@ -80,6 +80,9 @@ class BoxSpec:
     quat: tuple[float, float, float, float]  # (w, x, y, z)
     barcode_face: str = "top"
     rgba: tuple[float, float, float, float] = (0.72, 0.55, 0.36, 1.0)
+    damage_face: str | None = None  # 파손 자국을 그릴 면(BARCODE_AXES의 이름). None이면 자국을 만들지 않는다
+    product: int | None = None  # 상품 번호. 주면 그 상품의 무늬를 입힌다(conveyor.products). None이면 rgba 한 색이다
+    damage_corner: tuple[int, int] = (1, 1)  # 자국이 있는 모서리. 그 면의 두 변 방향 부호(+1 또는 -1)
 
     @property
     def name(self) -> str:
@@ -94,6 +97,7 @@ class SceneInfo:
     box_body: dict[int, str] = field(default_factory=dict)
     box_geom: dict[int, str] = field(default_factory=dict)
     barcode_geom: dict[int, str] = field(default_factory=dict)
+    damage_geom: dict[int, str] = field(default_factory=dict)  # 파손 자국이 있는 박스만
     arm_prefix: dict[str, str] = field(default_factory=dict)
     camera: str = "top"
 
@@ -495,8 +499,9 @@ def build_model(cfg: Config, boxes: list[BoxSpec]) -> tuple[mujoco.MjModel, Scen
         rgba=[0.16, 0.17, 0.19, 1],
         **({"mass": 200.0} if moving else {}),  # 박스의 마찰력으로는 속도가 바뀌지 않을 만큼 무겁게
     )
-    body.add_light(pos=[0.0, 0.0, 1.5], diffuse=[0.8, 0.8, 0.8])
-    body.add_light(pos=[0.4, -0.4, 1.2], diffuse=[0.3, 0.3, 0.3])
+    shadows = bool((cfg.get("lighting") or {}).get("shadows", True))  # 끄면 그림자가 지지 않는다(확산 조명의 흉내)
+    body.add_light(pos=[0.0, 0.0, 1.5], diffuse=[0.8, 0.8, 0.8], castshadow=shadows)
+    body.add_light(pos=[0.4, -0.4, 1.2], diffuse=[0.3, 0.3, 0.3], castshadow=shadows)
 
     # 표시만 하는 구역들 (충돌 없음)
     def marker(name, x_range, y_range, rgba):
@@ -574,6 +579,10 @@ def build_model(cfg: Config, boxes: list[BoxSpec]) -> tuple[mujoco.MjModel, Scen
         world.attach(_prepare_arm(cfg, arm, frames), prefix=prefix, frame=frame)
         info.arm_prefix[arm] = prefix
 
+    catalog = product_catalog(cfg)
+    for product in catalog.values():
+        _add_product_skin(world, product)
+
     # 박스. 바코드 면은 색이 다른 얇은 판으로 표시한다(충돌 없음).
     box_friction = [float(cfg.boxes.friction), 0.005, 0.0001]
     coverage = float(cfg.boxes.barcode_coverage)
@@ -582,7 +591,8 @@ def build_model(cfg: Config, boxes: list[BoxSpec]) -> tuple[mujoco.MjModel, Scen
         box_body.add_freejoint(name=f"{box.name}_joint")
         half = np.array(box.size) / 2.0
         box_body.add_geom(
-            name=f"{box.name}_geom", type=box_type, size=half, mass=box.mass, friction=box_friction, rgba=list(box.rgba)
+            name=f"{box.name}_geom", type=box_type, size=half, mass=box.mass, friction=box_friction,
+            **({"rgba": list(box.rgba)} if box.product is None else {"rgba": [1, 1, 1, 1], "material": product_skin(box.product)}),
         )
         normal = np.array(BARCODE_AXES[box.barcode_face])
         axis = int(np.argmax(np.abs(normal)))
@@ -601,6 +611,21 @@ def build_model(cfg: Config, boxes: list[BoxSpec]) -> tuple[mujoco.MjModel, Scen
         info.box_body[box.id] = box.name
         info.box_geom[box.id] = f"{box.name}_geom"
         info.barcode_geom[box.id] = f"{box.name}_barcode"
+        if box.damage_face is not None:
+            # 파손 자국: 그 면의 한 모서리에 있는 어두운 판(충돌 없음). 바코드 판(가운데 60%)과 겹치지 않는 크기로 둔다.
+            d_normal = np.array(BARCODE_AXES[box.damage_face])
+            d_axis = int(np.argmax(np.abs(d_normal)))
+            mark = float(((cfg.get("conveyor") or {}).get("defect") or {}).get("mark") or 0.2)
+            mark_half = half * mark
+            mark_half[d_axis] = 0.0003
+            mark_pos = d_normal * (half[d_axis] + 0.0004)
+            for sign, in_face in zip(box.damage_corner, [a for a in range(3) if a != d_axis]):
+                mark_pos[in_face] = float(sign) * (half[in_face] - mark_half[in_face])
+            box_body.add_geom(
+                name=f"{box.name}_damage", type=box_type, pos=mark_pos, size=mark_half,
+                contype=0, conaffinity=0, mass=0.0, rgba=[0.32, 0.05, 0.05, 1],
+            )
+            info.damage_geom[box.id] = f"{box.name}_damage"
 
     model = world.compile()
     return model, info
@@ -639,6 +664,53 @@ def _add_pile_tray(cfg: Config, body, table_z: float, friction: float) -> None:
             friction=[float(tray.wall_friction), 0.005, 0.0001],
             rgba=[0.45, 0.47, 0.52, 1],
         )
+
+
+def product_catalog(cfg: Config) -> dict[int, Config]:
+    """상품 번호 → 상품의 설정(type, db, base, accent, bands). 상품을 따지지 않는 설정이면 비어 있다."""
+    products = (cfg.get("conveyor") or {}).get("products") or {}
+    return {int(item["id"]): Config(item) for item in products.get("catalog") or []} if products.get("enabled") else {}
+
+
+def product_skin(product: int) -> str:
+    """상품의 겉모습을 담은 재질의 이름."""
+    return f"product{product}"
+
+
+def _add_product_skin(world: mujoco.MjSpec, product: Config) -> None:
+    """상품의 겉모습: 바탕색 위에 다른 색의 띠. 여섯 면에 같은 무늬가 들어간다."""
+    size = 48
+    image = np.empty((size, size, 3), dtype=np.uint8)
+    image[:, :] = (np.array(product.base, dtype=float) * 255).round().astype(np.uint8)
+    for start, stop in product.bands:  # 면의 한 변을 0~1로 본 띠의 자리
+        image[int(round(start * size)) : int(round(stop * size)), :] = (np.array(product.accent, dtype=float) * 255).round().astype(np.uint8)
+    name = product_skin(int(product["id"]))
+    texture = world.add_texture(name=name, type=mujoco.mjtTexture.mjTEXTURE_2D, width=size, height=size, nchannel=3)
+    texture.data = image.tobytes()
+    material = world.add_material(name=name, specular=0.0, shininess=0.0)  # 골판지처럼 광택이 없다(광택이 있으면 보는 각도에 따라 색이 바래 보여 파손 검사가 정상을 파손으로 본다)
+    material.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = name
+
+
+def flip_config(cfg: Config) -> Config | None:
+    """뒤집기 받침의 설정(`conveyor.scan.flip`). 위에서 읽히지 않는 박스를 받침에서 굴려 읽는 설정(`scan.hidden: flip`)이 아니면 None."""
+    scan = (cfg.get("conveyor") or {}).get("scan") or {}
+    if not scan.get("enabled") or str(scan.get("hidden") or "show") != "flip":
+        return None
+    return scan.get("flip") or None
+
+
+def flip_plate(cfg: Config) -> tuple[tuple[float, float], tuple[float, float], float] | None:
+    """뒤집기 받침의 (x 범위, y 범위, 경사각(rad)). 두지 않는 설정이면 None.
+
+    윗면의 높이는 벨트 쪽 가장자리(y 범위의 첫 값)에서 0이고, 먼 쪽으로 갈수록 경사각만큼 높아진다.
+    """
+    flip = flip_config(cfg)
+    plate = None if flip is None else flip.get("plate")
+    if not plate:
+        return None
+    cx, cy = float(plate.center[0]), float(plate.center[1])
+    hx, hy = float(plate.size[0]) / 2.0, float(plate.size[1]) / 2.0
+    return (cx - hx, cx + hx), (cy - hy, cy + hy), math.radians(float(plate.get("incline") or 0.0))
 
 
 def conveyor_spawn_x(cfg: Config) -> float:
@@ -720,13 +792,17 @@ def _add_conveyor_line(cfg: Config, body, table_z: float, friction: float) -> No
     # 바코드 읽기를 따지지 않는 설정에서는 둘 다 두지 않는다(전의 장면과 같다).
     scan = line.get("scan") or {}
     scan = scan if scan.get("enabled") else {}
-    for name, cam in (scan.get("station") or {}).get("cameras", {}).items():
+    # 판독 자리의 카메라는 들어 보여 읽는 설정에서만 둔다. 받침에서 굴려 읽는 설정에서는 그 자리에 뒤집기 받침이 온다.
+    flip = flip_config(cfg)
+    station = (scan.get("station") if flip is None else flip) or {}
+    for name, cam in station.get("cameras", {}).items():
         look = np.array([float(v) for v in cam.look])
         look = look / np.linalg.norm(look)
         if abs(look[2]) > 0.9:  # 위나 아래를 본다
             xyaxes = [1.0, 0.0, 0.0, 0.0, -float(np.sign(look[2])), 0.0]
-        else:  # 옆을 본다. 영상의 위쪽이 +z다
-            xyaxes = [float(look[1]), -float(look[0]), 0.0, 0.0, 0.0, 1.0]
+        else:  # 옆이나 비스듬히 본다. 영상의 오른쪽이 수평이고 위쪽이 +z에 가깝다
+            right = np.array([look[1], -look[0], 0.0]) / math.hypot(look[0], look[1])
+            xyaxes = [*(float(v) for v in right), *(float(v) for v in np.cross(right, look))]
         body.add_camera(name=scan_camera_name(name), pos=[float(v) for v in cam.position], xyaxes=xyaxes, fovy=float(cam.get("fovy") or 45.0))
         marker = np.array([float(v) for v in cam.position]) - look * 0.012
         visual(body, f"scan_marker_{name}", box_type, list(marker), [0.01, 0.01, 0.01], [0.15, 0.15, 0.18, 1])
@@ -735,6 +811,29 @@ def _add_conveyor_line(cfg: Config, body, table_z: float, friction: float) -> No
         px, py = float(pad.center[0]), float(pad.center[1])
         hx, hy = float(pad.size[0]) / 2.0, float(pad.size[1]) / 2.0
         body.add_geom(name="exception_pad", type=box_type, pos=[px, py, table_z / 2.0], size=[hx, hy, -table_z / 2.0], friction=[friction, 0.005, 0.0001], rgba=[0.5, 0.2, 0.2, 1])
+
+    # 뒤집기 받침: 벨트 건너편 가장자리에 붙은 경사판. 벨트 쪽 가장자리가 벨트 윗면과 같은 높이이고 먼 쪽이 높다.
+    # 팔이 박스를 기울여 이 위에 모서리로 세우고 놓으면 박스가 팔 쪽으로 넘어가 옆면이 위로 온다.
+    plate = flip_plate(cfg)
+    if plate is not None:
+        (px0, px1), (py0, py1), slope = plate
+        depth, thick = (py1 - py0) / math.cos(slope), 0.004
+        mid = np.array([(px0 + px1) / 2.0, (py0 + py1) / 2.0, (py1 - py0) / 2.0 * math.tan(slope)])
+        normal = np.array([0.0, -math.sin(slope), math.cos(slope)])
+        body.add_geom(
+            name="flip_plate", type=box_type, pos=list(mid - normal * thick / 2.0), size=[(px1 - px0) / 2.0, depth / 2.0, thick / 2.0],
+            quat=[math.cos(slope / 2.0), math.sin(slope / 2.0), 0.0, 0.0],
+            friction=[float(flip_config(cfg).plate.get("friction") or friction), 0.005, 0.0001], rgba=[0.2, 0.45, 0.42, 1],
+        )
+        visual(body, "flip_plate_base", box_type, [mid[0], mid[1], table_z / 2.0 - 0.003], [(px1 - px0) / 2.0, (py1 - py0) / 2.0, -table_z / 2.0 - 0.003], [0.16, 0.3, 0.29, 1])
+
+    # 불량 받침: 겉면이 파손된 박스를 두는 자리. 팔과 하류 쪽 팔레트 사이에 있고, 윗면이 벨트 윗면과 같은 높이다.
+    defect = line.get("defect") or {}
+    tray = defect.get("tray") if defect.get("enabled") else None
+    if tray:
+        px, py = float(tray.center[0]), float(tray.center[1])
+        hx, hy = float(tray.size[0]) / 2.0, float(tray.size[1]) / 2.0
+        body.add_geom(name="defect_tray", type=box_type, pos=[px, py, table_z / 2.0], size=[hx, hy, -table_z / 2.0], friction=[friction, 0.005, 0.0001], rgba=[0.45, 0.12, 0.38, 1])
 
     # 놓친 박스 수거함: 벨트 끝 아래. 탁자 위에 낮은 벽을 둘러 떨어진 박스가 흩어지지 않게 한다.
     bin_cfg = line.reject_bin
