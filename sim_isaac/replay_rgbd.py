@@ -96,6 +96,37 @@ def replay(cfg, folder, *, reverse=False, predict=None, kin=None):
     return rows
 
 
+def feedback(rows):
+    """명령 목표에서 다음 RGB-D 관측까지의 평면 잔차. 정답 좌표는 쓰지 않는다."""
+    results = []
+    for i, row in enumerate(rows):
+        cmd = row["decision"]
+        action = cmd["action"]
+        if action not in ("push", "pick"):
+            continue
+        track = cmd["track"]
+        if i + 1 == len(rows) or rows[i + 1]["frame"] != row["frame"] + 1:
+            raise ValueError(f"{row['frame']}번 동작 직후 관측 누락")
+        after = rows[i + 1]
+        if track not in after["tracks"]:
+            raise ValueError(f"{after['frame']}번 관측에서 {track} 추적 소실")
+        if action == "push":
+            start = np.asarray(row["tracks"][track][:2])
+            target = start + np.asarray(cmd["direction"]) * cmd["distance"]
+        else:
+            target = np.array([cmd["slot"], 0.0])
+        observed = np.asarray(after["tracks"][track][:2])
+        delta = observed - target
+        if not np.isfinite(delta).all():
+            raise ValueError("재관측 좌표 오류")
+        nxt = after["decision"]
+        results.append({"frame": row["frame"], "action": action, "track": track,
+                        "target_xy_mm": target.round(2).tolist(), "observed_xy_mm": observed.tolist(),
+                        "delta_xy_mm": delta.round(2).tolist(), "error_mm": round(float(np.linalg.norm(delta)), 2),
+                        "next_action": nxt["action"], "next_track": nxt.get("track")})
+    return results
+
+
 def compare(rows, log):
     events = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines()]
     validate_end(events)
@@ -108,6 +139,7 @@ def compare(rows, log):
 def main():
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("run", type=Path, help="workcell.yaml과 flow/perception/이 있는 폴더")
+    ap.add_argument("--feedback", action="store_true", help="밀기·놓기 목표 대비 다음 관측의 위치 차이를 출력")
     ap.add_argument("--reverse", action="store_true", help="프레임마다 마스크 순서를 뒤집는다")
     ap.add_argument("--check", action="store_true", help="재생이 끝난 뒤 실행 당시 판단과 대조한다")
     ap.add_argument("--weights", type=Path, help="저장 마스크 대신 RGB에서 분할을 다시 실행한다")
@@ -137,10 +169,10 @@ def main():
         else:
             predict = None
         rows = replay(cfg, args.run / "flow/perception", reverse=args.reverse, predict=predict)
-        for row in rows:
-            print(json.dumps(row, ensure_ascii=False))
         if args.check:
             compare(rows, args.run / "flow/log.jsonl")
+        for row in feedback(rows) if args.feedback else rows:
+            print(json.dumps(row, ensure_ascii=False))
     except (ValueError, OSError, KeyError) as exc:
         ap.error(str(exc))
 

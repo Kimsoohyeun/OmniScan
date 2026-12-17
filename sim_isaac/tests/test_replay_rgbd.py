@@ -10,7 +10,7 @@ from unittest.mock import patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from replay_rgbd import Replay, compare, replay
+from replay_rgbd import Replay, compare, replay, feedback
 from stage1_plan import Tracks
 from sim2real import build_config
 
@@ -36,6 +36,34 @@ class ReplayTest(unittest.TestCase):
             mask[201:279, x-20:x+20] = True
             self.depth[mask] = 560
         self.file = self.root / "step_01.npz"
+
+    def test_feedback_requires_next_observation_of_same_track(self):
+        rows = [
+            dict(frame=1, tracks={"a": [10, 0, 20]},
+                 decision=dict(action="push", track="a", direction=[-1, 0], distance=5)),
+            dict(frame=2, tracks={"a": [2, 4, 20]}, decision=dict(action="pick", track="a", slot=90)),
+            dict(frame=3, tracks={"a": [89, -1, 20]}, decision=dict(action="aligned")),
+        ]
+        push, place = feedback(rows)
+        self.assertEqual(push["error_mm"], 5)
+        self.assertEqual(place["delta_xy_mm"], [-1, -1])
+        for bad in (rows[:2], rows[:2] + [dict(rows[2], tracks={})], rows[:2] + [dict(rows[2], frame=4)]):
+            with self.assertRaises(ValueError):
+                feedback(bad)
+
+    def test_reobserve_lateral_offset(self):
+        # 같은 첫 관측 뒤 놓기 위치만 바꿔 다음 집기 좌표를 확인한다.
+        for offset in (0, 50):
+            planner = Replay(self.cfg, Reachable())
+            first = planner.step(self.depth, self.masks[:1])["decision"]
+            self.assertEqual(first["action"], "pick")
+            mask = np.zeros_like(self.masks[:1])
+            mask[0, 220+offset:260+offset, 280:360] = True
+            after = planner.step(np.where(mask[0], 560., 600.), mask)
+            decision = after["decision"]
+            self.assertEqual(decision["action"], "pick" if offset else "aligned")
+            if offset:
+                self.assertEqual(decision["point"][:2], after["tracks"][decision["track"]][:2])
 
     def test_order_and_no_ground_truth(self):
         np.savez(self.file, depth_mm=self.depth, masks=self.masks)
