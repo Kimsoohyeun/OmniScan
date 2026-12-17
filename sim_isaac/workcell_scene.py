@@ -51,7 +51,7 @@ from arms import add_arm, ensure_usd
 from config import load_config
 from incline import belt_center, desk_z, geometry
 from box_model import Content, box_mass_properties, box_mesh, content_inertia, make_atlas, sample_content
-from so101 import GRIP_DEPTH, So101, finger_spec, wrist_camera_mount
+from so101 import GRIP_DEPTH, So101, collision_boxes, finger_spec, wrist_camera_mount
 
 OUT = HERE / "out"
 PHYSICS_HZ = 480  # 240보다 박스 안에서 속 물건이 떨리는 폭이 대체로 작았다
@@ -374,8 +374,8 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
 
     belt = cfg["belt"]
     belt_x = belt_center(belt)
-    thickness = s.slope["thickness_mm"]
-    cube = s.block("/World/Belt", (belt_x, 0, z0 - thickness / 2), (belt["length"], belt["width"], thickness), dark)
+    belt_thickness = s.slope["thickness_mm"]
+    cube = s.block("/World/Belt", (belt_x, 0, z0 - belt_thickness / 2), (belt["length"], belt["width"], belt_thickness), dark)
     if "friction_scale" in belt:
         scale = float(belt["friction_scale"])
         if not math.isfinite(scale) or scale < 0:
@@ -401,6 +401,12 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
         s.block(f"/World/Riser/{name}", (back[0], back[1], height / 2), (112, 90, height), gray)
         links[name] = add_arm(s.stage, usd, f"/World/{name}", arm, s.friction, s.pad_friction, cfg[name]["park_pan"],
                               cfg[name].get("pusher"), cfg["grasp"].get("jaw_wedge"), trim=trim, thickness=thickness)
+        # 계획기에 쓰는 손가락 치수와 실제 USD 충돌체가 같은지 장면 생성 시 확인한다.
+        for part, _, size, _ in collision_boxes(*finger_spec(cfg))["gripper_link"]:
+            path = f"{links[name]['gripper_link']}/col_{part}"
+            scale = s.stage.GetPrimAtPath(path).GetAttribute("xformOp:scale").Get()
+            if scale is None or not np.allclose(np.asarray(scale) * 1000, size, atol=1e-4):
+                raise ValueError(f"{path} 충돌체 치수와 손가락 설정 불일치")
     if cfg.get("flip_plate"):  # 뒤집기 받침: 벨트와 같은 높이의 고정 판
         fp = cfg["flip_plate"]
         s.block("/World/FlipPlate", (*fp["center_xy"], z0 / 2), (*fp["size"], z0), (0.55, 0.57, 0.6))
