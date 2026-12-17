@@ -231,7 +231,7 @@ def test_stream_without_scanning_is_the_same_stream_with_every_barcode_up(cfg):
     assert not scan_enabled(plain)
     with_scan, feed_a = generate_stream(cfg, 3)
     without, feed_b = generate_stream(plain, 3)
-    assert feed_a == feed_b
+    assert [replace(item, product=None) for item in feed_a] == feed_b  # 상품은 바코드를 읽을 때만 뜻이 있다
     assert [(a.size, a.pos, a.quat, a.rgba) for a in with_scan] == [(b.size, b.pos, b.quat, b.rgba) for b in without]
     assert {barcode_toward(b.barcode_face, lies_on_side(b)) for b in without} == {"up"}
 

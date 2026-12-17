@@ -26,11 +26,13 @@ from .conveyor_pick import TrackingPicker, TrackingPusher
 from .geometry import quat_to_mat, rects_overlap, support_extent
 from .ik import angle_diff
 from .interfaces import BarcodeFace, BoxObservation, GraspMonitor, HeightMap, Observation, Perception, PlacementJudgement, PlaceTarget
-from .line_interfaces import DEFECT, EXCEPTION, Belt, FlipStation, HandScanner, LineCell, PalletSlot, PalletStation, ShowStation, Sorter
+from .line_interfaces import DEFECT, EXCEPTION, NEW_PRODUCT, Belt, FlipStation, HandScanner, LineCell, PalletSlot, PalletStation, ShowStation, Sorter
 from .perception_gt import GroundTruthPerception
 from .perception_noise import ErrorParams, NoisyPerception
-from .scene import BARCODE_AXES, BoxSpec, box_at, conveyor_spawn_x, conveyor_tunnel_x, flip_plate, scan_camera_name
+from .product_db import ProductDatabase, barcode_of
+from .scene import BARCODE_AXES, BoxSpec, box_at, conveyor_spawn_x, conveyor_tunnel_x, flip_plate, product_catalog, product_skin, scan_camera_name
 from .sim_backend import HIDDEN_GROUP, SimGraspMonitor, SimWorld
+from .sim_products import SimProductDesk, make_database
 from .sim_workcell import make_driver, shared_gripper
 
 FALL_Z = -0.012  # 박스 중심이 이보다 낮으면 벨트나 팔레트에서 떨어진 것이다
@@ -51,6 +53,7 @@ class FeedItem:
     offset: tuple[float, float] = (0.0, 0.0)  # 겹쳐 떨어질 때 아래 박스 중심에서 벗어나는 거리
     kind: str = ""  # 박스 종류의 이름(`conveyor.box_types`에서 뽑았을 때). 기록용
     defect: str = ""  # 불량의 종류: 빈 값(정상), item(겉면 파손), barcode(바코드 훼손. 읽히지 않는다)
+    product: int | None = None  # 상품 번호(정답). 상품을 따지지 않는 설정이면 None
 
 
 @dataclass(frozen=True)
@@ -103,6 +106,24 @@ def scan_enabled(cfg: Config) -> bool:
 def defect_enabled(cfg: Config) -> bool:
     """불량품(겉면 파손, 바코드 훼손)을 섞어 넣는 설정인가."""
     return bool((cfg.conveyor.get("defect") or {}).get("enabled"))
+
+
+def products_enabled(cfg: Config) -> bool:
+    """상품과 신상품을 따지는 설정인가. 바코드를 읽어야 상품을 알므로, 읽기를 따지지 않으면 뜻이 없다. 박스 종류도 정해져 있어야 한다."""
+    return bool(product_catalog(cfg)) and scan_enabled(cfg) and bool(cfg.conveyor.get("box_types"))
+
+
+def draw_product(rng: np.random.Generator, cfg: Config, size) -> int:
+    """그 크기의 상품 하나를 뽑는다. 신상품(DB에 없는 상품)이 있는 크기면 `new_share`의 확률로 신상품이다."""
+    draw, pick = float(rng.random()), float(rng.random())
+    types = cfg.conveyor.box_types
+    fits = [p for p, item in product_catalog(cfg).items() if np.allclose([float(v) for v in types[item.type].size], size, atol=1e-6)]
+    if not fits:
+        raise ValueError(f"크기 {tuple(size)}의 상품이 conveyor.products.catalog에 없다")
+    new = [p for p in fits if not product_catalog(cfg)[p].db]
+    known = [p for p in fits if p not in new]
+    group = new if new and (not known or draw < float(cfg.conveyor.products.new_share)) else known
+    return group[min(int(pick * len(group)), len(group) - 1)]
 
 
 def draw_defect(rng: np.random.Generator, cfg: Config) -> tuple[str, str, tuple[int, int]]:
@@ -186,6 +207,8 @@ def generate_stream(cfg: Config, seed: int, count: int | None = None) -> tuple[l
     face_rng = np.random.default_rng([9006, int(seed)])  # 바코드 면은 따로 뽑는다. 읽기를 켜든 끄든 나머지 흐름은 같다
     defects = defect_enabled(cfg)
     defect_rng = np.random.default_rng([9007, int(seed)])  # 불량도 따로 뽑는다. 켜든 끄든 나머지 흐름은 같다
+    products = products_enabled(cfg)
+    product_rng = np.random.default_rng([9011, int(seed)])  # 상품도 따로 뽑는다. 켜든 끄든 색을 빼면 나머지 흐름은 같다
     types = line.get("box_types")
     if types:
         names = list(types)
@@ -209,14 +232,15 @@ def generate_stream(cfg: Config, seed: int, count: int | None = None) -> tuple[l
             when += arrival.gap
         pos, quat = resting_pose(size, conveyor_spawn_x(cfg), arrival.y, arrival.yaw, on_side)
         defect, damage_face, damage_corner = draw_defect(defect_rng, cfg) if defects else ("", None, (1, 1))
+        product = draw_product(product_rng, cfg, size) if products else None
         specs.append(BoxSpec(
             id=box_id, size=size, mass=mass, pos=pos, quat=quat,
             # 읽기를 따지지 않으면 놓였을 때 위를 향하는 면에 둔다. 따지면 여섯 면 가운데 하나다.
             barcode_face=draw_barcode_face(face_rng, cfg, on_side) if scan else ("side" if on_side else "top"),
             rgba=(*arrival.color, 1.0),
-            damage_face=damage_face, damage_corner=damage_corner,
+            damage_face=damage_face, damage_corner=damage_corner, product=product,
         ))
-        feed.append(FeedItem(box_id, when, arrival.destination, arrival.on_top, arrival.offset, kind, defect))
+        feed.append(FeedItem(box_id, when, arrival.destination, arrival.on_top, arrival.offset, kind, defect, product))
     return specs, feed
 
 
@@ -255,6 +279,10 @@ class SimConveyor(Belt, Sorter):
         self.defect = defect_enabled(world.cfg)  # 불량품이 섞여 들어온다
         self.defects: dict[int, str] = {item.box_id: item.defect for item in self.feed if item.defect}  # 박스 번호 → 불량의 종류(정답)
         self.defect_found: dict[int, tuple[float, str]] = {}  # 박스 번호 → (파손을 찾은 시각, 찾은 곳: belt 또는 hand:<카메라>)
+        self.products: dict[int, int] = {item.box_id: item.product for item in self.feed if item.product is not None}  # 박스 번호 → 상품(정답)
+        self.registers = False  # 신상품을 등록할 수 있는 라인인가. `make_line`이 정한다(평가에만 쓴다)
+        self.database: ProductDatabase | None = None  # 상품 DB. `make_line`이 넣는다. 없으면 읽힌 바코드는 모두 아는 상품이다
+        self._product_rng = np.random.default_rng([9012, int(endless_seed)]) if self.endless and products_enabled(world.cfg) else None
         self._defect_rng = np.random.default_rng([9008, int(endless_seed)]) if self.endless and self.defect else None
         self._off_since: dict[int, float] = {}
         plate = flip_plate(world.cfg)  # 뒤집기 받침. 이 위의 박스는 팔이 굴리는 중이다
@@ -289,6 +317,8 @@ class SimConveyor(Belt, Sorter):
             return DEFECT  # 겉면의 파손이 보였다. 바코드를 읽었든 아니든 불량 받침으로 간다
         if self.scan and box_id not in self.read_at:
             return None  # 아직 바코드를 읽지 못했다
+        if self.database is not None and box_id in self.products and not self.database.knows(barcode_of(self.products[box_id])):
+            return NEW_PRODUCT  # 읽은 바코드가 DB에 없다. 등록해야 목적지를 안다
         return self.destinations.get(box_id)
 
     def mark_defect(self, box_id: int, where: str) -> None:
@@ -297,9 +327,19 @@ class SimConveyor(Belt, Sorter):
             self.defect_found[box_id] = (self.now(), where)
 
     def expected(self, box_id: int) -> str | None:
-        """그 박스가 가야 할 곳(정답. 평가에만 쓴다): 겉면 파손은 불량 받침, 바코드 훼손은 예외 받침, 나머지는 목적지 팔레트."""
+        """그 박스가 가야 할 곳(정답. 평가에만 쓴다): 겉면 파손은 불량 받침, 바코드 훼손은 예외 받침, 나머지는 목적지 팔레트.
+
+        신상품을 등록할 수 없는 라인에서는 신상품도 예외 받침이 맞다.
+        """
         kind = self.defects.get(box_id, "")
-        return DEFECT if kind == "item" else EXCEPTION if kind == "barcode" else self.destinations.get(box_id)
+        if kind:
+            return DEFECT if kind == "item" else EXCEPTION
+        return EXCEPTION if self.is_new(box_id) and not self.registers else self.destinations.get(box_id)
+
+    def is_new(self, box_id: int) -> bool:
+        """처음에 DB에 없던 상품인가(정답)."""
+        product = self.products.get(box_id)
+        return product is not None and not product_catalog(self.world.cfg)[product].db
 
     def mark_read(self, box_id: int, where: str) -> None:
         """그 박스의 바코드가 읽혔다고 적는다. 모르는 번호(잘못 찾은 것)는 무시한다. 훼손된 바코드는 읽히지 않는다."""
@@ -475,7 +515,11 @@ class SimConveyor(Belt, Sorter):
         serial, self._serial = self._serial, self._serial + 1
         self.body_of[serial], self.serial_of[body] = body, serial
         self.destinations[serial] = arrival.destination
-        world.model.geom_rgba[world.box_geom[body], :3] = arrival.color
+        if self._product_rng is not None:
+            self.products[serial] = draw_product(self._product_rng, world.cfg, world.specs[body].size)
+            world.model.geom_matid[world.box_geom[body]] = world.model.material(product_skin(self.products[serial])).id
+        else:
+            world.model.geom_rgba[world.box_geom[body], :3] = arrival.color
         defect = draw_defect(self._defect_rng, world.cfg)[0] if self._defect_rng is not None else ""
         if defect:
             self.defects[serial] = defect
@@ -814,11 +858,18 @@ def make_line(world: SimWorld, feed: list[FeedItem], endless_seed: int | None = 
                 yaws=tuple(math.radians(float(v)) for v in station_cfg.yaws),
                 dwell=float(station_cfg.dwell),
             )
+    desk = None
+    if products_enabled(world.cfg):
+        conveyor.database = make_database(world.cfg)
+        conveyor.registers = (scanner is not None or flip is not None) and bool(world.cfg.conveyor.products.register)
+        reader = scanner if scanner is not None else flip.scanner if flip is not None else None
+        cameras = tuple(reader.cameras) if reader is not None else ()
+        desk = SimProductDesk(world, conveyor, conveyor.database, cameras, int(world.cfg.conveyor.products.min_photos))
     driver = make_driver(world, "arm1")  # 한 팔이 밀기와 집기를 모두 한다. 구동기를 함께 쓴다
     picker = (FlippingPicker if flip is not None else TrackingPicker)(driver, world.clock, world.cfg, monitor, shared_gripper())
     pusher = TrackingPusher(driver, world.clock, world.cfg)
     cell = LineCell(
         clock=world.clock, perception=perception, belt=conveyor, sorter=conveyor, pallets=pallets, picker=picker, pusher=pusher,
-        scanner=scanner, station=station, flip=flip, flipper=picker if flip is not None else None,
+        scanner=scanner, station=station, flip=flip, flipper=picker if flip is not None else None, products=desk,
     )
     return cell, conveyor, pallets

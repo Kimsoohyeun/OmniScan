@@ -15,6 +15,8 @@
 바코드를 읽어야 목적지를 안다(`Sorter.destination`). 벨트 위에서 바코드가 위로 보이는 박스는 상단 카메라가 읽는다.
 위에서 읽히지 않는 박스(바코드가 옆이나 아래를 향한다)는 집어서 판독 자리의 카메라에 들어 보이고, 읽힌 목적지에 놓는다.
 판독 자리 대신 뒤집기 받침이 있으면(`LineCell.flip`), 받침으로 가져가며 읽고, 안 읽히면 받침에 놓고 굴려서 받침 카메라로 읽는다.
+상품 DB가 있으면(`LineCell.products`), DB에 없는 바코드의 박스(신상품)는 판독 자리나 받침에서 여러 면을 찍어 등록하고,
+등록된 목적지에 놓는다. 등록하지 못하면 예외 받침에 놓는다. 바코드를 못 읽은 박스는 외관으로 어느 상품인지 알아봐 적어 둔다.
 집고 놓는 사이에는 대기 자세로 돌아가지 않는다. 놓은 자리에서 바로 다음 박스로 가고, 할 일이 없을 때만 대기 자세로 간다.
 끝내 읽히지 않으면 예외 받침에 놓는다. 다른 박스에 덮여 바코드가 가려진 박스는 위의 박스를 치운 뒤에 읽힌다.
 
@@ -31,7 +33,7 @@ from typing import Callable
 
 from .config import Config
 from .interfaces import BarcodeFace, BoxObservation, Observation, SkillResult
-from .line_interfaces import DEFECT, EXCEPTION, LineCell
+from .line_interfaces import DEFECT, EXCEPTION, NEW_PRODUCT, LineCell
 from .push_policy import PushPolicy
 
 STUCK_REASONS = ("blocked", "tilted")  # 밀어서 나아질 수 있는 "집을 수 없는" 이유
@@ -63,6 +65,7 @@ class LineParams:
     track_memory: float = 0.0  # 보이지 않게 된 박스를 이 시간(초)까지는 벨트가 실어 간 자리에 있다고 본다. 0이면 기억하지 않는다
     inspect_all: bool = False  # 목적지를 아는 박스도 판독 자리에 들어 보여 모든 면의 파손을 본다(판독 자리가 있을 때)
     unreadable_wait: float = 2.0  # 바코드가 위로 보이는데 이 시간(초) 넘게 읽히지 않으면 훼손으로 보고 예외 받침에 놓는다
+    register_new: bool = True  # 신상품을 찍어 등록한다. 거짓이면 등록하지 않고 예외 받침에 놓는다(상품 DB가 있을 때)
     flip_max_rolls: int = 2  # 뒤집기 받침에서 박스 하나를 굴리는 횟수의 상한
     flip_settle: float = 0.1  # 놓거나 굴린 뒤 받침을 보기까지 기다리는 시간(초)
     flip_belt_ratio: float | None = None  # 받침에서 굴리는 동안의 벨트 속도 비율. None이면 slow_ratio와 같다
@@ -87,6 +90,7 @@ class LineParams:
             track_memory=float(task.get("track_memory") or 0.0),
             inspect_all=str((cfg.conveyor.get("defect") or {}).get("inspect") or "seen") == "all" and bool((cfg.conveyor.get("defect") or {}).get("enabled")),
             unreadable_wait=float(task.get("unreadable_wait") or 2.0),
+            register_new=bool((cfg.conveyor.get("products") or {}).get("register", True)),
             flip_max_rolls=int(flip.get("max_rolls") or 2),
             flip_settle=float(flip.get("settle") or 0.1),
             flip_belt_ratio=None if flip.get("belt_ratio") is None else float(flip["belt_ratio"]),
@@ -106,9 +110,13 @@ class LineRecord:
     position_error: float | None = None
     yaw_error: float | None = None
     read_by: str = ""  # 바코드를 읽은 곳: belt(벨트 위 상단 카메라), hand(집어서 들어 보임), plate(뒤집기 받침에서 굴린 뒤), 읽지 못했으면 빈 값. 읽기를 따지지 않으면 빈 값
-    show_detail: str = ""  # 들어 보였을 때 읽힌 자세(`read:<번호>`, `read:regrasp:<번호>`), 받침에서 읽혔을 때 `flip:<굴린 횟수>`, 못 읽었으면 `unread`, `unreadable`, `cannot_flip`
+    show_detail: str = ""  # 들어 보였을 때 읽힌 자세(`read:<번호>`, `read:regrasp:<번호>`), 받침에서 읽혔을 때 `flip:<굴린 횟수>`, 못 읽었으면 `unread`, `unreadable`, `cannot_flip`. 등록하지 않은 신상품은 `new_product`
     shown: bool = False  # 판독 자리에 들어 보였다(읽으려고, 또는 모든 면의 파손을 보려고)
     rolls: int = 0  # 뒤집기 받침에서 굴린 횟수
+    new_product: bool = False  # 읽은 바코드가 그때의 상품 DB에 없었다
+    registered: bool = False  # 이 박스를 찍어 신상품으로 등록했다
+    identified: int | None = None  # 바코드를 못 읽었을 때 외관으로 알아본 상품. 모르면 None
+    similarity: float | None = None  # 그때의 유사도
     defect_seen: str = ""  # 파손을 찾은 때: belt(집기 전에 벨트 위에서), hand(들어 보이는 동안), plate(받침에서 굴리는 동안). 찾지 못했으면 빈 값
     started_at: float | None = None  # 집기 시작한 시각
     finished_at: float | None = None  # 놓고 손을 뗀 시각(대기 자세로 돌아가는 설정이면 돌아온 시각)
@@ -236,6 +244,7 @@ def run_line(
     # 뒤집기 받침이 있으면 그런 박스를 받침에 놓고 굴려 가며 읽는다.
     flipping = cell.flip is not None and cell.flipper is not None
     reads = hand_scan or flipping  # 위에서 읽히지 않는 박스를 읽을 방법이 있다
+    registering = reads and cell.products is not None and params.register_new  # 신상품을 판독 자리나 뒤집기 받침에서 찍어 등록한다
     plate_left: int | None = None  # 받침에 남겨 둔 박스(굴리다가, 또는 받침에서 집다가 실패했다). 다음 바퀴에 다시 해 본다
     plate_blocked = False  # 받침에 치우지 못한 박스가 있다. 더는 받침을 쓰지 않는다
     sightings: dict[int, int] = {}  # 박스 → 인지에 잡힌 횟수
@@ -287,6 +296,9 @@ def run_line(
 
     def resolve(box_id: int, record: LineRecord, found: dict):
         name = cell.sorter.destination(box_id)
+        if name == NEW_PRODUCT:  # 읽었지만 DB에 없는 상품이다. 등록해야 놓을 자리를 안다
+            record.new_product, record.read_by = True, record.read_by or "plate"
+            return None
         slot = None if name is None else cell.pallets.next_slot(name)
         if slot is None:
             return None
@@ -311,8 +323,17 @@ def run_line(
             if seen is None:
                 cell.picker.rest()
                 return SkillResult(False, "dropped", 0.0, "받침에서 벗어났다"), spare, None
-            if resolve(box_id, record, found) is not None:
+            target = resolve(box_id, record, found)
+            if target is None and record.new_product and registering:
+                if cell.products.photograph(box_id):  # 사진이 모자라면 굴려서 다른 면을 더 찍는다
+                    record.registered = True
+                    target = resolve(box_id, record, found)  # 이제 아는 상품이다
+            elif target is None and not record.new_product and cell.products is not None:
+                cell.products.look(box_id, True)
+            if target is not None:
                 note = f"flip:{record.rolls}"
+                break
+            if record.new_product and not registering:
                 break
             if cell.flip.seen_all(box_id):
                 note = "unreadable"  # 여섯 면을 다 보았는데도 읽히지 않는다. 바코드가 훼손된 것이다
@@ -331,6 +352,8 @@ def run_line(
                 record.rolls += 1
             else:
                 fails += 1
+        if record.new_product and not found:
+            note = "new_product"
         slot, destination = found.get("slot", spare), found.get("destination")
         record.destination = destination
         outcome = cell.flipper.take(seen, slot.target)
@@ -352,6 +375,9 @@ def run_line(
             record.slot = slot.index
             record.position_error = round(judgement.position_error, 5)
             record.yaw_error = round(judgement.yaw_error, 5)
+            if destination is None and cell.products is not None and not record.new_product:
+                product, similarity = cell.products.identify(box_id)
+                record.identified, record.similarity = product, round(similarity, 4)
             if destination is None:
                 record.outcome = UNREAD  # 예외 받침에 놓았다. 사람이 처리한다
             else:
@@ -436,6 +462,21 @@ def run_line(
                     continue
                 pick = (box, spare, None, delay, how, spare)
                 break
+            if destination == NEW_PRODUCT:
+                # DB에 없는 상품이다. 판독 자리에 들어 보이며 찍어 등록한다. 등록하지 않는 설정이거나 자리가 없으면 예외 받침에 놓는다.
+                spare = cell.pallets.next_slot(EXCEPTION)
+                how = "place" if not registering else "show" if hand_scan else "flip" if not plate_blocked and cell.flipper.can_flip(box) else "place"
+                if spare is None:
+                    delay = None
+                elif how == "show":
+                    delay = cell.picker.show_delay(box, obs.stamp, velocity, cell.station)
+                else:
+                    delay = cell.picker.pick_delay(box, obs.stamp, velocity, cell.flipper.landing(box) if how == "flip" else spare.target)
+                if delay is None:
+                    result.skipped[box.id] = result.skipped.get(box.id, 0) + 1
+                    continue
+                pick = (box, spare, None, delay, how, spare)
+                break
             slot = None if destination is None else cell.pallets.next_slot(destination)
             if slot is None:
                 if record is None:
@@ -502,6 +543,9 @@ def run_line(
             record.attempts += 1
             record.started_at = round(clock.now() - started, 3)
             record.destination = destination
+            fresh = destination is None and cell.sorter.destination(box.id) == NEW_PRODUCT  # 벨트 위에서 읽혔는데 DB에 없다
+            if fresh:
+                record.new_product, record.read_by = True, record.read_by or "belt"
             if destination == DEFECT:
                 record.defect_seen = record.defect_seen or "belt"
             elif destination is not None and reads:
@@ -512,10 +556,20 @@ def run_line(
                 unknown = destination is None
                 found: dict = {}
 
-                def read(box_id: int = box.id, found: dict = found):
+                def read(box_id: int = box.id, found: dict = found, record: LineRecord = record):
                     cell.scanner.read(box_id)
                     name = cell.sorter.destination(box_id)
+                    if name == NEW_PRODUCT:
+                        record.new_product, record.read_by = True, record.read_by or "hand"
+                        if registering and cell.products.photograph(box_id):
+                            record.registered = True
+                            name = cell.sorter.destination(box_id)  # 이제 아는 상품이다
+                        else:
+                            slow_down("register")  # 아직 사진이 모자라다. 다음 자세에서 더 찍는다
+                            return None
                     if name is None:
+                        if cell.products is not None:
+                            cell.products.look(box_id, True)
                         slow_down("show")  # 한 번에 읽히지 않았다. 자세를 바꾸거나 다시 잡느라 팔이 오래 비운다
                         return None
                     read_slot = cell.pallets.next_slot(name)
@@ -526,7 +580,7 @@ def run_line(
 
                 def glance(box_id: int = box.id) -> bool:  # 자세를 바꾸는 도중에 읽혔는가
                     cell.scanner.read(box_id)
-                    return cell.sorter.destination(box_id) is not None
+                    return cell.sorter.destination(box_id) not in (None, NEW_PRODUCT)  # 신상품은 자세마다 멈춰서 찍는다
 
                 outcome = cell.picker.pick_show_place(
                     box, obs.stamp, velocity, cell.station, read, spare.target, regrasp=unknown, show_all=params.inspect_all,
@@ -538,12 +592,14 @@ def run_line(
                     if destination == DEFECT:
                         record.defect_seen = record.defect_seen or "hand"
                     elif unknown:
-                        record.read_by = "hand"
+                        record.read_by = record.read_by or "hand"
                     record.destination = destination
                 elif not unknown:
                     slot = spare  # 목적지를 알던 박스인데 놓을 자리를 다시 받지 못했다(일어나지 않아야 한다). 예외 받침에 놓였다
                     destination = None
                 record.show_detail = outcome.detail if outcome.status == "placed" else record.show_detail
+                if record.new_product and destination is None:
+                    record.show_detail = "new_product"  # 읽었지만 사진을 다 모으지 못해 등록하지 못했다
             elif how == "flip":
                 # 뒤집기 받침으로 가져가며 읽는다. 안 읽히면 받침에 놓고, 읽힐 때까지 굴린 뒤, 읽힌 목적지에 놓는다.
                 found = {}
@@ -558,8 +614,12 @@ def run_line(
                     if outcome.status not in ("placed", "dropped"):
                         plate_left = box.id  # 받침에서 집지 못했다. 박스가 받침에 남아 있다
             else:
+                if destination is None and not fresh and cell.products is not None and box.barcode_face == BarcodeFace.TOP:
+                    cell.products.look(box.id, False)  # 바코드가 훼손된 박스다. 집기 전에 겉모습을 봐 둔다
                 outcome = cell.picker.pick_moving(box, obs.stamp, velocity, slot.target)
-                if destination is None:
+                if fresh:
+                    record.show_detail = "new_product"
+                elif destination is None:
                     # 바로 예외 받침에 놓았다: 바코드가 위로 보이는데 읽히지 않거나, 받침에서 굴릴 수 없는 박스다
                     record.show_detail = "unreadable" if box.barcode_face == BarcodeFace.TOP else "cannot_flip"
             settle_pick(box.id, record, outcome, slot, destination, how)
@@ -596,6 +656,7 @@ def summarize(result: LineResult, fed: dict[int, float], fell: dict[int, float])
       read_in_hand      집어서 들어 보여 읽힌 뒤 놓은 박스 (놓기를 마친 것만)
       read_on_plate     뒤집기 받침에서 굴려서 읽힌 뒤 놓은 박스 (놓기를 마친 것만)
       rolls             뒤집기 받침에서 굴린 횟수
+      registered        찍어서 새로 등록한 상품 수 (상품 DB가 있을 때)
       unaccounted       위의 어디에도 들지 않는 박스 (끝났을 때 아직 벨트 위에 있었거나 행방을 모른다). 0이어야 정상이다
       throughput_per_hour   바르게 놓은 수를 걸린 시간으로 나눠 한 시간으로 환산한 값. 들어오는 양보다 클 수 없다
       cycle_time        집기 시작부터 놓고 손을 뗄 때까지의 평균 시간(성공한 것만. 대기 자세로 돌아가는 설정이면 돌아올 때까지)
@@ -628,6 +689,7 @@ def summarize(result: LineResult, fed: dict[int, float], fell: dict[int, float])
         "read_on_plate": sum(r.read_by == "plate" for r in sorted_out),
         "rolls": sum(r.rolls for r in records.values()),
         "to_defect": sum(r.destination == DEFECT for r in sorted_out),
+        "registered": sum(r.registered for r in records.values()),
         "unaccounted": len(fed) - len(done) - len(missed) - len(lost),
         "pick_attempts": attempts,
         "pick_failures": attempts - len(done),

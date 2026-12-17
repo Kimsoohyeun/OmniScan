@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import numpy as np
 import pytest
@@ -514,10 +515,10 @@ def test_push_frees_boxes_that_are_too_close_to_grasp(cfg):
     specs = [box_at(i, (0.08, 0.04, 0.035), x, y, mass=0.06) for i, y in enumerate((0.023, -0.023))]
     feed = [FeedItem(0, 0.1, "A"), FeedItem(1, 0.1, "B")]
 
-    def run(policy):
+    def run(policy, **changes):
         with SimWorld(cfg, specs) as world:
             cell, conveyor, pallets = make_line(world, feed)
-            result = run_line(cell, LineParams.from_config(cfg), policy=policy)
+            result = run_line(cell, replace(LineParams.from_config(cfg), **changes), policy=policy)
             return result, summarize(result, conveyor.fed_at, conveyor.fell_at)
 
     result, summary = run(make_policy("rule", cfg, 0))
@@ -528,7 +529,7 @@ def test_push_frees_boxes_that_are_too_close_to_grasp(cfg):
     assert [e["slow"] for e in result.events if e["kind"] == "belt"] == [True, False]  # 막힌 박스가 있는 동안 벨트를 늦췄다
     assert 0.0 < summary["slow_ratio_of_time"] < 1.0
 
-    _, without = run(None)
+    _, without = run(None, idle_wait=1.5)  # 늦춘 벨트에서 나갈 때까지 오래 기다리므로 덜 자주 본다(그리는 횟수가 시간의 대부분이다)
     assert without["placed"] == 0 and without["missed"] == 2 and without["pushes"] == 0
 
 

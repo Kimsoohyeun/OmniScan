@@ -31,6 +31,7 @@ class Belt(ABC):
 
 
 EXCEPTION = "exception"  # 끝내 읽지 못한 박스를 두는 자리의 이름. `PalletStation.next_slot`에 목적지처럼 준다
+NEW_PRODUCT = "new_product"  # 바코드는 읽었지만 DB에 없는 상품. `Sorter.destination`이 목적지 대신 이 이름을 준다(자리 이름이 아니다)
 DEFECT = "defect"  # 겉면이 파손된 박스(불량품)를 두는 자리의 이름. `Sorter.destination`이 목적지 대신 이 이름을 준다
 
 
@@ -39,11 +40,12 @@ class Sorter(ABC):
 
     벨트 위의 박스는 상단 판독 카메라에 바코드 면이 보일 때 읽힌다. 그 전에는 None이다.
     카메라에 보인 면에서 파손이 발견된 박스는 바코드를 읽었든 아니든 `DEFECT`다.
+    바코드를 읽었는데 상품 DB에 없으면 `NEW_PRODUCT`다. 등록하고 나면 목적지를 준다.
     """
 
     @abstractmethod
     def destination(self, box_id: int) -> str | None:
-        """목적지 이름. 파손이 발견됐으면 `DEFECT`. 아직 읽지 못했으면 None."""
+        """목적지 이름. 파손이 발견됐으면 `DEFECT`, DB에 없는 상품이면 `NEW_PRODUCT`. 아직 읽지 못했으면 None."""
 
 
 class HandScanner(ABC):
@@ -55,6 +57,26 @@ class HandScanner(ABC):
 
         이 카메라들에 파손이 보이면 그것도 이때 적는다(읽히지 않았어도 `Sorter.destination`이 `DEFECT`를 준다).
         """
+
+
+class ProductDesk(ABC):
+    """상품 DB를 맡는 쪽. 신상품을 찍어 등록하고, 바코드를 못 읽은 박스를 외관으로 알아본다."""
+
+    @abstractmethod
+    def photograph(self, box_id: int) -> bool:
+        """판독 자리에 들고 있는 신상품을 지금 자세에서 카메라마다 한 장씩 찍는다. 모은 사진이 충분해 등록됐으면 참.
+
+        바코드가 읽히기 전에 `look(box_id, True)`로 찍어 둔 사진도 함께 쓴다.
+        등록되면 그때부터 `Sorter.destination`이 그 상품의 목적지를 안다(뒤따라 오는 같은 상품도 마찬가지다).
+        """
+
+    @abstractmethod
+    def look(self, box_id: int, in_hand: bool) -> None:
+        """바코드가 읽히지 않는 박스의 겉모습을 봐 둔다. `in_hand`면 판독 자리의 카메라로, 아니면 벨트 위 상단 카메라로 본다."""
+
+    @abstractmethod
+    def identify(self, box_id: int) -> tuple[int | None, float]:
+        """지금까지 본 겉모습으로 알아낸 (상품 번호, 유사도). 기준을 넘는 상품이 없으면 번호가 None이다."""
 
 
 @dataclass(frozen=True)
@@ -240,3 +262,4 @@ class LineCell:
     station: ShowStation | None = None
     flip: FlipStation | None = None  # 뒤집기 받침. 있으면(`flipper`와 함께) 위에서 읽히지 않는 박스를 받침에서 굴려 읽는다
     flipper: Flipper | None = None
+    products: ProductDesk | None = None  # 상품 DB. 없으면 읽힌 바코드는 모두 아는 상품으로 본다

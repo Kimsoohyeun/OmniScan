@@ -81,6 +81,7 @@ class BoxSpec:
     barcode_face: str = "top"
     rgba: tuple[float, float, float, float] = (0.72, 0.55, 0.36, 1.0)
     damage_face: str | None = None  # 파손 자국을 그릴 면(BARCODE_AXES의 이름). None이면 자국을 만들지 않는다
+    product: int | None = None  # 상품 번호. 주면 그 상품의 무늬를 입힌다(conveyor.products). None이면 rgba 한 색이다
     damage_corner: tuple[int, int] = (1, 1)  # 자국이 있는 모서리. 그 면의 두 변 방향 부호(+1 또는 -1)
 
     @property
@@ -577,6 +578,10 @@ def build_model(cfg: Config, boxes: list[BoxSpec]) -> tuple[mujoco.MjModel, Scen
         world.attach(_prepare_arm(cfg, arm, frames), prefix=prefix, frame=frame)
         info.arm_prefix[arm] = prefix
 
+    catalog = product_catalog(cfg)
+    for product in catalog.values():
+        _add_product_skin(world, product)
+
     # 박스. 바코드 면은 색이 다른 얇은 판으로 표시한다(충돌 없음).
     box_friction = [float(cfg.boxes.friction), 0.005, 0.0001]
     coverage = float(cfg.boxes.barcode_coverage)
@@ -585,7 +590,8 @@ def build_model(cfg: Config, boxes: list[BoxSpec]) -> tuple[mujoco.MjModel, Scen
         box_body.add_freejoint(name=f"{box.name}_joint")
         half = np.array(box.size) / 2.0
         box_body.add_geom(
-            name=f"{box.name}_geom", type=box_type, size=half, mass=box.mass, friction=box_friction, rgba=list(box.rgba)
+            name=f"{box.name}_geom", type=box_type, size=half, mass=box.mass, friction=box_friction,
+            **({"rgba": list(box.rgba)} if box.product is None else {"rgba": [1, 1, 1, 1], "material": product_skin(box.product)}),
         )
         normal = np.array(BARCODE_AXES[box.barcode_face])
         axis = int(np.argmax(np.abs(normal)))
@@ -657,6 +663,31 @@ def _add_pile_tray(cfg: Config, body, table_z: float, friction: float) -> None:
             friction=[float(tray.wall_friction), 0.005, 0.0001],
             rgba=[0.45, 0.47, 0.52, 1],
         )
+
+
+def product_catalog(cfg: Config) -> dict[int, Config]:
+    """상품 번호 → 상품의 설정(type, db, base, accent, bands). 상품을 따지지 않는 설정이면 비어 있다."""
+    products = (cfg.get("conveyor") or {}).get("products") or {}
+    return {int(item["id"]): Config(item) for item in products.get("catalog") or []} if products.get("enabled") else {}
+
+
+def product_skin(product: int) -> str:
+    """상품의 겉모습을 담은 재질의 이름."""
+    return f"product{product}"
+
+
+def _add_product_skin(world: mujoco.MjSpec, product: Config) -> None:
+    """상품의 겉모습: 바탕색 위에 다른 색의 띠. 여섯 면에 같은 무늬가 들어간다."""
+    size = 48
+    image = np.empty((size, size, 3), dtype=np.uint8)
+    image[:, :] = (np.array(product.base, dtype=float) * 255).round().astype(np.uint8)
+    for start, stop in product.bands:  # 면의 한 변을 0~1로 본 띠의 자리
+        image[int(round(start * size)) : int(round(stop * size)), :] = (np.array(product.accent, dtype=float) * 255).round().astype(np.uint8)
+    name = product_skin(int(product["id"]))
+    texture = world.add_texture(name=name, type=mujoco.mjtTexture.mjTEXTURE_2D, width=size, height=size, nchannel=3)
+    texture.data = image.tobytes()
+    material = world.add_material(name=name, specular=0.1, shininess=0.1)
+    material.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = name
 
 
 def flip_config(cfg: Config) -> Config | None:
