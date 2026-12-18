@@ -56,14 +56,30 @@ def build_config(profile: str, case: str, with_pusher: bool = False, pile_from: 
 
 
 def cases(cfg: dict) -> dict:
-    def box(x=0, y=0, yaw=15, product=0, face="top", z=0):
-        return dict(type=cfg["products"][product]["type"], product=product, barcode=face,
-                    xy=[x, y], yaw=yaw, layer=int(z > 0), z=z)
+    def box(x=0, y=0, yaw=15, product=0, face="top", z=0, layer=None, pitch=0.0):
+        entry = dict(type=cfg["products"][product]["type"], product=product, barcode=face,
+                     xy=[x, y], yaw=yaw, layer=int(z > 0) if layer is None else layer, z=z)
+        if pitch:
+            entry["pitch_deg"] = pitch
+        return entry
+
+    # 윗 상자의 앞쪽 아랫변은 벨트에, 뒤쪽 아랫면은 flat 박스의 앞 모서리에 닿게 한다.
+    pitch = 25.0
+    angle = math.radians(pitch)
+    length, _, height = cfg["box_types"]["standard"]
+    flat_length, _, flat_height = cfg["box_types"]["flat"]
+    flat_x = -50.0
+    edge = flat_x + flat_length / 2
+    x = edge + flat_height / math.tan(angle) - length / 2 * math.cos(angle) + height / 2 * math.sin(angle)
 
     return {
         "single": [box()],
         "pair": [box(-5, -21, 0), box(5, 21, 0, product=2)],
         "stack": [box(yaw=0), box(10, 0, 0, product=2, face="side", z=40)],
+        "stack-three": [box(-10, yaw=0), box(0, yaw=0, product=2, z=40),
+                        box(8, yaw=0, product=7, z=80, layer=2)],
+        "stack-leaning": [box(flat_x, yaw=0, product=5), box(x, yaw=0, layer=1, pitch=pitch)],
+        "stack-overhang": [box(yaw=0, product=7), box(4, yaw=0, z=25)],
         "side": [box(face="side")],
         "bottom": [box(face="bottom")],
         "end": [box(x=10, yaw=0, product=1, face="front")],

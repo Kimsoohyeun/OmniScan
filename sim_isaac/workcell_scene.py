@@ -135,17 +135,20 @@ class Scene:
             self._bind_friction(c.GetPrim())
 
     def box(self, path: str, product: int, center_mm, yaw: float, barcode: str, content: Content | None,
-            loose: bool = False, xray: bool = False, size=None, damage: str | None = None, damage_face: str | None = None) -> str:
+            loose: bool = False, xray: bool = False, size=None, damage: str | None = None,
+            damage_face: str | None = None, *, pitch: float = 0.0) -> str:
         """박스 하나. loose면 속이 빈 껍데기와 속 물건을 따로 만들어 속에서 실제로 움직이게 한다.
         size를 주면 설정의 박스 크기 대신 쓰고, 빈 박스 무게는 겉넓이에 비례해 바꾼다.
         damage를 주면 damage_face에 겉면 파손(찢김, 눌림, 얼룩)을 그린다. 모양은 그대로다 (겉면만)."""
+        if loose and pitch:
+            raise ValueError("기울어진 초기 박스는 고정 내용물로 시험합니다.")
         b = self.cfg["box"]
         size = list(size or b["size"])
         shell = b["shell_mass"] * surface_area(size) / surface_area(b["size"])
         root = UsdGeom.Xform.Define(self.stage, path)
         api = UsdGeom.XformCommonAPI(root)
         api.SetTranslate(mm(*center_mm))
-        api.SetRotate((0, 0, yaw))
+        api.SetRotate((0, pitch, yaw))
         if xray:
             self._box_edges(path, size)
         else:
@@ -440,10 +443,14 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
     sx, sy = cfg["scan_slot_xy"]
     px, py = cfg.get("pile_zone_xy", (0, 0))  # 더미 배치의 기준점. 트레이 배치에서는 트레이 중심
     z_rest = z0 + box_h / 2 + 1
-    # z가 있으면 그 높이(벨트 윗면에서 박스 아랫면까지)에, 없으면 층 번호에 기본 박스 높이를 곱한 높이에 놓는다
-    placed = [(f"pile{i}", b, (b["xy"][0] + px, b["xy"][1] + py,
-                              z0 + b["z"] + box_size(cfg, b)[2] / 2 + 1 if "z" in b else z_rest + b["layer"] * box_h))
-              for i, b in enumerate(cfg["pile"])]
+    placed = []
+    for i, b in enumerate(cfg["pile"]):
+        length, _, height = box_size(cfg, b)
+        pitch = math.radians(b.get("pitch_deg", 0.0))
+        # z는 기울인 박스의 가장 낮은 점을 기준으로 한다.
+        half_z = (abs(length * math.sin(pitch)) + abs(height * math.cos(pitch))) / 2
+        center_z = z0 + b["z"] + half_z + 1 if "z" in b else z_rest + b["layer"] * box_h
+        placed.append((f"pile{i}", b, (b["xy"][0] + px, b["xy"][1] + py, center_z)))
     if sb:
         placed.append(("slot", sb, (sx, sy, z_rest)))
     if tb:
@@ -453,7 +460,7 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
         size = box_size(cfg, b)
         content = sample_content(rng, dict(cfg["box"], size=size), cfg["content"])
         boxes.append(s.box(f"/World/Boxes/{name}", b["product"], center, b["yaw"], b["barcode"], content, motion == "loose", args.xray, size,
-                           b.get("damage"), b.get("damage_face")))
+                           b.get("damage"), b.get("damage_face"), pitch=b.get("pitch_deg", 0.0)))
         shape = "공" if content.shape == "ball" else "네모"
         size = "x".join(f"{v:.0f}" for v in content.size_mm[: 1 if content.shape == "ball" else 3])
         print(f"[내용물] {name}: {shape} {size}mm {content.mass_g:.0f}g ({motion})", flush=True)
@@ -512,6 +519,11 @@ def line_cameras(s: Scene, cfg: dict, links: dict) -> dict[str, tuple[str, list]
         up = tuple(-v for v in s.slope["gravity"])
         x = belt_center(cfg["belt"])
         cams["belt_side"] = (s.camera("belt_side", (x, -900, z0), (x, 0, z0), 34, (1280, 480), up), [1280, 480])
+    if cfg.get("advance_for_room"):
+        x, y = cfg["pile_zone_xy"]
+        res = (960, 640)
+        cams["pile_side"] = (s.camera("pile_side", (x - 110, y - 390, z0 + 135),
+                                      (x, y, z0 + 45), 39, res), res)
     for name, m in cfg.get("movie_views", {}).items():
         eye, target = np.array(m["eye"], float) + [0, 0, z0], np.array(m["target"], float) + [0, 0, z0]
         cams[f"movie_{name}"] = (s.camera(f"movie_{name}", eye, target, m["hfov"], (1280, 720)), [1280, 720])

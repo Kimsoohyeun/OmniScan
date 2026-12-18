@@ -2654,10 +2654,19 @@ class LineFlow(Stage1Planning, flow.Flow):
                     continue
                 if self.buffered:  # 트레이에 둔 박스를 올릴 자리가 나도록 판정이 끝난 박스를 내보낸다
                     if self.done - self.finished:
+        if self.cfg.get("advance_for_room"):
+            # 초기 안착이 끝난 물리 자세는 시험 확인용 기록으로만 남긴다.
+            initial = {name: self.cell.box(name) for name in sorted(self.input_boxes)}
+            log("초기 자세", "안착 후 물리 자세", boxes={
+                name: dict(center=b.center.round(2).tolist(), bottom=round(float(b.bottom), 2),
+                           tilt_deg=round(math.degrees(b.tilt), 2))
+                for name, b in initial.items()})
                         self.run_belt(lambda: not (self.done - self.finished), "판정이 끝난 박스를 벨트 끝으로 내보냄", min(self.done - self.finished))
                         continue
                     name, _ = self.buffered.pop(0)
                     self.fail(name, RuntimeError("신상품 트레이에 둔 박스를 다시 올릴 자리가 없다"))
+        if "pile_side" in self.cell.cams:
+            save("start_pile_side.png", self.cell.shoot("pile_side")["rgb"])
                     continue
                 break
             if self.perception == "gt":

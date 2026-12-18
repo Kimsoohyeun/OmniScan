@@ -53,6 +53,16 @@ class ProfilesTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 sim.build_config("basic", "line", pile_from=src)
 
+    def test_fixed_stack_cases_cover_three_distinct_inputs(self):
+        cfg = load_config("workcell_line.yaml")
+        fixed = sim.cases(cfg)
+        three = fixed["stack-three"]
+        self.assertEqual([(b["layer"], b["z"]) for b in three], [(0, 0), (1, 40), (2, 80)])
+        flat, tilted = fixed["stack-leaning"]
+        self.assertEqual((flat["type"], tilted["pitch_deg"], tilted["z"]), ("flat", 25.0, 0))
+        lower, upper = fixed["stack-overhang"]
+        self.assertEqual((lower["type"], upper["type"], upper["z"]), ("tiny", "standard", 25))
+
     def test_fresh_output_paths_and_shared_scene(self):
         meta = []
         runs = set()
