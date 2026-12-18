@@ -194,7 +194,7 @@ class ArmDriver:
             self._send()
             self.tick()
 
-    def follow(self, path: list[np.ndarray], mm_per_s: float, length_mm: float) -> None:
+    def follow(self, path: list[np.ndarray], mm_per_s: float, length_mm: float, *, on_tick=None) -> None:
         """촘촘한 관절각 목록을 일정한 손끝 속도로 따라간다."""
         path = [self.target[:-1].copy(), *path]
         n = max(len(path), round(length_mm / mm_per_s * 60))
@@ -204,8 +204,10 @@ class ArmDriver:
             self.target[:-1] = path[k] + (path[k + 1] - path[k]) * (u - k)
             self._send()
             self.tick()
+            if on_tick is not None:
+                on_tick(i, n)
 
-    def line(self, solve, start, end, mm_per_s: float = 80.0) -> None:
+    def line(self, solve, start, end, mm_per_s: float = 80.0, *, on_tick=None) -> None:
         """start에서 end까지 직선으로 간다. solve(점) -> 관절각. 도중에 못 가는 점이 있으면 움직이지 않고 오류를 낸다."""
         start, end = np.asarray(start, float), np.asarray(end, float)
         length = float(np.linalg.norm(end - start))
@@ -217,7 +219,7 @@ class ArmDriver:
             if q is None:
                 raise Unreachable(f"{self.name}이 {np.round(point).tolist()}에 닿지 않는다")
             path.append(q)
-        self.follow(path, mm_per_s, length)
+        self.follow(path, mm_per_s, length, on_tick=on_tick)
 
     def through(self, solve, points, mm_per_s: float = 80.0) -> None:
         """점 목록을 차례로 지난다. 도중에 못 가는 점이 있으면 움직이지 않고 오류를 낸다."""

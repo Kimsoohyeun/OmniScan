@@ -136,7 +136,7 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(len(levels), 2)
         np.testing.assert_allclose(levels, [80, 105], atol=2)
 
-    def test_stack_recovery_pushes_downstream_once_and_rejects_an_occupied_landing(self):
+    def test_stack_recovery_pushes_once_and_requires_clear_corridor_and_side_view(self):
         cfg = self.cfg
         configure_stage1_guard(cfg, "both")
         cfg["stack_recovery"] = True
@@ -149,15 +149,25 @@ class ReplayTest(unittest.TestCase):
         masks[1, 226:254, 375:415] = True
         depth[masks[1]] = 575
         side = np.full((480, 832), 650., dtype=np.float32)
-        evidence = {name: dict(elevated=False, below=0, above=0) for name in ("track0", "track1")}
-        with patch("perception.side_support", return_value=evidence):
+        def side_evidence(_, __, boxes):
+            # 합쳐진 원래 상자는 1층으로 오분류되고, 깊이에서 뽑은 윗상자 아래에는 받침이 보인다.
+            return {b.id: dict(elevated=b.bottom >= cfg["plane_height"] + 10, below=100, above=0) for b in boxes}
+
+        with patch("perception.side_support", side_effect=side_evidence):
             planner = Replay(cfg, Reachable())
             decision = planner.step(depth, masks, side)["decision"]
             self.assertEqual((decision["action"], decision["direction"]), ("push", [1.0, 0.0]))
             self.assertEqual((decision["height"], decision["distance"]), (110.0, 85.0))
             self.assertEqual(planner.step(depth, masks, side)["decision"], {"action": "stuck"})
-            depth[220:260, 265:306] = 560
+            depth[220:260, 230:255] = 560
             self.assertEqual(Replay(cfg, Reachable()).step(depth, masks, side)["decision"], {"action": "stuck"})
+            depth[220:260, 230:255] = 600
+            evidence = [
+                {name: dict(elevated=False, below=0, above=0) for name in ("track0", "track1")},
+                {"track0": dict(elevated=True, below=100, above=273)},
+            ]
+            with patch("perception.side_support", side_effect=evidence):
+                self.assertEqual(Replay(cfg, Reachable()).step(depth, masks, side)["decision"], {"action": "stuck"})
 
     def test_independent_replay_does_not_assume_motion_between_frames(self):
         mask = self.masks[:1]

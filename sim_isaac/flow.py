@@ -36,7 +36,7 @@ import numpy as np
 import omni.replicator.core as rep
 from arms import ArmDriver, Unreachable
 from box_model import ean13, sample_content, wxyz_to_matrix
-from cell_logic import PUSH_GAP, WALL_MARGIN, Box, Gallery, Tray, _blocked, decide, face_frame, grasps, grip_depth, judge, project, rect, show_pose
+from cell_logic import WALL_MARGIN, Box, Gallery, Tray, _blocked, decide, face_frame, grasps, grip_depth, judge, project, rect, show_pose
 from config import load_config
 from isaacsim.core.experimental.prims import RigidPrim
 from pxr import Gf, PhysxSchema, UsdPhysics
@@ -760,16 +760,15 @@ class Flow:
         stack_push = self.cfg.get("stack_recovery") and p.height > self.z0 + 10.5 and "pile_side" in self.cell.cams
         if stack_push:
             save("stack_push_before.png", self.cell.shoot("pile_side")["rgb"])
+
+        def capture_contact(tick, total):
+            if tick == max(1, round(total * 0.35)):
+                save("stack_push_contact.png", self.cell.shoot("pile_side")["rgb"])
+
         arm.gripper(math.radians(-10), 0.2)
         arm.move(solve(start + [0, 0, 70]))
         arm.line(solve, start + [0, 0, 70], start, 80)
-        if stack_push:
-            contact = start + np.array([*p.direction, 0.0]) * (PUSH_GAP + 10)
-            arm.line(solve, start, contact, 40)
-            save("stack_push_contact.png", self.cell.shoot("pile_side")["rgb"])
-            arm.line(solve, contact, end, 40)
-        else:
-            arm.line(solve, start, end, 40)
+        arm.line(solve, start, end, 40, on_tick=capture_contact if stack_push else None)
         back = end - np.array([*p.direction, 0]) * 8
         arm.line(solve, end, back, 40)
         arm.line(solve, back, back + [0, 0, 70], 80)

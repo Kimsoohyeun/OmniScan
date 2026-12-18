@@ -285,6 +285,7 @@ class Stage1Planning:
         self.depth_decision = None
         self.side_evidence = {}
         self.side_blocked = set()
+        self._side_depth = side_depth
         if perc.insufficient_depth(self.cfg, self._perc_cam, depth, masks):
             self.depth_decision = {"action": "stop" if getattr(self, "_retry_depth", False) else "recapture",
                                    "reason": "insufficient_mask_depth"}
@@ -355,10 +356,10 @@ class Stage1Planning:
             if not any(ready[o.id] and x_span(o)[0] > x_span(b)[1] for o in boxes) or evidence.get("above", 0) >= 24:
                 continue
             levels = evidence.get("mask_levels_mm")
-            mask = self._perc_masks[b.id]
+            stack_mask = self._perc_masks[b.id].copy()
             target = b
             if levels:
-                mask = perc.upper_mask(self._perc_cam, self._perc_depth, mask, self.z0 + levels[-1])
+                mask = perc.upper_mask(self._perc_cam, self._perc_depth, stack_mask, self.z0 + levels[-1])
                 if mask is None:
                     continue
                 points = perc.to_world(self._perc_cam, self._perc_depth, mask)
@@ -370,14 +371,25 @@ class Stage1Planning:
                 bottom, top = self.z0 + levels[0], float(np.percentile(points[:, 2], 90))
                 target = Box(b.id, -1, np.array([x, y, (bottom + top) / 2]), rot_z(math.radians(angle)),
                              (length, width, top - bottom))
+                evidence = perc.side_support(self.cfg, self._side_depth, [target])[b.id]
+                stack_mask |= mask
             elif not evidence.get("elevated") or evidence.get("below", 0) < 24 or b.tilt > MAX_TILT:
                 continue
-            candidate = self._downstream_push_path(target, boxes, mask)
+            if evidence["below"] < 24 or evidence["above"] >= 24:
+                continue
+            supporting = [o for o in boxes if o.id != b.id and self.is_layer0(o) and
+                          abs(o.top - target.bottom) <= 8.0 and _sep_axis_overlap(o.footprint(), target.footprint())]
+            if not levels and not supporting:
+                continue
+            for support in supporting:
+                stack_mask |= self._perc_masks[support.id]
+            obstacles = [o for o in boxes if o.id != b.id and all(o.id != s.id for s in supporting)]
+            candidate = self._downstream_push_path(target, supporting, obstacles, stack_mask)
             if candidate is not None:
                 return candidate
         return None
 
-    def _downstream_push_path(self, target, boxes, mask):
+    def _downstream_push_path(self, target, supporting, obstacles, mask):
         direction, _ = target.axes()
         if direction[0] < 0:
             direction = -direction
@@ -386,18 +398,23 @@ class Stage1Planning:
             return None
         distance = 85.0
         footprint = target.footprint()
-        landing = footprint + direction * distance
+        points = perc.to_world(self._perc_cam, self._perc_depth, mask)
+        visible = points[points[:, 2] >= self.z0 + 6, :2]
+        moving = np.concatenate([footprint, visible, *(o.footprint() for o in supporting)])
+        swept = np.concatenate([moving, moving + direction * distance])
+        lower, upper = swept.min(axis=0), swept.max(axis=0)
         belt = self.cfg["belt"]
         half_width = belt["width"] / 2 - 3.0
-        if (footprint[:, 0].min() < self.belt_start + 3 or
-                landing[:, 0].max() > min(self.belt_start + belt["length"] - 3, max(self.slot_xs) + 40) or
-                max(abs(footprint[:, 1]).max(), abs(landing[:, 1]).max()) > half_width):
+        if (lower[0] < self.belt_start + 3 or
+                upper[0] > min(self.belt_start + belt["length"] - 3, max(self.slot_xs) + 40) or
+                lower[1] < -half_width or upper[1] > half_width):
             return None
-        if any(o.id != target.id and _sep_axis_overlap(landing, o.footprint(), 3.0) for o in boxes):
+        center, size = (lower + upper) / 2, upper - lower
+        corridor = rect(center, np.array([1, 0]), np.array([0, 1]), *(size / 2))
+        if any(_sep_axis_overlap(corridor, o.footprint(), 3.0) for o in obstacles):
             return None
         occupied, _, _ = perc.slot_occupied(self._perc_cam, self._perc_depth, self.z0,
-                                           target.center[:2] + direction * distance, np.ptp(landing, axis=0),
-                                           exclude_mask=mask)
+                                           center, size, exclude_mask=mask)
         if occupied:
             return None
         edge = float((footprint @ direction).min() - target.center[:2] @ direction)
@@ -408,9 +425,10 @@ class Stage1Planning:
         sweep = rect(start + direction * (span - blade_thickness) / 2, direction,
                      np.array([-direction[1], direction[0]]), (span + blade_thickness) / 2, blade_width / 2)
         low = height - 4.0
-        if (_blocked(sweep, low, boxes, target.id, self.tray) or
-                not self._push_back_free(candidate, boxes, PUSH_FINGER_BACK, PUSH_FINGER_HALF_W, low) or
-                not self._push_back_free(candidate, boxes, PUSH_ROOT_BACK, PUSH_ROOT_HALF_W, low + 31.0)):
+        scene = obstacles + supporting
+        if (_blocked(sweep, low, scene, target.id, self.tray) or
+                not self._push_back_free(candidate, scene, PUSH_FINGER_BACK, PUSH_FINGER_HALF_W, low) or
+                not self._push_back_free(candidate, scene, PUSH_ROOT_BACK, PUSH_ROOT_HALF_W, low + 31.0)):
             return None
         arm, tcp = self.kinematics["arm1"], pusher_tcp(self.blade, self.finger_trim)
         yaw = math.atan2(-direction[1], -direction[0])
@@ -424,10 +442,7 @@ class Stage1Planning:
 
     def basic_choices(self, boxes, todo):
         """일반 집기 → 밀기 → 기운 박스 집기. 실행 중 닿지 않은 밀기만 다음 후보로 넘긴다."""
-        if (p := self.downstream_stack_push(boxes, todo)) is not None:
-            yield {"action": "push", "track": p.box_id, "distance": p.distance, "height": round(p.height, 2),
-                   "start": p.start.round(2).tolist(), "direction": p.direction.round(6).tolist()}, p
-            return
+        stack_push = self.downstream_stack_push(boxes, todo)
         blocked = getattr(self, "side_blocked", set())
         eligible = [b for b in todo if b.id not in blocked and self.fails(b) < 2 and self._stage1_picks.get(b.id, 0) < 3]
         for tilt in (MAX_TILT, PILE_MAX_TILT):
@@ -436,9 +451,15 @@ class Stage1Planning:
                     yield {"action": "push", "track": p.box_id, "distance": float(p.distance),
                            "start": p.start.round(2).tolist(), "direction": np.asarray(p.direction).tolist()}, p
                 eligible = [b for b in eligible if MAX_TILT < b.tilt <= tilt]
-            picks = [(b, g) for b in eligible if (g := self.arm1_grasps(b, boxes, max_tilt=tilt))]
+            picks = [(b, g) for b in eligible if (stack_push is None or self.is_layer0(b))
+                     and (g := self.arm1_grasps(b, boxes, max_tilt=tilt))]
+            choice = self.choose_slot(boxes, picks) if picks else None
+            if choice is None and stack_push is not None:
+                p = stack_push
+                yield {"action": "push", "track": p.box_id, "distance": p.distance, "height": round(p.height, 2),
+                       "start": p.start.round(2).tolist(), "direction": p.direction.round(6).tolist()}, p
+                return
             if picks:
-                choice = self.choose_slot(boxes, picks)
                 if choice is None:
                     yield self.room_advance(boxes, todo) or {"action": "no_room"}, None
                 else:
