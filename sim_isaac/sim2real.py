@@ -228,8 +228,14 @@ def main() -> int:
                         help="Stage 1 자리 확보 이송 또는 후방 고정 투입대 시험")
     parser.add_argument("--stage1-guard", choices=("side", "lift", "both"),
                         help="측면 깊이 확인, 이중 들림 중단 또는 둘 다")
+    parser.add_argument("--stack-recovery", action="store_true",
+                        help="기본 model 구성에서 팔 받침 +20mm와 하류 방향 적층 밀기 시험")
     parser.add_argument("--prepare-only", action="store_true", help="Isaac을 켜지 않고 설정과 비교표 작성")
     args = parser.parse_args()
+    if args.stack_recovery:
+        if (args.profile, args.perception) != ("basic", "model") or args.feeding == "staging" or args.test_offset_y:
+            parser.error("--stack-recovery는 기본 model 구성의 벨트 위 적층 시험에 사용합니다.")
+        args.with_pusher, args.feeding, args.stage1_guard = True, "advance", "both"
     if args.weights and args.perception != "model":
         parser.error("--weights는 --perception model에만 사용합니다.")
     weights = None
@@ -255,6 +261,10 @@ def main() -> int:
             parser.error("--stage1-guard는 기본 구성 model에서 지원합니다.")
         configure_stage1_guard(cfg, args.stage1_guard)
         case += f"-guard-{args.stage1_guard}"
+    if args.stack_recovery:
+        cfg["stack_recovery"] = True
+        cfg["arm_riser"] += 20
+        case += "-stack-recovery"
     if args.test_offset_y:
         if (args.profile, case, args.perception, args.with_pusher) != ("basic", "pair", "model", True):
             parser.error("횡변위 시험은 basic --case pair --perception model --with-pusher 전용입니다.")

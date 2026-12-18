@@ -136,6 +136,29 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(len(levels), 2)
         np.testing.assert_allclose(levels, [80, 105], atol=2)
 
+    def test_stack_recovery_pushes_downstream_once_and_rejects_an_occupied_landing(self):
+        cfg = self.cfg
+        configure_stage1_guard(cfg, "both")
+        cfg["stack_recovery"] = True
+        cfg["arm1"]["pusher"] = [60, 6, 24]
+        depth = np.full_like(self.depth, 600)
+        masks = np.zeros_like(self.masks)
+        masks[0, 220:260, 150:225] = True
+        depth[220:260, 150:175] = 560
+        depth[220:260, 175:225] = 520
+        masks[1, 226:254, 375:415] = True
+        depth[masks[1]] = 575
+        side = np.full((480, 832), 650., dtype=np.float32)
+        evidence = {name: dict(elevated=False, below=0, above=0) for name in ("track0", "track1")}
+        with patch("perception.side_support", return_value=evidence):
+            planner = Replay(cfg, Reachable())
+            decision = planner.step(depth, masks, side)["decision"]
+            self.assertEqual((decision["action"], decision["direction"]), ("push", [1.0, 0.0]))
+            self.assertEqual((decision["height"], decision["distance"]), (110.0, 85.0))
+            self.assertEqual(planner.step(depth, masks, side)["decision"], {"action": "stuck"})
+            depth[220:260, 265:306] = 560
+            self.assertEqual(Replay(cfg, Reachable()).step(depth, masks, side)["decision"], {"action": "stuck"})
+
     def test_independent_replay_does_not_assume_motion_between_frames(self):
         mask = self.masks[:1]
         for frame in range(1, 5):
@@ -145,6 +168,18 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual([row["decision"]["action"] for row in independent], ["pick"] * 4)
         self.assertEqual(independent[0]["decision"], independent[-1]["decision"])
         self.assertNotEqual(sequential[-1]["decision"], independent[-1]["decision"])
+
+    def test_stack_push_feedback_accepts_two_new_tracks_from_one_mask(self):
+        rows = [
+            dict(frame=1, tracks={"merged": [-120, 0, 40]},
+                 decision=dict(action="push", track="merged", direction=[1, 0], distance=85, height=110)),
+            dict(frame=2, tracks={"upper": [-40, 0, 60], "lower": [-55, 0, 20]},
+                 decision=dict(action="stuck")),
+        ]
+        self.assertEqual(feedback(rows), [
+            dict(frame=1, action="push", track="merged", error_mm=None,
+                 next_action="stuck", reason="stack_push_reobserved"),
+        ])
 
     def test_feedback_requires_next_observation_of_same_track(self):
         rows = [

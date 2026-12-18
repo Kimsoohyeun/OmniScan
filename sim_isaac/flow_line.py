@@ -415,6 +415,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         self._seg_model = None
         self._seg_device = "cuda"
         self._stage1_picks: dict[str, int] = {}
+        self._stack_push_used = False
         self.no_push = bool(extra.no_push)
         self.human_remove = bool(extra.human_remove)
         self.stage1_only = bool(extra.stage1_only)
@@ -2025,14 +2026,20 @@ class LineFlow(Stage1Planning, flow.Flow):
                     self.note_command(decision, boxes)
                     return self._stage1_pick(boxes, [], max_tilt=tilt, choice=choice)
                 if action == "push":
+                    elevated = "height" in decision
+                    if elevated:
+                        self.note_command(decision, boxes)
                     try:
                         self._log_planned("밀기", payload.box_id)
                         self.push(payload)
                     except Unreachable as error:
                         log("Stage 1", f"밀기 자세가 닿지 않음 ({error}). 다음 후보", box=payload.box_id)
                         arm.park()
+                        if elevated:
+                            return "stuck"
                         continue
-                    self.note_command(decision, boxes)
+                    if not elevated:
+                        self.note_command(decision, boxes)
                     return "pushed"
                 if action == "stuck":
                     self.explain_stuck(boxes, todo)

@@ -302,6 +302,21 @@ def mask_top_levels(cam, depth, mask, z0) -> list[float]:
     return sorted(round(z, 1) for z in levels) if abs(levels[0] - levels[1]) >= 15 else []
 
 
+def upper_mask(cam, depth, merged_mask, top_z):
+    """합쳐진 마스크와 겹치는 상단 깊이 영역을 윗상자 후보로 찾는다."""
+    valid = np.isfinite(depth) & (depth > 0)
+    z = np.full(depth.shape, -np.inf, np.float32)
+    z[valid] = to_world(cam, depth, valid)[:, 2]
+    band = ((z >= top_z - 6) & (z <= top_z + 15)).astype(np.uint8)
+    band = cv2.morphologyEx(band, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    n, labels = cv2.connectedComponents(band)
+    if n < 2:
+        return None
+    counts = np.bincount(labels[merged_mask], minlength=n)
+    label = 1 + int(counts[1:].argmax())
+    return (labels == label) if counts[label] >= 20 else None
+
+
 def side_support(cfg, depth, boxes):
     """측면에서 윗물체와 받침의 점 수를 센다. 본 적 없는 상자의 자세를 만들지 않는다."""
     cam = camera(cfg, "support")
@@ -312,15 +327,18 @@ def side_support(cfg, depth, boxes):
     if len(points) == 0:
         raise ValueError("측면 카메라의 유효한 깊이 프레임이 필요합니다.")
     z0 = cfg["plane_height"]
+    below_margin = 6 if cfg.get("stack_recovery") else 2
     result = {}
     for box in boxes:
         poly = box.footprint()
-        low, high = poly.min(axis=0) - 2, poly.max(axis=0) + 2
-        z = points[np.all((points[:, :2] >= low) & (points[:, :2] <= high), axis=1), 2]
+        low, high = poly.min(axis=0), poly.max(axis=0)
+        xy, z = points[:, :2], points[:, 2]
+        near_below = np.all((xy >= low - below_margin) & (xy <= high + below_margin), axis=1)
+        near_above = np.all((xy >= low - 2) & (xy <= high + 2), axis=1)
         bottom = float(box.bottom)
         result[box.id] = dict(elevated=bottom >= z0 + 10,
-                              below=int(((z >= z0 + 6) & (z <= bottom - 4)).sum()),
-                              above=int(((z >= box.top + 12) & (z <= box.top + 110)).sum()))
+                              below=int((near_below & (z >= z0 + 6) & (z <= bottom - 4)).sum()),
+                              above=int((near_above & (z >= box.top + 12) & (z <= box.top + 110)).sum()))
     return result
 
 

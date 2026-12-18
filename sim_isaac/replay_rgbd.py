@@ -46,6 +46,7 @@ class Replay(Stage1Planning):
         self.pick_fails = {}
         self._stage1_picks = {}
         self._retry_depth = False
+        self._stack_push_used = False
 
     def plan_log(self, *args, **kwargs):
         pass
@@ -124,6 +125,11 @@ def feedback(rows):
         if after["decision"]["action"] == "stop":
             results.append({"frame": row["frame"], "action": action, "track": track,
                             "error_mm": None, "next_action": "stop", "reason": after["decision"].get("reason")})
+            continue
+        if action == "push" and "height" in cmd:
+            # 밀기 전 한 트랙이 여러 상자일 수 있어 새 검출과의 위치 오차를 채점하지 않는다.
+            results.append({"frame": row["frame"], "action": action, "track": track, "error_mm": None,
+                            "next_action": after["decision"]["action"], "reason": "stack_push_reobserved"})
             continue
         if track not in after["tracks"]:
             raise ValueError(f"{after['frame']}번 관측에서 {track} 추적 소실")

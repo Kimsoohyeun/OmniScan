@@ -7,9 +7,9 @@ import cv2
 import numpy as np
 
 import perception as perc
-from cell_logic import (FINGER_SPAN, FIXED_CLEAR, MAX_TILT, MOVING_CLEAR, Box, Tray,
+from cell_logic import (FINGER_SPAN, FIXED_CLEAR, MAX_TILT, MOVING_CLEAR, PUSH_GAP, Box, Push, Tray,
                         _blocked, _sep_axis_overlap, covered, grasps, grip_depth, pushes, rect)
-from so101 import FIXED_GAP, GRIP_DEPTH, pusher_tcp
+from so101 import FIXED_GAP, GRIP_DEPTH, pusher_tcp, rot_z
 
 LINE_GAP = 20.0  # 늘어놓을 때 앞뒤 박스 사이 (벨트 방향)
 LINE_GAP_TIGHT = 10.0  # LINE_GAP으로 놓을 자리가 없을 때의 간격
@@ -319,6 +319,8 @@ class Stage1Planning:
     def note_command(self, decision, boxes):
         """재시도 제한도 같은 관측·명령 이력만 쓴다. 같은 위치에서는 두 번까지 시도한다."""
         self.tracks.predict(decision, boxes)
+        if decision["action"] == "push" and "height" in decision:
+            self._stack_push_used = True
         if decision["action"] == "pick":
             n = decision["track"]
             b = next(b for b in boxes if b.id == n)
@@ -342,8 +344,90 @@ class Stage1Planning:
             return None
         return dict(action="advance", track=front.id, distance=round(distance, 2))
 
+    def downstream_stack_push(self, boxes, todo):
+        """한 번만 윗상자 높이에서 하류로 밀어 새 관측에서 집기 기회를 찾는다."""
+        if not self.cfg.get("stack_recovery") or self.blade is None or self._stack_push_used:
+            return None
+        ready = self.lined_up(boxes)
+        for b in todo:
+            evidence = self.side_evidence.get(b.id, {})
+            # 이미 분리해 놓은 하류 상자가 있어야 남은 적층에 밀기를 적용한다.
+            if not any(ready[o.id] and x_span(o)[0] > x_span(b)[1] for o in boxes) or evidence.get("above", 0) >= 24:
+                continue
+            levels = evidence.get("mask_levels_mm")
+            mask = self._perc_masks[b.id]
+            target = b
+            if levels:
+                mask = perc.upper_mask(self._perc_cam, self._perc_depth, mask, self.z0 + levels[-1])
+                if mask is None:
+                    continue
+                points = perc.to_world(self._perc_cam, self._perc_depth, mask)
+                if len(points) < 40:
+                    continue
+                (x, y), (length, width), angle = cv2.minAreaRect(points[:, :2].astype(np.float32))
+                if length < width:
+                    length, width, angle = width, length, angle + 90
+                bottom, top = self.z0 + levels[0], float(np.percentile(points[:, 2], 90))
+                target = Box(b.id, -1, np.array([x, y, (bottom + top) / 2]), rot_z(math.radians(angle)),
+                             (length, width, top - bottom))
+            elif not evidence.get("elevated") or evidence.get("below", 0) < 24 or b.tilt > MAX_TILT:
+                continue
+            candidate = self._downstream_push_path(target, boxes, mask)
+            if candidate is not None:
+                return candidate
+        return None
+
+    def _downstream_push_path(self, target, boxes, mask):
+        direction, _ = target.axes()
+        if direction[0] < 0:
+            direction = -direction
+        height = target.bottom + 10.0
+        if direction[0] < math.cos(YAW_OK) or target.top - height < 16:
+            return None
+        distance = 85.0
+        footprint = target.footprint()
+        landing = footprint + direction * distance
+        belt = self.cfg["belt"]
+        half_width = belt["width"] / 2 - 3.0
+        if (footprint[:, 0].min() < self.belt_start + 3 or
+                landing[:, 0].max() > min(self.belt_start + belt["length"] - 3, max(self.slot_xs) + 40) or
+                max(abs(footprint[:, 1]).max(), abs(landing[:, 1]).max()) > half_width):
+            return None
+        if any(o.id != target.id and _sep_axis_overlap(landing, o.footprint(), 3.0) for o in boxes):
+            return None
+        occupied, _, _ = perc.slot_occupied(self._perc_cam, self._perc_depth, self.z0,
+                                           target.center[:2] + direction * distance, np.ptp(landing, axis=0),
+                                           exclude_mask=mask)
+        if occupied:
+            return None
+        edge = float((footprint @ direction).min() - target.center[:2] @ direction)
+        start = target.center[:2] + direction * (edge - PUSH_GAP)
+        candidate = Push(target.id, start, direction, distance, 1, height)
+        blade_width, blade_thickness, _ = self.blade
+        span = distance + PUSH_GAP
+        sweep = rect(start + direction * (span - blade_thickness) / 2, direction,
+                     np.array([-direction[1], direction[0]]), (span + blade_thickness) / 2, blade_width / 2)
+        low = height - 4.0
+        if (_blocked(sweep, low, boxes, target.id, self.tray) or
+                not self._push_back_free(candidate, boxes, PUSH_FINGER_BACK, PUSH_FINGER_HALF_W, low) or
+                not self._push_back_free(candidate, boxes, PUSH_ROOT_BACK, PUSH_ROOT_HALF_W, low + 31.0)):
+            return None
+        arm, tcp = self.kinematics["arm1"], pusher_tcp(self.blade, self.finger_trim)
+        yaw = math.atan2(-direction[1], -direction[0])
+        a, b, c = (np.array([*xy, height]) for xy in (start, candidate.end, candidate.end - direction * 8))
+        up = np.array([0, 0, 70])
+        route = (a + up, a, b, c, c + up)
+        if not all(arm.solve_down(p, yaw, tcp) is not None for first, last in zip(route, route[1:])
+                   for p in np.linspace(first, last, math.ceil(np.linalg.norm(last - first) / 5.0) + 1)):
+            return None
+        return candidate
+
     def basic_choices(self, boxes, todo):
         """일반 집기 → 밀기 → 기운 박스 집기. 실행 중 닿지 않은 밀기만 다음 후보로 넘긴다."""
+        if (p := self.downstream_stack_push(boxes, todo)) is not None:
+            yield {"action": "push", "track": p.box_id, "distance": p.distance, "height": round(p.height, 2),
+                   "start": p.start.round(2).tolist(), "direction": p.direction.round(6).tolist()}, p
+            return
         blocked = getattr(self, "side_blocked", set())
         eligible = [b for b in todo if b.id not in blocked and self.fails(b) < 2 and self._stage1_picks.get(b.id, 0) < 3]
         for tilt in (MAX_TILT, PILE_MAX_TILT):
