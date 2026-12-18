@@ -10,6 +10,8 @@
 
 ![작업 셀 전체 모습](images/overview.png)
 
+실물 전환을 위한 [기본 구성과 전체 구성의 실행법 및 실측 비교표](SIM_TO_REAL.md)를 따로 정리했습니다.
+
 ## 작업 셀
 
 벨트는 **실측한 길이 450mm, 폭 150mm**입니다(2026-12-11). 박스는 80×40×40mm로, 벨트 위에서 한 바퀴 돌아도 양옆이 30mm씩 남고 모든 면에 표준 크기 바코드가 들어갑니다.
@@ -127,9 +129,9 @@ python sim_isaac/flow.py           # Stage 1~3 전체 흐름 (약 13분, 창 없
 python sim_isaac/flow_line.py      # 일렬 배치의 Stage 1~3 전체 흐름 (영상을 찍으면 약 30분, --no-movie면 약 20분, 창 없음). 결과는 sim_isaac/out/flow_line/, GIF는 gif/
 python sim_isaac/flow_line.py --only pile2 --no-movie   # 더미 없이 박스 하나를 스캔 지점에 놓고 Arm 2 동작만 (약 5~8분)
 python sim_isaac/surface_check.py  # 파손 검사 자체 시험 (numpy, OpenCV만 필요)
-python sim_isaac/trials.py run --seeds 0-19 --jobs 3   # 무작위 더미 20개 반복 (세 개씩 동시에 약 2시간 20분). 결과는 sim_isaac/out/trials/report.md
+python sim_isaac/trials.py run --seeds 0-19 --jobs 3   # 무작위 더미 20개 반복 (세 개씩 동시에 약 2시간 20분). 결과는 sim_isaac/out/trials/runs/<실행>/report.md
 python sim_isaac/trials.py selftest-density            # KPI 실험용 밀집도 3단계 더미 생성 자체 시험 (numpy만 필요)
-python sim_isaac/trials.py run --density mid --condition direct --stage1-only --seeds 100-119 --jobs 2   # KPI 실험 (결과: out/kpi/mid_direct/)
+python sim_isaac/trials.py run --density mid --condition direct --stage1-only --seeds 100-119 --jobs 2   # KPI 실험 (결과: out/kpi/mid_direct/runs/<실행>/)
 python sim_isaac/perception_data.py --samples 1500 --seed 1   # 분할 학습 데이터 (장면당 약 3초). 결과는 sim_isaac/out/perception/01/
 python sim_isaac/seg_train.py --epochs 8 --batch 2   # 분할 모델 미세 조정 (torch, torchvision 필요. RTX 4070 Ti SUPER에서 약 70분). 결과는 sim_isaac/out/seg/
 python sim_isaac/perception.py --val-only            # 정답 마스크 + 깊이로 위치, 방향, 층, 종류 계산 시험 (Isaac Sim 필요 없음)
@@ -181,7 +183,7 @@ C:\isaacsim\python.bat sim_isaac\box_motion_test.py --check --push --flip
 | `flow.py` | Stage 1~3 전체 흐름 (트레이 배치) |
 | `flow_line.py` | 일렬 배치의 Stage 1~3 전체 흐름. `flow.py`의 부품을 쓰고 배치에 따라 바뀌는 동작(벨트 위 줄 세우기, 벨트 이동, 손목 카메라 판독, 뒤집기, 턴테이블 비켜 서기)만 다시 씀. `--only pile2`로 박스 하나의 Arm 2 동작만 볼 수 있음 |
 | `surface_check.py` | 손목 카메라로 본 면을 편 영상과 같은 면의 등록 사진을 자리별로 비교하는 파손 검사. numpy, OpenCV만 씀 |
-| `trials.py` | 무작위 더미 설정을 만들고 `flow_line.py`를 여러 번 돌려 성공률 보고서(`out/trials/report.md`)를 씀 |
+| `trials.py` | 무작위 더미 설정을 만들고 `flow_line.py`를 여러 번 돌려 성공률 보고서(`out/trials/runs/<실행>/report.md`)를 씀 |
 | `perception_data.py` | 무작위 더미를 상부 카메라(RGB-D)와 보조 카메라(RGB)로 찍어 박스별 정답 마스크와 함께 저장 (분할 학습 데이터) |
 | `seg_train.py` | Mask R-CNN(COCO 사전 학습)을 박스 한 클래스로 미세 조정. Isaac Sim 없이 torch, torchvision, OpenCV만 씀 |
 | `perception.py` | 분할 마스크와 깊이로 박스마다 위치, 방향, 크기, 층, 종류를 구하고 정답과 비교. numpy, OpenCV만 씀(모델을 쓰면 torch) |
@@ -312,7 +314,7 @@ pile2는 받침을 옮기기 전에도 단독 시험에서는 넘어갔고 전�
 
 ### 무작위 더미 20개 반복 (`trials.py`)
 
-박스 4~6개짜리 무작위 더미 20개를 일렬 배치 흐름으로 처리했습니다. 상품(신상품은 더미마다 0~2개), 바코드 면(8%는 가림), 파손(DB 상품의 20%), 놓인 자리와 방향, 2층 박스를 seed마다 뽑습니다. 두 팔 모두 5축이고, 박스 위치는 시뮬레이션 정답값입니다. 결과 전체는 `out/trials/report.md`에 쓰입니다.
+박스 4~6개짜리 무작위 더미 20개를 일렬 배치 흐름으로 처리했습니다. 상품(신상품은 더미마다 0~2개), 바코드 면(8%는 가림), 파손(DB 상품의 20%), 놓인 자리와 방향, 2층 박스를 seed마다 뽑습니다. 두 팔 모두 5축이고, 박스 위치는 시뮬레이션 정답값입니다. 이전 실험의 결과는 `out/trials/report.md`에 보관했습니다. 새 실행은 `runs/<실행>/` 단위로 구분합니다.
 
 **박스 98개 중 96개(98%)가 기대한 곳으로 갔습니다** (커밋 `8cebc2c`, 움직이는 턱의 충돌 상자 위치 수정). 같은 20개 더미에서 PR #21을 처음 올린 코드는 63개(64%), 검사 카메라를 넣기 전 코드(`caf5ac3`)는 78개(80%), 검사 카메라와 짧은 손가락을 넣은 코드(`b4fa399`)는 93개(95%)였습니다. 20번 모두 중간에 멈추지 않았고, 처리 실패와 떨어뜨림은 0번입니다(`b4fa399`는 1번, 2번). 굴리기는 101번 중 5번 첫 시도에 실패했고 모두 다시 시도해 처리했습니다(`b4fa399` 99번 중 4번).
 
@@ -351,7 +353,8 @@ pile2는 받침을 옮기기 전에도 단독 시험에서는 넘어갔고 전�
   - `push` (`flow_line.py --human-remove`): 기존 밀고 집기 흐름에 사람 개입 규칙을 켭니다.
 - **사람 개입 규칙 (`--human-remove`)**: 한 박스를 2번 집지 못했거나 Arm 1이 집지도 밀지도 못하면 멈추지 않고, 집기 실패가 가장 많은 박스(같으면 가장 상류 박스) 하나를 사람이 치운 것으로 처리(벨트 밖 이동, 떨어뜨림으로 세지 않음)하고 이어 갑니다.
 - **Stage 1만 실행 (`--stage1-only`)**: Stage 1이 끝나면 판정 단계로 가지 않고 끝냅니다(벨트 길이에 다 들어가지 않아 자리가 없을 때는 줄에 선 앞 박스를 하류 배출로 처리하고 계속 진행).
-- **결과 폴더와 지표**: `sim_isaac/out/kpi/<density>_<condition>[_<perception>]/`에 설정 yaml, `flow_XX/`, 로그, `report.md`·`report.json`이 쌓입니다. 보고서는 로봇만으로 줄 세운 비율, 집기 성공률(성공/시도), 더미당 밀기 횟수(평균·분포), 사람이 치운 박스 수·손댄 더미 수, 이중 처리(집어 올릴 때 다른 박스가 10mm 넘게 같이 들림), 떨어뜨림, 박스당 Stage 1 시뮬레이션 시간, (끝까지 실행이면) 1차 통과 판독률·최종 판독률·기대한 곳으로 감·개당 처리 시간·처리량을 집계합니다.
+- **결과 폴더와 지표**는 `sim_isaac/out/kpi/<density>_<condition>[_<perception>]/runs/<실행>/`에 보관합니다. `batch.json`이 있는 실행 폴더를 `python sim_isaac/trials.py report --batch 실행폴더`로 다시 집계합니다. 누락·손상된 seed를 제외하면 원인과 번호를 보고하고 종료 코드 1을 반환합니다. [실험 보관과 재생 절차](SIM_TO_REAL.md)를 참고하세요.
+- **집계**에서는 들어 올림과 놓기, 개입 후까지 포함한 정렬 수와 개입 없이 전부 정렬한 더미 수를 구분합니다. 밀기, 이중 집기, 낙하와 가상 배출도 따로 셉니다. 전체 실행의 첫 촬영은 Arm 1 처리 후입니다. 개입 없는 기준선의 1차 통과 판독과 구분합니다.
 
 ```bash
 python sim_isaac/trials.py selftest-density
@@ -407,7 +410,7 @@ python sim_isaac/trials.py run --density mid --condition push   --seeds 100-119 
 - `model`에서 더 놓친 3개는 모두 seed 8입니다. 큰 인지 오차가 아니라 작은 차이가 물리 결과를 거쳐 커진 경우입니다. `gt`와 `model`이 같은 박스를 똑같이 20mm 밀었는데, 시작 위치가 1mm쯤 달라 실제로 움직인 거리가 44mm와 38mm로 갈렸습니다. 그 뒤 다음 박스(`pile1`)를 12mm 어긋나게 놓았고, 남은 두 박스를 집지도 밀지도 못하게 되어 사람을 불렀습니다(박스 3개 처리 안 됨). 밀기 결과를 다시 찍어 확인하고 계획을 고치는 단계가 없다는 뜻이며, 고치지 않고 기록으로 남깁니다.
 - `mask`의 위치 오차가 `model`보다 조금 큰 것은 정답 마스크가 가려진 가장자리까지 포함해 윗면 점이 섞이기 때문으로 보입니다. 확인하지는 않았습니다.
 - 인지 시간은 셀이 일한 시간(시뮬레이션 시간)에 넣지 않았습니다. 실물에서는 Arm 1이 다음 동작을 고를 때마다 약 1초가 더해질 수 있습니다. 상부 카메라 렌더 시간이 포함된 값이라 실물 추론 시간과는 다릅니다.
-- 인지는 Arm 1(Stage 1) 계획에만 씁니다. Arm 2, 판정, 결과 확인은 정답값입니다. 인지 결과를 기록용 박스 이름 순으로 정렬한 비교용 가정이 있어, 실물의 처리 순서와 다를 수 있습니다.
+- 이 비교 실험의 전체 구성에서는 Arm 1만 카메라로 계획하고 정답과 짝지은 이름으로 동점을 처리합니다. Arm 2, 판정, 결과 확인에도 정답값을 씁니다. [기본 구성의 model 모드](SIM_TO_REAL.md)는 Arm 1 대상 선택에 관측 좌표와 추적 ID를 사용합니다.
 - 결과 보관: `out/trials/code_2d58402/`, `out/trials_mask/code_2d58402/`, `out/trials_model/code_2d58402/` (레포에 넣지 않음).
 
 ![상부 RGB-D 인지 세 모드 비교](images/rgbd_perception_modes.png)

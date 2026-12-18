@@ -12,6 +12,7 @@ Isaac Sim 없이 numpy와 OpenCV만 쓴다. 지금 흐름(flow_line.py)이 쓰�
      박스 가운데를 법선 방향으로 높이의 반만큼 내린다.
   3. 종류: 박스 종류 표(box_types)의 모든 종류와 눕는 방향 중 윗면 가로세로와 높이가 가장 잘 맞는 것.
      높이는 윗면 높이 그대로(1층)이거나, 아래에 다른 박스가 있으면 그 박스의 윗면 높이를 뺀 것(2층)으로 본다.
+     아래 박스를 분할하지 못한 경우에는 마스크 주위에 드러난 수평면의 깊이도 후보로 쓴다.
   4. 깊이에는 Astra S를 흉내 낸 잡음(거리 제곱에 비례하는 표준편차, 모서리 근처 빈 픽셀)을 얹어 시험한다.
 
 가정
@@ -28,6 +29,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from incline import input_area
 
 HERE = Path(__file__).resolve().parent
 TOP_BAND = 4.0  # 윗면으로 볼 높이 폭 (mm)
@@ -45,12 +47,12 @@ MIN_FACE = 22.0  # 기운 윗면의 짧은 변이 이보다 짧으면 (가장 �
 # 걸쳐도 150~800개 이상이 z0+5mm를 넘는다. 따라서 유효 깊이 픽셀의 3%(최소 80개) 이상이면 미검출 박스가 있는 것으로 본다.
 SLOT_DEPTH_HEIGHT = 5.0  # 벨트면보다 이만큼(mm) 넘게 높으면 물체 점으로 본다
 SLOT_DEPTH_MIN_PTS = 80  # 최소 점 개수 (작은 박스 발자국에서 잡음 오검출 차단)
-SLOT_DEPTH_FRAC = 0.03   # 발자국 유효 깊이 픽셀 대비 비율 문턱 (빈 벨트 잡음 ~0.58%의 약 5배)
+SLOT_DEPTH_FRAC = 0.03   # 발자국 유효 깊이 픽셀 대비 비율 문턱 (공간 필터 적용 전 기준)
 SLOT_DEPTH_MARGIN = 5.0  # 놓을 박스 발자국 사방에 더하는 여유 (mm, LINE_GAP_TIGHT=10mm의 절반)
 
 
 def camera(cfg: dict, name: str = "top") -> dict:
-    """설정의 고정 카메라 (workcell_scene.line_cameras와 같은 식). 화면 가로가 hfov."""
+    """설정의 고정 카메라. 실물 재생은 정합 영상의 내부 보정값을 받을 수 있다."""
     c = cfg["cameras"][name]
     z0 = cfg["plane_height"]
     eye = np.array(c["eye"], float) + [0, 0, z0]
@@ -60,27 +62,44 @@ def camera(cfg: dict, name: str = "top") -> dict:
     right /= np.linalg.norm(right)
     down = np.cross(fwd, right)
     w, h = c["resolution"]
-    f = (w / 2) / math.tan(math.radians(c["hfov"] / 2))
-    return {"eye": eye, "R": np.stack([right, down, fwd]), "f": f, "cx": w / 2, "cy": h / 2, "res": (w, h)}
+    if "intrinsics" in c:
+        intrinsic = c["intrinsics"]
+        if not isinstance(intrinsic, dict) or intrinsic.keys() != {"fx", "fy", "cx", "cy"}:
+            raise ValueError("intrinsics에는 fx, fy, cx, cy를 픽셀 단위로 지정하세요.")
+        try:
+            fx, fy, cx, cy = (float(intrinsic[k]) for k in ("fx", "fy", "cx", "cy"))
+        except (TypeError, ValueError) as exc:
+            raise ValueError("카메라 내부 보정값은 숫자로 지정하세요.") from exc
+        if not np.isfinite([fx, fy, cx, cy]).all() or min(fx, fy) <= 0:
+            raise ValueError("카메라 내부 보정값은 유한해야 하며 초점거리는 양수여야 합니다.")
+        # OpenCV의 정수 픽셀 중심을 기존 영상 경계 기준 좌표로 옮긴다.
+        cx, cy = cx + 0.5, cy + 0.5
+    else:
+        fx = fy = (w / 2) / math.tan(math.radians(c["hfov"] / 2))
+        cx, cy = w / 2, h / 2
+    return {"eye": eye, "R": np.stack([right, down, fwd]), "fx": fx, "fy": fy,
+            "cx": cx, "cy": cy, "res": (w, h)}
 
 
 def to_world(cam: dict, depth: np.ndarray, mask: np.ndarray) -> np.ndarray:
     """마스크 안의 픽셀을 월드 좌표 점으로 (mm). depth는 영상 평면까지의 거리 (mm)."""
     v, u = np.nonzero(mask & np.isfinite(depth) & (depth > 0))
     z = depth[v, u].astype(float)
-    pc = np.stack([(u + 0.5 - cam["cx"]) / cam["f"] * z, (v + 0.5 - cam["cy"]) / cam["f"] * z, z], 1)
+    pc = np.stack([(u + 0.5 - cam["cx"]) / cam["fx"] * z, (v + 0.5 - cam["cy"]) / cam["fy"] * z, z], 1)
     return pc @ cam["R"] + cam["eye"]
 
 
 def project(cam: dict, pts: np.ndarray) -> np.ndarray:
     pc = (np.asarray(pts, float) - cam["eye"]) @ cam["R"].T
-    return np.stack([cam["f"] * pc[:, 0] / pc[:, 2] + cam["cx"], cam["f"] * pc[:, 1] / pc[:, 2] + cam["cy"]], 1)
+    return np.stack([cam["fx"] * pc[:, 0] / pc[:, 2] + cam["cx"], cam["fy"] * pc[:, 1] / pc[:, 2] + cam["cy"]], 1)
 
 
-def astra_noise(depth: np.ndarray, rng: np.random.Generator) -> np.ndarray:
+def astra_noise(depth: np.ndarray, rng: np.random.Generator, sigma_scale: float = 1.0) -> np.ndarray:
     """Astra S 비슷한 깊이 잡음: 표준편차 = 1.5mm × (거리/500mm)², 1mm 단위로 끊음, 깊이가 크게 바뀌는 모서리 근처 20%는 빈 값(0)."""
+    if not math.isfinite(sigma_scale) or sigma_scale < 0:
+        raise ValueError("깊이 잡음 배율은 유한한 0 이상의 값이어야 한다")
     d = depth.astype(np.float32)
-    noisy = d + rng.normal(0, 1, d.shape) * 1.5 * (d / 500) ** 2
+    noisy = d + rng.normal(0, 1, d.shape) * (1.5 * sigma_scale) * (d / 500) ** 2
     noisy = np.round(noisy)
     edge = cv2.morphologyEx(d, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 8
     edge = cv2.dilate(edge.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
@@ -99,8 +118,10 @@ def shapes(cfg: dict) -> list[tuple[str, tuple[float, float], float]]:
     return out
 
 
-def top_plane(pts: np.ndarray, rng: np.random.Generator, iters: int = 80) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """RANSAC으로 점이 가장 많이 놓인 평면 (법선이 수직에서 50도 안). (위쪽 법선, 평면 위 한 점, 평면에 놓인 점 표시)."""
+def top_plane(pts: np.ndarray, rng: np.random.Generator, iters: int = 80, *,
+              max_tilt_deg: float = 50.0) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """기울기 한도 안에서 점을 가장 많이 담는 평면을 RANSAC으로 찾는다."""
+    min_up = math.cos(math.radians(max_tilt_deg))
     best = None
     for _ in range(iters):
         a, b, c = pts[rng.choice(len(pts), 3, replace=False)]
@@ -108,7 +129,7 @@ def top_plane(pts: np.ndarray, rng: np.random.Generator, iters: int = 80) -> tup
         if np.linalg.norm(n) < 1e-6:
             continue
         n = n / np.linalg.norm(n) * (1 if n[2] >= 0 else -1)
-        if n[2] < math.cos(math.radians(50)):
+        if n[2] < min_up:
             continue
         near = np.abs((pts - a) @ n) < PLANE_TOL
         score = (int(near.sum()), float(pts[near, 2].mean()))  # 같은 개수면 높은 면
@@ -157,16 +178,40 @@ def measure(cam: dict, depth: np.ndarray, mask: np.ndarray, z0: float, rng: np.r
             "normal": np.array([0.0, 0.0, 1.0]), "tilt": 0.0}
 
 
-def classify(found: list[dict], cfg: dict) -> None:
+def _support_height(cam: dict, depth: np.ndarray, mask: np.ndarray, z0: float, top_h: float, heights: set) -> float | None:
+    """가려진 아래 박스의 노출된 윗면을 찾는다. 옆 박스일 수도 있으므로 분류 후보로만 쓴다."""
+    # 마스크 둘레 약 15mm에서 알려진 박스 높이와 맞는 수평면을 찾는다.
+    distance = cam["eye"][2] - z0 - top_h
+    if distance < 15:  # 카메라 바로 앞의 잘못된 깊이
+        return None
+    rx, ry = (max(1, round(15 * cam[k] / distance)) for k in ("fx", "fy"))
+    ring = cv2.dilate(mask.astype(np.uint8), np.ones((2 * ry + 1, 2 * rx + 1), np.uint8)).astype(bool) & ~mask
+    z = to_world(cam, depth, ring)[:, 2] - z0
+    candidates = [h for h in heights if h + min(heights) <= top_h + TOP_BAND]
+    if not candidates:
+        return None
+    count, h = max((np.count_nonzero(np.abs(z - h) <= TOP_BAND), h) for h in candidates)
+    if count < SLOT_DEPTH_MIN_PTS:
+        return None
+    return float(np.percentile(z[np.abs(z - h) <= TOP_BAND], 95))  # measure와 같은 기준
+
+
+def classify(found: list[dict], cfg: dict, *, cam=None, depth=None, masks=None) -> None:
     """종류, 높이, 층을 고른다. 높은 것부터: 아래에 있는(윗면이 더 낮고 겹치는) 박스의 윗면 높이를 받침으로 본다."""
     cands = shapes(cfg)
-    for k, f in enumerate(found):
+    heights = {h for _, _, h in cands}
+    for f in found:
         supports = [0.0]
         for o in found:
             if o is not f and o["top_h"] < f["top_h"] - 10:
                 d = np.linalg.norm(o["xy"] - f["xy"])
                 if d < (max(o["top"]) + max(f["top"])) / 2:
                     supports.append(o["top_h"])
+        inferred = None
+        if depth is not None and len(supports) == 1 and f["tilt"] < TILT_MIN and f["top_h"] >= 2 * min(heights) - TOP_BAND:
+            inferred = _support_height(cam, depth, masks[f["mask_index"]], cfg["plane_height"], f["top_h"], heights)
+            if inferred is not None:
+                supports.append(inferred)
         best = None
         # 기운 박스는 윗면 가운데 높이가 기댄 자세에 따라 달라 높이는 약하게 본다 (윗면 크기는 평면 좌표로 바로 잰다)
         h_weight = 1.5 if f["tilt"] < TILT_MIN else 0.3
@@ -175,6 +220,8 @@ def classify(found: list[dict], cfg: dict) -> None:
                 # 위에서 보이는 윗면은 가려진 만큼 작게 재므로 큰 쪽으로 어긋나는 것만 크게 벌한다
                 err = abs(f["top_h"] - s - h * f["normal"][2]) * h_weight + max(0, f["top"][0] - tl) + max(0, f["top"][1] - tw) \
                     + 0.4 * max(0, tl - f["top"][0]) + 0.4 * max(0, tw - f["top"][1])
+                if s == inferred:
+                    err += h_weight * TOP_BAND  # 주변 면이 있어도 1층보다 오차가 확실히 작을 때만 채택
                 if best is None or err < best[0]:
                     best = (err, kind, h, s)
         top_center = np.array([*f["xy"], f["top_h"]])
@@ -190,7 +237,7 @@ def perceive(cfg: dict, depth: np.ndarray, masks: list[np.ndarray]) -> list[dict
         if r is not None:
             r["mask_index"] = i
             found.append(r)
-    classify(found, cfg)
+    classify(found, cfg, cam=cam, depth=depth, masks=masks)
     return found
 
 
@@ -198,7 +245,7 @@ def perceive_belt(cfg: dict, depth: np.ndarray, masks: list[np.ndarray], margin:
     """상부 카메라에서 벨트 구역 안의 박스만 측정하고 종류·층을 분류한다 (턴테이블·트레이 위 박스는 제외)."""
     cam = camera(cfg)
     z0 = cfg["plane_height"]
-    belt = cfg["belt"]
+    belt = input_area(cfg)
     cx, half_l, half_w = float(belt["center_x"]), belt["length"] / 2 + margin, belt["width"] / 2 + margin
     found = []
     for i, m in enumerate(masks):
@@ -206,14 +253,99 @@ def perceive_belt(cfg: dict, depth: np.ndarray, masks: list[np.ndarray], margin:
         if r is not None and abs(float(r["xy"][0]) - cx) <= half_l and abs(float(r["xy"][1])) <= half_w:
             r["mask_index"] = i
             found.append(r)
-    classify(found, cfg)
+    classify(found, cfg, cam=cam, depth=depth, masks=masks)
     return found
+
+
+def insufficient_depth(cfg, cam, depth, masks):
+    """벨트와 그 위 80mm 공간을 투영해 측정 대상인 마스크만 확인한다."""
+    belt = input_area(cfg)
+    corners = [[belt["center_x"] + sx * (belt["length"] / 2 + 20),
+                sy * (belt["width"] / 2 + 20), cfg["plane_height"] + z]
+               for sx in (-1, 1) for sy in (-1, 1) for z in (0, 80)]
+    hull = cv2.convexHull(np.rint(project(cam, corners)).astype(np.int32))
+    roi = np.zeros(depth.shape, np.uint8)
+    cv2.fillConvexPoly(roi, hull, 1)
+    valid = np.isfinite(depth) & (depth > 0)
+    for mask in masks:
+        region = mask & roi
+        area = np.count_nonzero(region)
+        if area >= 15 and np.count_nonzero(valid & region) < max(15, area * 0.5):
+            return True
+    return False
+
+
+def mask_top_levels(cam, depth, mask, z0) -> list[float]:
+    """한 마스크에서 서로 높이가 다른 두 윗면을 확인한다."""
+    interior = cv2.erode(mask.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    points = to_world(cam, depth, interior)
+    points = points[points[:, 2] >= z0 + 10]  # 벨트 깊이와 가장자리 잡음 제외
+    min_points = max(80, len(points) * 0.10)
+    rng = np.random.default_rng(0)
+    levels = []
+    max_tilt_deg = 12.0
+    for _ in range(2):
+        if len(points) < min_points:
+            return []
+        # 층을 잇는 경사면이 윗면 후보를 이기지 못하도록 평면 선택부터 제한한다.
+        plane = top_plane(points, rng, max_tilt_deg=max_tilt_deg)
+        if plane is None:
+            return []
+        normal, center, on_plane = plane
+        if normal[2] < math.cos(math.radians(max_tilt_deg)) or on_plane.sum() < min_points:
+            return []
+        _, size, _ = cv2.minAreaRect(points[on_plane, :2].astype(np.float32))
+        if min(size) < 8:
+            return []
+        levels.append(float(center[2] - z0))
+        points = points[~on_plane]
+    return sorted(round(z, 1) for z in levels) if abs(levels[0] - levels[1]) >= 15 else []
+
+
+def upper_mask(cam, depth, merged_mask, top_z):
+    """합쳐진 마스크와 겹치는 상단 깊이 영역을 윗상자 후보로 찾는다."""
+    valid = np.isfinite(depth) & (depth > 0)
+    z = np.full(depth.shape, -np.inf, np.float32)
+    z[valid] = to_world(cam, depth, valid)[:, 2]
+    band = ((z >= top_z - 6) & (z <= top_z + 15)).astype(np.uint8)
+    band = cv2.morphologyEx(band, cv2.MORPH_CLOSE, np.ones((5, 5), np.uint8))
+    n, labels = cv2.connectedComponents(band)
+    if n < 2:
+        return None
+    counts = np.bincount(labels[merged_mask], minlength=n)
+    label = 1 + int(counts[1:].argmax())
+    return (labels == label) if counts[label] >= 20 else None
+
+
+def side_support(cfg, depth, boxes):
+    """측면에서 윗물체와 받침의 점 수를 센다. 본 적 없는 상자의 자세를 만들지 않는다."""
+    cam = camera(cfg, "support")
+    w, h = cam["res"]
+    if depth is None or depth.shape != (h, w):
+        raise ValueError("측면 카메라 해상도에 맞는 깊이 프레임이 필요합니다.")
+    points = to_world(cam, depth, np.ones(depth.shape, bool))
+    if len(points) == 0:
+        raise ValueError("측면 카메라의 유효한 깊이 프레임이 필요합니다.")
+    z0 = cfg["plane_height"]
+    below_margin = 6 if cfg.get("stack_recovery") else 2
+    result = {}
+    for box in boxes:
+        poly = box.footprint()
+        low, high = poly.min(axis=0), poly.max(axis=0)
+        xy, z = points[:, :2], points[:, 2]
+        near_below = np.all((xy >= low - below_margin) & (xy <= high + below_margin), axis=1)
+        near_above = np.all((xy >= low - 2) & (xy <= high + 2), axis=1)
+        bottom = float(box.bottom)
+        result[box.id] = dict(elevated=bottom >= z0 + 10,
+                              below=int((near_below & (z >= z0 + 6) & (z <= bottom - 4)).sum()),
+                              above=int((near_above & (z >= box.top + 12) & (z <= box.top + 110)).sum()))
+    return result
 
 
 def slot_occupied(cam: dict, depth: np.ndarray, z0: float, center_xy, size_xy,
                   margin: float = SLOT_DEPTH_MARGIN, exclude_mask: np.ndarray | None = None) -> tuple[bool, int, int]:
     """놓을 자리 발자국(size_xy + 사방 margin) 안에 벨트면(z0)보다 SLOT_DEPTH_HEIGHT 넘게 높은 깊이 점이
-    문턱값 이상 있는지 확인한다 (분할이 못 찾은 박스 검출). 반환: (차지함 여부, 높은 점 수, 발자국 유효 점 수)."""
+    문턱값 이상 있거나 깊이가 부족하면 후보에서 제외한다. 반환: (제외 여부, 높은 점 수, 발자국 유효 점 수)."""
     cx, cy = float(center_xy[0]), float(center_xy[1])
     hx, hy = float(size_xy[0]) / 2 + margin, float(size_xy[1]) / 2 + margin
     # 시차(parallax)를 고려해 바닥(z0)과 최대 높이(z0+80)의 8개 꼭짓점을 투영해 픽셀 ROI를 잡는다
@@ -226,21 +358,37 @@ def slot_occupied(cam: dict, depth: np.ndarray, z0: float, center_xy, size_xy,
     v0 = max(0, int(math.floor(float(px[:, 1].min()))) - 2)
     v1 = min(h, int(math.ceil(float(px[:, 1].max()))) + 2)
     if u0 >= u1 or v0 >= v1:
-        return False, 0, 0
+        return True, 0, 0
+    # 벨트 바닥에 투영한 영역의 절반 이상이 관측돼야 빈자리로 판단한다.
+    polygon = cv2.convexHull(np.rint(px[::2]).astype(np.int32))
+    region = np.zeros((v1 - v0, u1 - u0), np.uint8)
+    cv2.fillConvexPoly(region, polygon - np.array([u0, v0], np.int32), 1)
     roi = np.zeros((h, w), bool)
     roi[v0:v1, u0:u1] = True
     if exclude_mask is not None:
         # 옮기려는 박스 자신의 마스크와 경계(3px)는 제외한다
         excl = cv2.dilate(exclude_mask.astype(np.uint8), np.ones((7, 7), np.uint8)).astype(bool)
         roi &= ~excl
+    patch = depth[v0:v1, u0:u1]
+    visible = region & roi[v0:v1, u0:u1]
+    support = np.count_nonzero(visible & np.isfinite(patch) & (patch > 0))
+    if support < max(SLOT_DEPTH_MIN_PTS, cv2.contourArea(polygon) * 0.5):
+        return True, 0, 0
     pts = to_world(cam, depth, roi)
-    if len(pts) == 0:
-        return False, 0, 0
     in_fp = (np.abs(pts[:, 0] - cx) <= hx) & (np.abs(pts[:, 1] - cy) <= hy)
     n_valid = int(in_fp.sum())
-    if n_valid == 0:
-        return False, 0, 0
-    n_high = int((pts[in_fp, 2] > z0 + SLOT_DEPTH_HEIGHT).sum())
+    if n_valid < SLOT_DEPTH_MIN_PTS:
+        return True, 0, 0
+    # 5mm 바로 위의 산발적인 잡음은 3×3 이웃 과반이 높을 때만 센다.
+    # 15mm 이상 돌출한 점은 이웃 유무와 무관하게 유지한다.
+    height = pts[:, 2] - z0
+    high = in_fp & (height > SLOT_DEPTH_HEIGHT)
+    v, u = np.nonzero(roi & np.isfinite(depth) & (depth > 0))
+    local = np.zeros(region.shape, np.uint8)
+    local[v - v0, u - u0] = high
+    votes = cv2.boxFilter(local, -1, (3, 3), normalize=False, borderType=cv2.BORDER_CONSTANT)
+    supported = votes[v - v0, u - u0] >= 5
+    n_high = int(np.count_nonzero(high & (supported | (height >= 15))))
     thr = max(SLOT_DEPTH_MIN_PTS, int(SLOT_DEPTH_FRAC * n_valid))
     return n_high >= thr, n_high, n_valid
 
@@ -365,6 +513,12 @@ def yaw_error(est: float, rot: np.ndarray, top_dims, size=None) -> float:
     return math.degrees(min(d, period - d))
 
 
+def gt_layer(box: dict) -> int:
+    """평가 전용. 벨트에서 박스 최저점까지 5mm 미만이면 바닥층이다 (LineFlow.lined_up과 동일)."""
+    vertical_half = float(np.abs(box["rot"][2]) @ np.asarray(box["size"]) / 2)
+    return int(box["height"] - vertical_half >= 5.0)
+
+
 def gt_top_dims(box: dict) -> tuple[float, float]:
     R = np.asarray(box["rot"])
     vertical = int(np.argmax(np.abs(R[2, :])))
@@ -387,12 +541,14 @@ def evaluate(cfg: dict, folders: list[Path], model=None, noise: bool = True, lim
     rng = np.random.default_rng(0)
     stats = {"gt": 0, "found": 0, "pos": [], "yaw": [], "layer_ok": 0, "type_ok": 0, "visible_gt": 0, "false": 0,
              "open_pos": [], "open_yaw": [], "open_type": [], "confusion": {}}
+    before_type = before_layer = scene_count = 0
     for folder in folders:
         meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
         for scene in meta[: limit or None]:
             stem = folder / f"{scene['sample']:05d}"
             if only is not None and stem.resolve() not in only:
                 continue
+            scene_count += 1
             depth = np.load(f"{stem}_top_depth.npy").astype(np.float32)
             if noise:
                 depth = astra_noise(depth, rng)
@@ -403,6 +559,9 @@ def evaluate(cfg: dict, folders: list[Path], model=None, noise: bool = True, lim
                 rgb = cv2.imread(f"{stem}_top.png")[..., ::-1].copy()
                 masks = [p["mask"] for p in seg_train.predict(model, rgb)]
             found = perceive(cfg, depth, masks)
+            # 같은 마스크와 깊이에서 지지면 보정 하나만 빼서 비교한다.
+            before = [dict(f) for f in found]
+            classify(before, cfg)
             gts = [gt_mask == i for i in range(1, len(scene["boxes"]) + 1)]
             pairs = seg_train.match([masks[f["mask_index"]] for f in found], gts, 0.3)
             stats["gt"] += len(scene["boxes"])
@@ -413,8 +572,10 @@ def evaluate(cfg: dict, folders: list[Path], model=None, noise: bool = True, lim
                 f, b = found[i], scene["boxes"][j]
                 stats["pos"].append(float(np.linalg.norm(f["center"][:2] - np.array(b["center"][:2]))))
                 stats["yaw"].append(yaw_error(f["yaw"], b["rot"], gt_top_dims(b), b["size"]))
-                gt_layer = int(b["height"] > max(b["size"]) / 2 + 8)
-                stats["layer_ok"] += f["layer"] == gt_layer
+                layer = gt_layer(b)
+                before_layer += before[i]["layer"] == layer
+                before_type += before[i]["type"] == b["type"]
+                stats["layer_ok"] += f["layer"] == layer
                 stats["type_ok"] += f["type"] == b["type"]
                 key = f"{b['type']}->{f['type']}"
                 if f["type"] != b["type"]:
@@ -424,7 +585,10 @@ def evaluate(cfg: dict, folders: list[Path], model=None, noise: bool = True, lim
                     stats["open_yaw"].append(stats["yaw"][-1])
                     stats["open_type"].append(f["type"] == b["type"])
     n = max(stats["found"], 1)
-    return {"scenes_boxes": stats["gt"], "visible": stats["visible_gt"], "found": stats["found"], "false": stats["false"],
+    return {"support_comparison": {"scenes": scene_count, "matched": stats["found"],
+                                   "without": {"type_correct": before_type, "layer_correct": before_layer},
+                                   "with": {"type_correct": stats["type_ok"], "layer_correct": stats["layer_ok"]}},
+            "scenes_boxes": stats["gt"], "visible": stats["visible_gt"], "found": stats["found"], "false": stats["false"],
             "pos_mm_median": float(np.median(stats["pos"])) if stats["pos"] else None,
             "pos_mm_p95": float(np.percentile(stats["pos"], 95)) if stats["pos"] else None,
             "yaw_deg_median": float(np.median(stats["yaw"])) if stats["yaw"] else None,
@@ -457,7 +621,7 @@ def main() -> None:
     only = None
     if args.val_only:
         import seg_train
-        stems = sorted({s for s, _ in seg_train.samples()})
+        stems = sorted({s for s, _ in seg_train.samples(HERE / args.data)})
         only = {s.resolve() for s in stems[-max(1, len(stems) // 10):]}
     res = evaluate(cfg, folders, model, noise=not args.no_noise, limit=args.limit, only=only)
     print(json.dumps(res, ensure_ascii=False, indent=1, default=float))

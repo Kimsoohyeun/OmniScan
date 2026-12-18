@@ -14,7 +14,7 @@ from pathlib import Path
 import numpy as np
 from pxr import Gf, PhysxSchema, Sdf, Usd, UsdGeom, UsdPhysics, UsdShade
 from scipy.spatial.transform import Rotation
-from so101 import GRIPPER, So101, collision_boxes, finger_spec, finger_tip_z, wedge_pad, write_simple_urdf
+from so101 import GRIPPER, PUSHER_X, So101, collision_boxes, finger_spec, finger_tip_z, wedge_pad, write_simple_urdf
 
 # 서보를 흉내 낸 값. 실물에서 잰 값이 아니다
 ARM_STIFFNESS, ARM_DAMPING = 1000.0, 40.0  # Nm/rad, Nm·s/rad
@@ -23,7 +23,6 @@ JOINT_SPEED = 1.6  # 빈 곳을 움직일 때 관절의 최고 속도 (rad/s)
 LINE_STEP = 5.0  # 직선 이동을 나누는 간격 (mm)
 PARK_DEG = (0, -100, 92, 70, 0)  # 대기 자세: 팔을 어깨 위로 접는다. 어깨 회전은 설정에서 정한다
 PARK_GRIPPER_DEG = -10
-PUSHER_X = -25.0  # 푸셔 판의 안쪽 면 (gripper_link의 x). 고정 손가락 바깥쪽이다
 COLORS = {"arm1": (0.95, 0.75, 0.1), "arm2": (0.9, 0.35, 0.2)}
 
 
@@ -156,6 +155,10 @@ class ArmDriver:
         self.body.set_dof_max_efforts([self._spread(effort)])
         self.park_q = park_q(self.kin, arm["park_pan"])
         self.target = np.array([*self.park_q, math.radians(PARK_GRIPPER_DEG)])
+        self.play = None
+        if "joint_error" in arm:
+            from calibration import JointPlay
+            self.play = JointPlay(self.park_q, **arm["joint_error"])
         self.body.set_dof_positions([self._spread(self.target)])
         self._send()
 
@@ -167,7 +170,10 @@ class ArmDriver:
         return out
 
     def _send(self) -> None:
-        self.body.set_dof_position_targets([self._spread(self.target)])
+        sent = self.target.copy()
+        if self.play is not None:
+            sent[:-1] = self.play.step(sent[:-1], self.kin.lower, self.kin.upper)
+        self.body.set_dof_position_targets([self._spread(sent)])
 
     def joints(self) -> np.ndarray:
         """지금 관절각 (관절 n개, 그리퍼), rad."""
@@ -188,7 +194,7 @@ class ArmDriver:
             self._send()
             self.tick()
 
-    def follow(self, path: list[np.ndarray], mm_per_s: float, length_mm: float) -> None:
+    def follow(self, path: list[np.ndarray], mm_per_s: float, length_mm: float, *, on_tick=None) -> None:
         """촘촘한 관절각 목록을 일정한 손끝 속도로 따라간다."""
         path = [self.target[:-1].copy(), *path]
         n = max(len(path), round(length_mm / mm_per_s * 60))
@@ -198,8 +204,10 @@ class ArmDriver:
             self.target[:-1] = path[k] + (path[k + 1] - path[k]) * (u - k)
             self._send()
             self.tick()
+            if on_tick is not None:
+                on_tick(i, n)
 
-    def line(self, solve, start, end, mm_per_s: float = 80.0) -> None:
+    def line(self, solve, start, end, mm_per_s: float = 80.0, *, on_tick=None) -> None:
         """start에서 end까지 직선으로 간다. solve(점) -> 관절각. 도중에 못 가는 점이 있으면 움직이지 않고 오류를 낸다."""
         start, end = np.asarray(start, float), np.asarray(end, float)
         length = float(np.linalg.norm(end - start))
@@ -211,7 +219,7 @@ class ArmDriver:
             if q is None:
                 raise Unreachable(f"{self.name}이 {np.round(point).tolist()}에 닿지 않는다")
             path.append(q)
-        self.follow(path, mm_per_s, length)
+        self.follow(path, mm_per_s, length, on_tick=on_tick)
 
     def through(self, solve, points, mm_per_s: float = 80.0) -> None:
         """점 목록을 차례로 지난다. 도중에 못 가는 점이 있으면 움직이지 않고 오류를 낸다."""
@@ -246,8 +254,3 @@ class ArmDriver:
 
 class Unreachable(RuntimeError):
     """팔이 닿지 않는 자리로 가라는 요청."""
-
-
-def pusher_tcp(pusher, trim: float = 0.0) -> np.ndarray:
-    """푸셔 판 바깥 면의 가운데에서 아래 끝으로 4mm 위인 점 (gripper_link 좌표). 미는 방향은 gripper_link의 -x다."""
-    return np.array([PUSHER_X - pusher[1], 0.0, finger_tip_z(trim) + 4.0])

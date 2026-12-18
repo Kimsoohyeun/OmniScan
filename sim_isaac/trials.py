@@ -1,8 +1,8 @@
 """여러 무작위 더미로 일렬 배치 흐름을 되풀이해 성공률을 낸다. Isaac Sim은 실행마다 따로 띄운다 (python 하나에 장면 하나).
 
-실행: python sim_isaac/trials.py make --seeds 0-19         (더미 설정만 만든다: out/trials/workcell_trial_XX.yaml)
+실행: python sim_isaac/trials.py make --seeds 0-19         (더미 설정만 만든다: out/trials/inputs/아래의 새 폴더)
       python sim_isaac/trials.py run --seeds 0-19 --jobs 2  (만들고 돌린다. 한 번에 약 20~40분, 두 개씩 동시에)
-      python sim_isaac/trials.py report --seeds 0-19        (끝난 실행의 결과를 모아 out/trials/report.md와 report.json으로)
+      python sim_isaac/trials.py report --batch 실행폴더     (batch.json 기준으로 재집계, 이전 형식은 report --seeds 0-19)
       python sim_isaac/trials.py selftest-density           (밀집도별 더미 생성 자체 시험, Isaac 없이 numpy만)
       python sim_isaac/trials.py run --density mid --condition direct --stage1-only --seeds 900 --jobs 1
 
@@ -17,7 +17,7 @@
   DB 상품, 파손 없음 → normal (벨트 끝으로)      바코드를 가린 DB 상품 → barcode_damage 트레이
   DB 상품, 파손 있음 → item_damage 트레이        바코드를 가린 신상품 → hold (판단 보류 트레이)
     (단, 바코드 면의 wet 얼룩으로 바코드가 안 읽히면 barcode_damage 트레이)
-  신상품 → 등록한 뒤 다시 올려 normal            끝면 바코드 → 턴테이블에서 읽어 정정한 뒤 다시 올려 normal
+  신상품 → 등록한 뒤 다시 올려 normal            끝면 바코드 → 검사 카메라에서 읽으면 normal
   긴 박스(150mm)가 예외면 → 사람 호출 (턴테이블에 들어가지 않는다)
 """
 
@@ -41,6 +41,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 from box_model import FACES, MODULE_MM, _draw_face, barcode_scale, ean13, face_size_mm  # noqa: E402
 from config import load_config  # noqa: E402
+import trial_batch as batch  # noqa: E402
 
 OUT = HERE / "out" / "trials"
 KPI_OUT = HERE / "out" / "kpi"
@@ -400,16 +401,15 @@ def trials_dir(perception: str = "gt", density: str | None = None, condition: st
     return OUT if perception == "gt" else HERE / "out" / f"trials_{perception}"
 
 
-def write_config(seed: int, perception: str = "gt", density: str | None = None, condition: str | None = None) -> Path:
+def write_config(seed: int, root: Path, density: str | None = None) -> Path:
     cfg = load_config("workcell_line.yaml")
     pile = make_pile(seed, cfg, density=density)
-    root = trials_dir(perception, density, condition)
-    root.mkdir(parents=True, exist_ok=True)
     path = root / f"workcell_trial_{seed:02d}.yaml"
-    body = {"base": "workcell_line.yaml", "pile": pile}
+    body = dict(cfg, pile=pile)  # 기반 YAML이 바뀌어도 실행 조건을 재현할 수 있게 전부 보관
     tag = f"seed {seed}" if density is None else f"seed {seed}, 밀집도 {density}"
-    path.write_text(f"# trials.py가 만든 무작위 더미 ({tag})\n" + yaml.safe_dump(body, allow_unicode=True, sort_keys=False),
-                    encoding="utf-8")
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(f"# trials.py가 만든 무작위 더미 ({tag})\n")
+        yaml.safe_dump(body, stream, allow_unicode=True, sort_keys=False)
     return path
 
 
@@ -430,24 +430,34 @@ def out_dir(seed: int, perception: str = "gt", density: str | None = None, condi
 
 
 def run(seeds: list[int], jobs: int, perception: str = "gt", weights: str = "",
-        density: str | None = None, condition: str | None = None, stage1_only: bool = False) -> None:
-    python = sys.executable
+        density: str | None = None, condition: str | None = None, stage1_only: bool = False) -> Path:
+    batch.check_seeds(seeds)
+    if jobs < 1:
+        raise ValueError("--jobs는 1 이상이어야 합니다.")
     eff_cond = condition or ("push" if density is not None else None)
-    root = trials_dir(perception, density, eff_cond)
+    baseline = eff_cond == "none"
+    stage1_only = stage1_only and not baseline
+    mode = "baseline" if baseline else "stage1" if stage1_only else "full"
+    if perception == "model" and not weights:
+        default = HERE / "out/seg/model_v2.pt"
+        weights = str(default if default.exists() else default.with_name("model.pt"))
+    if weights:
+        weights = str(Path(weights).resolve(strict=True))
+    root = batch.new_folder(trials_dir(perception, density, eff_cond) / "runs", mode)
+    print(f"[실험 폴더] {root}", flush=True)
+    files = {str(seed): batch.digest(write_config(seed, root, density)) for seed in seeds}
+    manifest = dict(seeds=seeds, perception=perception, density=density, condition=eff_cond,
+                    stage1_only=stage1_only, configs=files, weights_sha256=batch.digest(Path(weights)) if weights else None)
+    (root / "batch.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     queue = list(seeds)
     running: dict[int, tuple[subprocess.Popen, float]] = {}
     while queue or running:
         while queue and len(running) < jobs:
             seed = queue.pop(0)
-            cfg = write_config(seed, perception, density=density, condition=eff_cond)
+            cfg = root / f"workcell_trial_{seed:02d}.yaml"
             log = root / f"trial_{seed:02d}.log"
-            cmd = [python, str(HERE / "flow_line.py"), "--config", str(cfg.relative_to(HERE)), "--no-movie"]
-            if density is not None:
-                cmd += ["--out", str(out_dir(seed, perception, density, eff_cond))]
-                if perception != "gt":
-                    cmd += ["--perception", perception]
-            elif perception != "gt":
-                cmd += ["--perception", perception, "--out", str(out_dir(seed, perception))]
+            cmd = [sys.executable, str(HERE / "flow_line.py"), "--config", str(cfg), "--no-movie",
+                   "--out", str(root / f"flow_{seed:02d}"), "--perception", perception]
             if weights:
                 cmd += ["--weights", weights]
             if eff_cond == "none":
@@ -458,7 +468,8 @@ def run(seeds: list[int], jobs: int, perception: str = "gt", weights: str = "",
                 cmd += ["--human-remove"]
             if stage1_only and eff_cond != "none":
                 cmd += ["--stage1-only"]
-            running[seed] = (subprocess.Popen(cmd, stdout=log.open("w"), stderr=subprocess.STDOUT, cwd=root), time.time())
+            with log.open("x") as stream:
+                running[seed] = (subprocess.Popen(cmd, stdout=stream, stderr=subprocess.STDOUT, cwd=root), time.time())
             tag = perception if density is None else f"{density}/{eff_cond}/{perception}" + ("/s1" if stage1_only else "")
             print(f"[시작] seed {seed} ({tag})", flush=True)
             if queue and len(running) < jobs:
@@ -467,9 +478,14 @@ def run(seeds: list[int], jobs: int, perception: str = "gt", weights: str = "",
             if proc.poll() is not None:
                 tag = perception if density is None else f"{density}/{eff_cond}/{perception}" + ("/s1" if stage1_only else "")
                 print(f"[끝] seed {seed} ({tag}): {(time.time() - t0) / 60:.1f}분, 종료 코드 {proc.returncode}", flush=True)
+                folder = root / f"flow_{seed:02d}"
+                outputs = {n: batch.digest(folder / n) for n in ("summary.json", "log.jsonl") if (folder / n).is_file()}
+                status = {"returncode": proc.returncode, "outputs": outputs}
+                (root / f"exit_{seed:02d}.json").write_text(json.dumps(status), encoding="utf-8")
                 del running[seed]
         if running:
             time.sleep(10)
+    return root
 
 
 def selftest_density() -> None:
@@ -546,7 +562,7 @@ def selftest_density() -> None:
         print(f"  - {density:4s}: {len(test_seeds)}/{len(test_seeds)} 통과 | 박스 {want_l0 + want_l1}개 (1층 {want_l0}, 2층 {want_l1}) | "
               f"1층 최소 틈 {min(min_gaps):.1f}mm, 최근접 틈 최대 {max(max_nn_gaps):.1f}mm | "
               f"초기 Arm 1 바로 집기 가능 박스 수: 평균 {np.mean(init_graspable):.2f}개 (최소 {min(init_graspable)}, 최대 {max(init_graspable)})")
-    print("통과: 모든 밀집도·seed에서 박스 수, 1층 틈, 층 수, Arm 1 도달 범위를 만족")
+    print(f"통과: 모든 밀집도·seed에서 박스 수, 1층 틈, 층 수 확인 ({arm_note})")
 
 
 def _valid_ean13(text: str) -> bool:
@@ -579,7 +595,7 @@ def wet_barcode_readable(product: int, size_mm: tuple[float, float, float], face
     return _decode_barcode([resized]) == ean13(product)[0]
 
 
-def expected(entry: dict, known: set, box_types: dict | None = None) -> str:
+def expected(entry: dict, known: set, box_types: dict | None = None, *, inspect: bool = True) -> str:
     """기대하는 마지막 처리."""
     is_known = entry["product"] in known
     if entry["barcode"] == "none":
@@ -593,18 +609,30 @@ def expected(entry: dict, known: set, box_types: dict | None = None) -> str:
             final = "item_damage"
     else:
         final = "normal"  # 신상품은 등록한 뒤, 끝면 바코드는 정정한 뒤 다시 올려 normal
-    if entry["type"] == "long" and (final != "normal" or not is_known or entry["barcode"] in ("front", "back")):
+    # 검사 카메라가 있으면 정상 긴 박스의 끝면도 턴테이블 없이 읽을 수 있다.
+    needs_table = not inspect and entry["barcode"] in ("front", "back")
+    if entry["type"] == "long" and (final != "normal" or not is_known or needs_table):
         final = "사람 호출"
     return final
 
 
+def report_batch(root: Path) -> bool:
+    manifest = json.loads((root / "batch.json").read_text(encoding="utf-8"))
+    batch.check_seeds(manifest["seeds"])
+    if set(manifest["configs"]) != {str(seed) for seed in manifest["seeds"]}:
+        raise ValueError("batch.json seed 목록과 설정 목록 불일치")
+    return report(manifest["seeds"], manifest["perception"], manifest["density"], manifest["condition"],
+                  manifest["stage1_only"], batch_dir=root, configs=manifest["configs"])
+
+
 def report(seeds: list[int], perception: str = "gt", density: str | None = None,
-           condition: str | None = None, stage1_only: bool = False) -> None:
+           condition: str | None = None, stage1_only: bool = False, *, batch_dir: Path | None = None,
+           configs: dict | None = None) -> bool:
+    batch.check_seeds(seeds)
     eff_cond = condition or ("push" if density is not None else None)
-    root = trials_dir(perception, density, eff_cond)
+    root = batch_dir or trials_dir(perception, density, eff_cond)
     cfg = load_config("workcell_line.yaml")
-    known = {p for p, v in cfg["products"].items() if v["db"]}
-    rows, totals = [], {"boxes": 0, "ok": 0, "failed": 0, "dropped": 0, "runs": 0, "crashed": 0}
+    rows, totals = [], {"boxes": 0, "ok": 0, "unprocessed": 0, "failed": 0, "dropped": 0, "runs": 0, "crashed": 0}
     by_kind: dict[str, list[int]] = {}
     by_type: dict[str, list[int]] = {}
     damage_seen = {"barcode_face": [0, 0], "other_face": [0, 0], "seen_face": [0, 0]}
@@ -626,25 +654,31 @@ def report(seeds: list[int], perception: str = "gt", density: str | None = None,
         "lined_up_boxes": 0, "stage1_pick_attempts": 0, "stage1_pick_successes": 0,
         "pick_attempts": 0, "pick_successes": 0, "pushes": [],
         "human_removed": 0, "human_touched_runs": 0, "double_picks": 0,
+        "line_picks": 0, "assumed_exits": 0, "unassisted_runs": 0, "stopped_runs": 0,
         "stage1_sim_s": 0.0, "first_pass_reads": 0, "final_reads": 0,
         "baseline_reads": 0, "baseline_up_uncovered": 0, "baseline_cameras": {},
         "has_stage1_kpi": False, "has_baseline": False, "all_stage1_only": True,
     }
     for seed in seeds:
         path = root / f"workcell_trial_{seed:02d}.yaml"
-        folder = out_dir(seed, perception, density, eff_cond)
-        summary = folder / "summary.json"
-        if not path.exists():
-            continue
+        folder = root / f"flow_{seed:02d}" if batch_dir else out_dir(seed, perception, density, eff_cond)
         totals["runs"] += 1
-        pile = yaml.safe_load(path.read_text(encoding="utf-8"))["pile"]
-        if not summary.exists():
+        try:
+            expected_run = None
+            if batch_dir:
+                flags = dict(stage1_only=stage1_only, baseline=eff_cond == "none", perception=perception,
+                             no_push=eff_cond == "direct", human_remove=eff_cond in ("direct", "push"))
+                expected_run = dict(config_sha256=configs[str(seed)], exit=f"exit_{seed:02d}.json", flags=flags)
+            trial_cfg, data, events = batch.load_trial(path, folder, expected=expected_run,
+                                                       stage1_only=stage1_only, baseline=eff_cond == "none")
+        except (OSError, ValueError, KeyError, TypeError, AttributeError, yaml.YAMLError) as error:
             totals["crashed"] += 1
-            rows.append({"seed": seed, "crashed": True})
+            reason = f"{Path(error.filename).name} {error.strerror}" if isinstance(error, OSError) and error.filename else str(error)
+            rows.append({"seed": seed, "crashed": True, "error": reason})
             continue
-        data = json.loads(summary.read_text(encoding="utf-8"))
+        pile = trial_cfg["pile"]
+        known = {p for p, v in trial_cfg["products"].items() if v["db"]}
         st = data["stats"]
-        events = [json.loads(line) for line in (folder / "log.jsonl").read_text(encoding="utf-8").splitlines() if line.strip()]
         if events and "wall_s" in events[-1]:
             minutes.append(events[-1]["wall_s"] / 60)
         last: dict[str, dict] = {}
@@ -729,8 +763,22 @@ def report(seeds: list[int], perception: str = "gt", density: str | None = None,
         kpi_raw["pushes"].append(int(st.get("pushes", 0)))
         hr = int(st.get("human_removed", 0))
         kpi_raw["human_removed"] += hr
-        if hr > 0:
+        kpi_raw["line_picks"] += int(st.get("line_picks", 0))
+        exits = st.get("assumed_exits", sum("자리 확보 배출" in o.get("note", "") for o in data["outcomes"]))
+        stopped = st.get("stage1_stopped", any(
+            "줄 세우기를 멈춘다" in e.get("text", "") or "Stage 1 종료:" in e.get("text", "") for e in events))
+        kpi_raw["assumed_exits"] += exits
+        kpi_raw["stopped_runs"] += int(stopped)
+        # 치움 횟수와 개입한 더미 수를 구분한다. 낙하·처리 실패도 사람이 치운 것으로 처리한다.
+        called = any(o["result"] == "사람 호출" for o in data["outcomes"]) or any(
+            e.get("kind") in ("인지", "Stage 1") and any(note in e.get("text", "") for note in ("사람 호출", "사람을 부른다"))
+            for e in events
+        )
+        intervention = hr or st["dropped"] or st["failed"] or called
+        if intervention:
             kpi_raw["human_touched_runs"] += 1
+        elif not stopped and not exits and st.get("lined_up_boxes") == len(pile):
+            kpi_raw["unassisted_runs"] += 1
         kpi_raw["double_picks"] += int(st.get("double_picks", 0))
         kpi_raw["stage1_sim_s"] += float(st.get("stage1_sim_s", 0.0))
         kpi_raw["first_pass_reads"] += int(st.get("first_pass_reads", 0))
@@ -744,8 +792,10 @@ def report(seeds: list[int], perception: str = "gt", density: str | None = None,
         boxes = []
         for i, e in enumerate(pile):
             name = f"pile{i}"
-            want = expected(e, known, cfg["box_types"])
+            want = expected(e, known, trial_cfg["box_types"], inspect="inspect" in trial_cfg["cameras"])
             got = last.get(name, {}).get("result", "처리 안 됨")
+            if not (st.get("stage1_only") or st.get("baseline")) and got in ("처리 안 됨", "registered", "corrected"):
+                totals["unprocessed"] += 1
             ok = got == want
             totals["boxes"] += 1
             totals["ok"] += ok
@@ -758,7 +808,7 @@ def report(seeds: list[int], perception: str = "gt", density: str | None = None,
             by_type[e["type"]][0] += ok
             by_type[e["type"]][1] += 1
             wet_unreadable = (e.get("damage") == "wet" and e.get("damage_face") == e["barcode"]
-                              and not wet_barcode_readable(e["product"], tuple(cfg["box_types"][e["type"]]), e["barcode"]))
+                              and not wet_barcode_readable(e["product"], tuple(trial_cfg["box_types"][e["type"]]), e["barcode"]))
             if e.get("damage") and e["product"] in known and not wet_unreadable:
                 key = "barcode_face" if e["damage_face"] == e["barcode"] else "other_face"
                 damage_seen[key][0] += first_verdict.get(name) == "item_damage"
@@ -770,7 +820,8 @@ def report(seeds: list[int], perception: str = "gt", density: str | None = None,
             want_first = "new_product" if e["product"] not in known and e["barcode"] != "none" else want
             if e["barcode"] in ("front", "back"):
                 want_first = None  # 턴테이블에서 정정하거나 스캔 지점에서 끝면을 읽어 첫 판정이 갈린다. 마지막 처리로만 본다
-            if want_first in ("normal", "item_damage", "barcode_damage", "hold", "new_product") and fv is not None:
+            if not (st.get("stage1_only") or st.get("baseline")) and want_first in (
+                    "normal", "item_damage", "barcode_damage", "hold", "new_product"):
                 verdict_hits.setdefault(want_first, [0, 0])
                 verdict_hits[want_first][0] += fv == want_first
                 verdict_hits[want_first][1] += 1
@@ -834,6 +885,10 @@ def report(seeds: list[int], perception: str = "gt", density: str | None = None,
             "pushes_dist": {str(k): v for k, v in sorted(pushes_dist.items())},
             "pushes_values": kpi_raw["pushes"],
             "human_removed_boxes": kpi_raw["human_removed"],
+            "line_picks": kpi_raw["line_picks"],
+            "assumed_exits": kpi_raw["assumed_exits"],
+            "stopped_piles": [kpi_raw["stopped_runs"], kpi_raw["valid_runs"]],
+            "unassisted_lined_piles": [kpi_raw["unassisted_runs"], kpi_raw["valid_runs"]],
             "human_touched_piles": [kpi_raw["human_touched_runs"], kpi_raw["valid_runs"]],
             "double_picks": kpi_raw["double_picks"],
             "dropped": totals["dropped"],
@@ -867,9 +922,12 @@ def report(seeds: list[int], perception: str = "gt", density: str | None = None,
               "table": {k: (v if not isinstance(v, list) else [round(float(x), 3) for x in v]) for k, v in table.items()},
               "damage_scores": damage_scores, "hidden": hidden, "minutes": minutes, "sim_minutes": sim_minutes,
               "work": work, "perception": perc_summary, "rows": rows}
-    name = "report"
     root.mkdir(parents=True, exist_ok=True)
-    (root / f"{name}.json").write_text(json.dumps(result, ensure_ascii=False, indent=1), encoding="utf-8")
+    if (root / "report.json").exists() or (root / "report.md").exists():
+        root = batch.new_folder(root / "reports", "report")
+    with (root / "report.json").open("x", encoding="utf-8") as stream:
+        json.dump(result, stream, ensure_ascii=False, indent=1)
+    print(f"[보고서] {root / 'report.md'}")
 
     def pct(a, b):
         return f"{a}/{b} ({a / b:.0%})" if b else "-"
@@ -884,10 +942,16 @@ def report(seeds: list[int], perception: str = "gt", density: str | None = None,
     if perception != "gt":
         tags.append(f"인지 {perception}")
     mode_tag = (", " + ", ".join(tags)) if tags else ""
-    lines = [f"# 반복 실행 결과 (시뮬레이션, 두 팔 모두 5축 SO-101{mode_tag}, seed {seeds[0]}~{seeds[-1]})", "",
-             f"- 실행 {totals['runs']}번 (중간에 멈춘 실행 {totals['crashed']}번), 박스 {totals['boxes']}개"]
+    seed_label = f"{seeds[0]}~{seeds[-1]}" if len(seeds) > 1 and all(b == a + 1 for a, b in zip(seeds, seeds[1:])) else ", ".join(map(str, seeds))
+    lines = [f"# 반복 실행 결과 (시뮬레이션, 두 팔 모두 5축 SO-101{mode_tag}, seed {seed_label})", "",
+             f"- 실행 {totals['runs']}번 (검증에서 제외한 실행 {totals['crashed']}번), 박스 {totals['boxes']}개"]
+    if totals["crashed"]:
+        lines += ["", "**불완전한 실험입니다. 아래 seed를 집계에서 제외했습니다.**"]
+        lines.extend(f"- seed {row['seed']} — {row['error']}" for row in rows if row.get("crashed"))
+        lines.append("")
     if not is_baseline and not is_stage1_only:
         lines.append(f"- 박스가 기대한 곳으로 간 비율: {pct(totals['ok'], totals['boxes'])}")
+        lines.append(f"- 최종 처리 기록이 없는 박스 {totals['unprocessed']}개")
     lines.append(f"- 처리 실패 {totals['failed']}번, 떨어뜨림 {totals['dropped']}번")
     lines.append("")
     if minutes:
@@ -903,20 +967,23 @@ def report(seeds: list[int], perception: str = "gt", density: str | None = None,
                   f"- 고정 카메라로 읽힌 비율 (1차 통과 판독률): {pct(*bm['decoded'])} (바코드 있는 박스 기준 {pct(*bm['decoded_with_barcode'])})",
                   f"- 바코드 면이 위를 향하고 가려지지 않은 박스 비율 (위 한계): {pct(*bm['up_uncovered'])}",
                   f"- 카메라 방식: {cam_str}", ""]
-    elif density is not None:  # KPI 지표는 --density 실행에서만 쓴다 (기존 20배치 보고서는 그대로)
+    elif density is not None or is_stage1_only:
         s1 = kpi["stage1"]
         dist_str = ", ".join(f"{k}회:{v}더미" for k, v in sorted(pushes_dist.items())) or "-"
         lines += ["", "## KPI: Stage 1 (줄 세우기)", "",
-                  f"- 로봇만으로 줄 세운 비율: {pct(*s1['robot_lined_up'])}",
-                  f"- 집기 성공률 (Stage 1, Arm 1): {pct(*s1['stage1_pick_success'])} (전체 팔: {pct(*s1['pick_success'])})",
+                  f"- 정렬된 박스 (사람 개입 후 포함) {pct(*s1['robot_lined_up'])}",
+                  f"- 중단·사람 개입·가상 배출 없이 전부 정렬한 더미 {pct(*s1['unassisted_lined_piles'])}",
+                  f"- 정렬 도중 멈춘 더미 {pct(*s1['stopped_piles'])}",
+                  f"- Arm 1 놓기 완료 {s1['line_picks']}회 (임시 이동 포함), 자리 확보용 가상 배출 {s1['assumed_exits']}개",
+                  f"- 들어 올리기 성공률 (Stage 1, Arm 1) {pct(*s1['stage1_pick_success'])} (전체 팔: {pct(*s1['pick_success'])})",
                   f"- 더미당 밀기 횟수: 평균 {s1['pushes_mean']:.2f}회 (중앙값 {s1['pushes_median']:.1f}, 범위 {s1['pushes_min']}~{s1['pushes_max']}, 분포: {dist_str})",
-                  f"- 사람 개입: 사람이 치운 박스 {pct(s1['human_removed_boxes'], in_n)}, 사람이 손댄 더미 {pct(*s1['human_touched_piles'])}",
+                  f"- 사람이 직접 치운 박스 {pct(s1['human_removed_boxes'], in_n)}, 낙하·처리 실패·사람 호출 포함 개입 더미 {pct(*s1['human_touched_piles'])}",
                   f"- 이중 처리: {s1['double_picks']}회, 떨어뜨림: {s1['dropped']}개",
                   f"- 박스당 Stage 1 시간 (시뮬레이션 시계): {s1['stage1_sim_s_per_box']:.1f}초/박스 (합 {s1['stage1_sim_s_total']:.1f}초)", ""]
         if not is_stage1_only and "full" in kpi:
             fm = kpi["full"]
             lines += ["## KPI: 끝까지 (판정)", "",
-                      f"- 1차 통과 판독률: {pct(*fm['first_pass_read'])} (바코드 있는 박스 기준 {pct(*fm['first_pass_with_barcode'])})",
+                      f"- 스캔 지점 첫 촬영 판독률 (Arm 1 처리 후) {pct(*fm['first_pass_read'])} (바코드 있는 박스 기준 {pct(*fm['first_pass_with_barcode'])})",
                       f"- 최종 판독률: {pct(*fm['final_read'])} (바코드 있는 박스 기준 {pct(*fm['final_with_barcode'])})",
                       f"- 박스가 기대한 곳으로 감: {pct(*fm['expected_ok'])}",
                       f"- 개당 처리 시간 (시뮬레이션 시계, 인지 계산 시간 제외): {fm['sim_s_per_box']:.1f}초/박스",
@@ -932,7 +999,7 @@ def report(seeds: list[int], perception: str = "gt", density: str | None = None,
         lines += [f"| {k} | {pct(*v)} |" for k, v in sorted(by_kind.items())]
         lines += ["", "## 박스 크기별", "", "| 크기 | 기대한 곳으로 감 |", "|---|---|"]
         lines += [f"| {k} {cfg['box_types'][k]} | {pct(*v)} |" for k, v in sorted(by_type.items())]
-        lines += ["", "## 첫 판정 정답률", "", "| 기대한 첫 판정 | 맞음 |", "|---|---|"]
+        lines += ["", "## 첫 판정 정답률", "", "첫 판정이 빠진 박스도 분모에 넣고, 끝면 바코드는 최종 처리로만 평가한다.", "", "| 기대한 첫 판정 | 맞음 |", "|---|---|"]
         lines += [f"| {k} | {pct(*v)} |" for k, v in sorted(verdict_hits.items())]
         lines += ["", "## 파손 찾기", "",
                   f"- 바코드 면의 파손: {pct(*damage_seen['barcode_face'])}을 첫 판정에서 item_damage로 찾음",
@@ -993,23 +1060,26 @@ def report(seeds: list[int], perception: str = "gt", density: str | None = None,
                              f"위+비가림 {rs.get('baseline_up_uncovered', 0)}, 카메라 {rs.get('baseline_camera_mode', '-')} |")
             else:
                 lines.append(f"| {r['seed']} | {rs.get('input_boxes', len(r['boxes']))} | "
-                             f"줄 세움 {rs.get('lined_up_boxes', 0)}, 집기 {rs.get('stage1_pick_successes', 0)}/{rs.get('stage1_pick_attempts', 0)}, "
-                             f"밀기 {rs.get('pushes', 0)}, 사람 치움 {rs.get('human_removed', 0)} ({rs.get('human_removed_boxes', [])}), "
+                             f"줄 세움 {rs.get('lined_up_boxes', 0)}, 들어 올림 {rs.get('stage1_pick_successes', 0)}/{rs.get('stage1_pick_attempts', 0)}, "
+                             f"놓기 {rs.get('line_picks', 0)}, 밀기 {rs.get('pushes', 0)}, 사람 치움 {rs.get('human_removed', 0)} ({rs.get('human_removed_boxes', [])}), "
                              f"이중 처리 {rs.get('double_picks', 0)}, 떨어뜨림 {rs.get('dropped', 0)}, Stage 1 {rs.get('stage1_sim_s', 0):.1f}초 |")
-    (root / f"{name}.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    with (root / "report.md").open("x", encoding="utf-8") as stream:
+        stream.write("\n".join(lines) + "\n")
     print("\n".join(lines[:18]))
+    return totals["crashed"] == 0
 
 
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("what", choices=["make", "run", "report", "selftest-density"])
-    ap.add_argument("--seeds", default="0-19")
+    ap.add_argument("--seeds")
+    ap.add_argument("--batch", type=Path, help="실험 폴더의 batch.json에 기록된 조건으로 다시 집계")
     ap.add_argument("--jobs", type=int, default=2)
     ap.add_argument("--perception", choices=("gt", "mask", "model"), default="gt",
                     help="Stage 1 인지 방식 (gt: out/trials, mask: out/trials_mask, model: out/trials_model)")
     ap.add_argument("--weights", default="", help="분할 모델 가중치 경로 (model 모드)")
     ap.add_argument("--density", choices=("low", "mid", "high"), default=None,
-                    help="KPI 실험용 밀집도 (지정하지 않으면 기존 무작위 더미와 폴더 그대로)")
+                    help="KPI 실험용 밀집도 (지정하지 않으면 기존 무작위 더미 사용)")
     ap.add_argument("--condition", choices=("none", "direct", "push"), default=None,
                     help="KPI 실험 조건: none(개입 없음), direct(바로 집기), push(밀고 집기)")
     ap.add_argument("--stage1-only", action="store_true",
@@ -1018,19 +1088,29 @@ def main() -> None:
     if a.what == "selftest-density":
         selftest_density()
         return
-    seeds = seeds_of(a.seeds)
+    if a.batch:
+        if a.what != "report" or a.seeds or a.density or a.condition or a.stage1_only or a.weights or a.perception != "gt":
+            ap.error("report --batch 폴더는 다른 실험 조건 없이 사용하세요.")
+        if not report_batch(a.batch.resolve()):
+            raise SystemExit(1)
+        return
+    seeds = seeds_of(a.seeds if a.seeds is not None else "0-19")
+    batch.check_seeds(seeds)
     eff_cond = a.condition or ("push" if a.density is not None else None)
     if a.what == "make":
+        folder = batch.new_folder(trials_dir(a.perception, a.density, eff_cond) / "inputs", "make")
+        print(f"[설정 폴더] {folder}")
         for seed in seeds:
-            path = write_config(seed, a.perception, density=a.density, condition=eff_cond)
+            path = write_config(seed, folder, a.density)
             pile = yaml.safe_load(path.read_text(encoding="utf-8"))["pile"]
             print(path.name, [f"{e['type']}/p{e['product']}/{e['barcode']}" + (f"/{e['damage']}@{e['damage_face']}" if e.get("damage") else "")
                               + f"/L{e['layer']}" for e in pile])
     elif a.what == "run":
-        run(seeds, a.jobs, a.perception, a.weights, density=a.density, condition=eff_cond, stage1_only=a.stage1_only)
-        report(seeds, a.perception, density=a.density, condition=eff_cond, stage1_only=a.stage1_only)
-    else:
-        report(seeds, a.perception, density=a.density, condition=eff_cond, stage1_only=a.stage1_only)
+        folder = run(seeds, a.jobs, a.perception, a.weights, density=a.density, condition=eff_cond, stage1_only=a.stage1_only)
+        if not report_batch(folder):
+            raise SystemExit(1)
+    elif not report(seeds, a.perception, density=a.density, condition=eff_cond, stage1_only=a.stage1_only):
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

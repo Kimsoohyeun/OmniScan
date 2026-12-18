@@ -1,0 +1,31 @@
+name: Isaac 오프라인 검증
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  isaac-offline:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    env:
+      SO101_DIR: ${{ github.workspace }}/sim_isaac/tests/fixtures
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: sim_isaac/requirements-ci.txt
+      - name: Isaac 오프라인 의존성 설치
+        run: python -m pip install -r sim_isaac/requirements-ci.txt
+      - name: 코드와 회귀 테스트 확인
+        run: |
+          python -m compileall -q sim_isaac/*.py
+          python -m unittest discover -s sim_isaac/tests -v
+          python sim_isaac/cell_logic.py
+          python sim_isaac/trials.py selftest-density

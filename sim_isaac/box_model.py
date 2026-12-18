@@ -88,6 +88,11 @@ def sample_content(rng: np.random.Generator, box_cfg: dict, cfg: dict) -> Conten
         if np.any(free < 0):
             continue
         xy = rng.uniform(-0.5, 0.5, size=2) * free[:2]
+        if "x_offset_fraction" in cfg:
+            fraction = float(cfg["x_offset_fraction"])
+            if not -1 <= fraction <= 1:
+                raise ValueError("content.x_offset_fraction은 -1~1 범위여야 한다")
+            xy[0] = fraction * free[0] / 2  # 상자 안에서 내용물 중심이 움직일 수 있는 거리의 비율
         content = Content(shape, tuple(map(float, size)), float(rng.uniform(*cfg["mass"])),
                           (float(xy[0]), float(xy[1]), float(-free[2] / 2)))  # 바닥에 놓인 상태
         lo, hi = cfg["density"]
