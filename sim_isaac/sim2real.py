@@ -107,13 +107,16 @@ def configure_feeding(cfg: dict, feeding: str) -> None:
     cam["target"] = [cam["eye"][0], 60, 0]
 
 
-def configure_stage1_guard(cfg: dict, guard: str) -> None:
-    if guard in ("side", "both"):
+def configure_stage1_guard(cfg: dict, guard: str, *, for_lift_camera: bool = False) -> None:
+    side_planning = guard in ("side", "both")
+    if side_planning or for_lift_camera:
         x = belt_center(cfg["belt"]) - cfg.get("feed_stage_mm", 0) / 2
         cfg["cameras"].setdefault("support", {
             "eye": [x, -660, 175], "target": [x, 0, 35], "hfov": 64, "resolution": [832, 480],
         })
-    cfg["guard_double_lift"] = guard in ("lift", "both")
+    if for_lift_camera and not side_planning:
+        cfg["side_support_planning"] = False
+    cfg["guard_double_lift"] = guard in ("lift", "both") or for_lift_camera
 
 
 def fingerprint(data: dict) -> str:
@@ -236,12 +239,17 @@ def main() -> int:
                         help="측면 깊이 확인, 이중 들림 중단 또는 둘 다")
     parser.add_argument("--stack-recovery", action="store_true",
                         help="기본 model 구성에서 하류 방향 적층 밀기 시험. 실측 배치 미지정 시 팔 받침 +20mm")
+    parser.add_argument("--rgbd-lift-guard", action="store_true",
+                        help="측면 RGB-D 측정으로 이중 들림과 관측 불확실 시 운반 중단 시험")
     parser.add_argument("--prepare-only", action="store_true", help="Isaac을 켜지 않고 설정과 비교표 작성")
     args = parser.parse_args()
     if args.stack_recovery:
         if (args.profile, args.perception) != ("basic", "model") or args.feeding == "staging" or args.test_offset_y:
             parser.error("--stack-recovery는 기본 model 구성의 벨트 위 적층 시험에 사용합니다.")
         args.with_pusher, args.feeding, args.stage1_guard = True, "advance", "both"
+    if args.rgbd_lift_guard:
+        if (args.profile, args.perception) != ("basic", "model"):
+            parser.error("--rgbd-lift-guard는 기본 model 구성에서 사용합니다.")
     if args.arm_riser_mm is not None and (not math.isfinite(args.arm_riser_mm) or args.arm_riser_mm < 0):
         parser.error("--arm-riser-mm에 음수가 아닌 유한한 실측 높이를 지정하세요.")
     if args.weights and args.perception != "model":
@@ -254,7 +262,7 @@ def main() -> int:
     try:
         cfg = build_config(args.profile, args.case, args.with_pusher, args.pile_from,
                            args.workcell.resolve() if args.workcell else "workcell_line.yaml",
-                           with_side_camera=args.stage1_guard in ("side", "both"))
+                           with_side_camera=args.stage1_guard in ("side", "both") or args.rgbd_lift_guard)
         if args.downhill_deg is not None:
             cfg["belt"]["downhill_deg"] = args.downhill_deg
         if "downhill_deg" in cfg["belt"]:
@@ -267,11 +275,12 @@ def main() -> int:
             parser.error("--feeding은 기본 구성 model 재검증에만 사용합니다.")
         configure_feeding(cfg, args.feeding)
         case += f"-{args.feeding}"
-    if args.stage1_guard:
+    if args.stage1_guard or args.rgbd_lift_guard:
         if (args.profile, args.perception) != ("basic", "model"):
             parser.error("--stage1-guard는 기본 구성 model에서 지원합니다.")
-        configure_stage1_guard(cfg, args.stage1_guard)
-        case += f"-guard-{args.stage1_guard}"
+        guard = args.stage1_guard or "lift"
+        configure_stage1_guard(cfg, guard, for_lift_camera=args.rgbd_lift_guard)
+        case += f"-guard-{guard}"
     if args.stack_recovery:
         cfg["stack_recovery"] = True
         if args.workcell is None and args.arm_riser_mm is None:
@@ -279,6 +288,9 @@ def main() -> int:
         case += "-stack-recovery"
     if args.arm_riser_mm is not None:
         cfg["arm_riser"] = args.arm_riser_mm
+    if args.rgbd_lift_guard:
+        cfg["lift_guard_source"] = "rgbd"
+        case += "-rgbd-lift"
     if args.test_offset_y:
         if (args.profile, case, args.perception, args.with_pusher) != ("basic", "pair", "model", True):
             parser.error("횡변위 시험은 basic --case pair --perception model --with-pusher 전용입니다.")

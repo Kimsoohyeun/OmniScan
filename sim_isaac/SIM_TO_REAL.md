@@ -371,3 +371,13 @@ python sim_isaac/sim2real.py basic --case single --workcell sim_isaac/workcell_r
 ```
 
 기본 명령은 상부 Astra S에 해당하는 RGB-D 하나와 기본 손가락을 사용한다. Arm 1 푸셔, 벨트 이송·재촬영, 측면 카메라는 각각 `--with-pusher`, `--feeding advance`, `--stage1-guard side`로 선택한다. 현장 설정에는 `--workcell`을 전달해 측정한 배치를 유지하고, 팔 받침을 별도로 비교할 때 `--arm-riser-mm`를 사용한다. `--stack-recovery`의 20mm 높이 증가는 실측 배치나 받침 높이를 전달하지 않은 기존 Isaac 시험 명령에 적용된다. `cameras.support`에 보정한 측면 카메라를 넣으면 측면 기능을 켰을 때 그 값을 사용한다.
+
+### 측면 RGB-D 들림 확인 시험
+
+```bash
+python sim_isaac/sim2real.py basic --case stack --perception model --rgbd-lift-guard
+```
+
+`--rgbd-lift-guard`는 측면 RGB-D의 들림 전·후 박스 마스크를 벨트 좌표로 옮겨 대응시킨다. 집기 전 측면 관측도 사용하려면 `--stage1-guard side`를 함께 지정한다. 수직 이동이 확인된 집기 대상은 다음 높이 검사를 통과한 뒤 운반한다. 다른 상자가 10mm 넘게 들리거나, 가림·마스크 합침·깊이 누락으로 단일 집기를 확인할 수 없으면 수평 운반 전에 내려놓는다. 원래 위치로 내릴 경로가 풀리지 않으면 그리퍼를 쥔 채 중단한다. 세 상태는 `측면 들림 확인`과 `운반 중단` 이벤트에서 확인한다.
+
+기본 model 실행의 RGB-D 저장은 `flow/lift_rgbd/`에도 측면 이미지·깊이·마스크와 목표 상자 자세를 남긴다. 이 옵션의 들림 판정에는 Isaac 상자 높이를 쓰지 않는다. 시뮬레이터 높이는 이중 들림 채점에 기록되며, 다른 시뮬레이션 동작에는 기존 모델의 자세 정보가 남아 있다. 측면 시야가 가려질 때는 중단 빈도가 늘 수 있으므로 이 옵션은 실물 제어와 연결하기 전 검증용으로 사용한다.

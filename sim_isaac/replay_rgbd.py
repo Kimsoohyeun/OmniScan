@@ -11,6 +11,7 @@ import numpy as np
 import perception
 from cell_logic import Tray
 from config import load_config
+from lift_rgbd import verify_lift_log
 from so101 import GRIP_DEPTH, OPEN_GAP, So101, finger_spec, grip_offset
 from stage1_plan import Stage1Planning, Tracks
 from sim2real import fingerprint
@@ -157,6 +158,7 @@ def compare(rows, log):
     actual = [(row["frame"], row["tracks"], row["decision"]) for row in rows]
     if not actual or actual != recorded:
         raise ValueError(f"실행과 재생 판단 불일치. 실행 {recorded}, 재생 {actual}")
+    return events
 
 
 def main():
@@ -196,7 +198,9 @@ def main():
             predict = None
         rows = replay(cfg, args.run / "flow/perception", reverse=args.reverse, predict=predict, independent=args.independent)
         if args.check:
-            compare(rows, args.run / "flow/log.jsonl")
+            events = compare(rows, args.run / "flow/log.jsonl")
+            if cfg.get("lift_guard_source") == "rgbd":
+                verify_lift_log(cfg, args.run / "flow/lift_rgbd", events, reverse=args.reverse)
         for row in feedback(rows) if args.feedback else rows:
             print(json.dumps(row, ensure_ascii=False))
     except (ValueError, OSError, KeyError) as exc:
