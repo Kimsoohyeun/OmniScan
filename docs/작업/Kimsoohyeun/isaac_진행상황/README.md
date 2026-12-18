@@ -169,5 +169,6 @@ python sim_isaac/trials.py run --seeds 0-19 --jobs 3 --perception model   # 위 
 ## 더 볼 문서
 
 - [sim_isaac/README.md](../../../../sim_isaac/README.md): 배치 치수, 카메라, 박스 종류, 실행 방법, 결과 전체
+- [KPI 실험 설계](KPI_실험_설계.md): 밀기의 효과와 개입 없음 기준선을 재는 계획 (구현 전)
 - [프로젝트 계획서](../../../프로젝트_계획서.md): 처리 분기와 지표
 - [수정 계획서 v2.1](../수정계획서_v2.md)

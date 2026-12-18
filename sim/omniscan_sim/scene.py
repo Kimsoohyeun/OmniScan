@@ -551,8 +551,9 @@ def build_model(cfg: Config, boxes: list[BoxSpec]) -> tuple[mujoco.MjModel, Scen
         rgba=[0.16, 0.17, 0.19, 1],
         **({"mass": 200.0} if moving else {}),  # 박스의 마찰력으로는 속도가 바뀌지 않을 만큼 무겁게
     )
-    body.add_light(pos=[0.0, 0.0, 1.5], diffuse=[0.8, 0.8, 0.8])
-    body.add_light(pos=[0.4, -0.4, 1.2], diffuse=[0.3, 0.3, 0.3])
+    shadows = bool((cfg.get("lighting") or {}).get("shadows", True))  # 끄면 그림자가 지지 않는다(확산 조명의 흉내)
+    body.add_light(pos=[0.0, 0.0, 1.5], diffuse=[0.8, 0.8, 0.8], castshadow=shadows)
+    body.add_light(pos=[0.4, -0.4, 1.2], diffuse=[0.3, 0.3, 0.3], castshadow=shadows)
 
     # 표시만 하는 구역들 (충돌 없음)
     def marker(name, x_range, y_range, rgba):
@@ -740,7 +741,7 @@ def _add_product_skin(world: mujoco.MjSpec, product: Config) -> None:
     name = product_skin(int(product["id"]))
     texture = world.add_texture(name=name, type=mujoco.mjtTexture.mjTEXTURE_2D, width=size, height=size, nchannel=3)
     texture.data = image.tobytes()
-    material = world.add_material(name=name, specular=0.1, shininess=0.1)
+    material = world.add_material(name=name, specular=0.0, shininess=0.0)  # 골판지처럼 광택이 없다(광택이 있으면 보는 각도에 따라 색이 바래 보여 파손 검사가 정상을 파손으로 본다)
     material.textures[mujoco.mjtTextureRole.mjTEXROLE_RGB] = name
 
 
