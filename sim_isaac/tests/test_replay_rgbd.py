@@ -100,6 +100,42 @@ class ReplayTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             perception.side_support(cfg, np.zeros_like(side), [box])
 
+    def test_merged_mask_with_two_top_levels_blocks_alignment_and_motion(self):
+        cfg = self.cfg
+        configure_stage1_guard(cfg, "side")
+        side = np.full((480, 832), 650., dtype=np.float32)
+        mask = np.zeros_like(self.masks[:1])
+        mask[0, 219:261, 297:343] = True
+        belt_depth = cfg["cameras"]["top"]["eye"][2]
+        depth = np.full_like(self.depth, belt_depth)
+        depth[mask[0]] = belt_depth - 80
+        planner = Replay(cfg, Reachable())
+        with patch("perception.side_support", return_value={
+            "track0": dict(elevated=False, below=0, above=0),
+        }):
+            self.assertEqual(planner.step(depth, mask, side)["decision"], {"action": "aligned"})
+            depth[219:261, 297:315] = belt_depth - 40
+            self.assertEqual(planner.step(depth, mask, side)["decision"], {"action": "stuck"})
+            self.assertEqual(planner.side_evidence["track0"]["mask_levels_mm"], [40.0, 80.0])
+
+    def test_mask_top_levels_rejects_a_sloped_plane_between_two_tops(self):
+        import perception
+
+        rng = np.random.default_rng(2)
+
+        def surface(count, xmin, xmax, height, slope=0.0):
+            x = rng.uniform(xmin, xmax, count)
+            y = rng.uniform(-20, 20, count)
+            z = height + slope * (x - xmin) + rng.normal(0, 0.55, count)
+            return np.column_stack((x, y, z))
+
+        points = np.vstack((surface(1100, -15, 15, 105), surface(180, -16, 8, 80),
+                            surface(230, 12, 36, 80, slope=0.55)))
+        with patch.object(perception, "to_world", return_value=points):
+            levels = perception.mask_top_levels({}, self.depth, self.masks[0], 0)
+        self.assertEqual(len(levels), 2)
+        np.testing.assert_allclose(levels, [80, 105], atol=2)
+
     def test_independent_replay_does_not_assume_motion_between_frames(self):
         mask = self.masks[:1]
         for frame in range(1, 5):

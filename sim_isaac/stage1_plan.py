@@ -309,6 +309,11 @@ class Stage1Planning:
                     self._perc_layer[name] = 1
                 if evidence["above"] >= 24 or (evidence["elevated"] and evidence["below"] < 24):
                     self.side_blocked.add(name)
+                if self._perc_layer[name] == 0 and name not in self.side_blocked:
+                    levels = perc.mask_top_levels(self._perc_cam, depth, self._perc_masks[name], self.z0)
+                    if levels:
+                        evidence["mask_levels_mm"] = levels
+                        self.side_blocked.add(name)
         return found, boxes
 
     def note_command(self, decision, boxes):

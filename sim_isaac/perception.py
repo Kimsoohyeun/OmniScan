@@ -118,8 +118,10 @@ def shapes(cfg: dict) -> list[tuple[str, tuple[float, float], float]]:
     return out
 
 
-def top_plane(pts: np.ndarray, rng: np.random.Generator, iters: int = 80) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
-    """RANSAC으로 점이 가장 많이 놓인 평면 (법선이 수직에서 50도 안). (위쪽 법선, 평면 위 한 점, 평면에 놓인 점 표시)."""
+def top_plane(pts: np.ndarray, rng: np.random.Generator, iters: int = 80, *,
+              max_tilt_deg: float = 50.0) -> tuple[np.ndarray, np.ndarray, np.ndarray] | None:
+    """기울기 한도 안에서 점을 가장 많이 담는 평면을 RANSAC으로 찾는다."""
+    min_up = math.cos(math.radians(max_tilt_deg))
     best = None
     for _ in range(iters):
         a, b, c = pts[rng.choice(len(pts), 3, replace=False)]
@@ -127,7 +129,7 @@ def top_plane(pts: np.ndarray, rng: np.random.Generator, iters: int = 80) -> tup
         if np.linalg.norm(n) < 1e-6:
             continue
         n = n / np.linalg.norm(n) * (1 if n[2] >= 0 else -1)
-        if n[2] < math.cos(math.radians(50)):
+        if n[2] < min_up:
             continue
         near = np.abs((pts - a) @ n) < PLANE_TOL
         score = (int(near.sum()), float(pts[near, 2].mean()))  # 같은 개수면 높은 면
@@ -271,6 +273,33 @@ def insufficient_depth(cfg, cam, depth, masks):
         if area >= 15 and np.count_nonzero(valid & region) < max(15, area * 0.5):
             return True
     return False
+
+
+def mask_top_levels(cam, depth, mask, z0) -> list[float]:
+    """한 마스크에서 서로 높이가 다른 두 윗면을 확인한다."""
+    interior = cv2.erode(mask.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+    points = to_world(cam, depth, interior)
+    points = points[points[:, 2] >= z0 + 10]  # 벨트 깊이와 가장자리 잡음 제외
+    min_points = max(80, len(points) * 0.10)
+    rng = np.random.default_rng(0)
+    levels = []
+    max_tilt_deg = 12.0
+    for _ in range(2):
+        if len(points) < min_points:
+            return []
+        # 층을 잇는 경사면이 윗면 후보를 이기지 못하도록 평면 선택부터 제한한다.
+        plane = top_plane(points, rng, max_tilt_deg=max_tilt_deg)
+        if plane is None:
+            return []
+        normal, center, on_plane = plane
+        if normal[2] < math.cos(math.radians(max_tilt_deg)) or on_plane.sum() < min_points:
+            return []
+        _, size, _ = cv2.minAreaRect(points[on_plane, :2].astype(np.float32))
+        if min(size) < 8:
+            return []
+        levels.append(float(center[2] - z0))
+        points = points[~on_plane]
+    return sorted(round(z, 1) for z in levels) if abs(levels[0] - levels[1]) >= 15 else []
 
 
 def side_support(cfg, depth, boxes):

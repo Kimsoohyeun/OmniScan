@@ -583,7 +583,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         if side and (self._perc_step == 1 or self.side_blocked):
             save(f"perception/step_{self._perc_step:02d}_side.png", side["side_rgb"])
         if side:
-            log("측면 확인", "상부 검출의 받침과 위쪽 점 확인", frame=self._perc_step,
+            log("측면 확인", "상부 검출의 받침·위쪽 점과 마스크 내 윗면 확인", frame=self._perc_step,
                 evidence=self.side_evidence, blocked=sorted(self.side_blocked))
         if self._perc_step <= 5:
             save(f"perception/step_{self._perc_step:02d}_overlay.png",
@@ -2089,6 +2089,10 @@ class LineFlow(Stage1Planning, flow.Flow):
         """Arm 1이 집지도 밀지도 못할 때 박스마다 까닭을 남긴다."""
         reasons = {}
         for b in todo:
+            levels = getattr(self, "side_evidence", {}).get(b.id, {}).get("mask_levels_mm")
+            if levels:
+                reasons[b.id] = f"마스크 하나에 높이가 다른 윗면 {levels}mm가 있어 집기와 밀기를 보류"
+                continue
             why = []
             if b.tilt > MAX_TILT:
                 why.append(f"{math.degrees(b.tilt):.0f}도 기움")
