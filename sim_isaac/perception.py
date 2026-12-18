@@ -29,6 +29,7 @@ from pathlib import Path
 
 import cv2
 import numpy as np
+from incline import input_area
 
 HERE = Path(__file__).resolve().parent
 TOP_BAND = 4.0  # 윗면으로 볼 높이 폭 (mm)
@@ -242,7 +243,7 @@ def perceive_belt(cfg: dict, depth: np.ndarray, masks: list[np.ndarray], margin:
     """상부 카메라에서 벨트 구역 안의 박스만 측정하고 종류·층을 분류한다 (턴테이블·트레이 위 박스는 제외)."""
     cam = camera(cfg)
     z0 = cfg["plane_height"]
-    belt = cfg["belt"]
+    belt = input_area(cfg)
     cx, half_l, half_w = float(belt["center_x"]), belt["length"] / 2 + margin, belt["width"] / 2 + margin
     found = []
     for i, m in enumerate(masks):
@@ -256,7 +257,7 @@ def perceive_belt(cfg: dict, depth: np.ndarray, masks: list[np.ndarray], margin:
 
 def insufficient_depth(cfg, cam, depth, masks):
     """벨트와 그 위 80mm 공간을 투영해 측정 대상인 마스크만 확인한다."""
-    belt = cfg["belt"]
+    belt = input_area(cfg)
     corners = [[belt["center_x"] + sx * (belt["length"] / 2 + 20),
                 sy * (belt["width"] / 2 + 20), cfg["plane_height"] + z]
                for sx in (-1, 1) for sy in (-1, 1) for z in (0, 80)]

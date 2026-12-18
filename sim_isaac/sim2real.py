@@ -14,7 +14,7 @@ from pathlib import Path
 
 import yaml
 
-from incline import geometry
+from incline import belt_center, geometry
 from config import HERE, load_config
 from trial_batch import digest, validate_end
 
@@ -72,6 +72,21 @@ def cases(cfg: dict) -> dict:
     }
 
 
+def configure_feeding(cfg: dict, feeding: str) -> None:
+    """같은 더미를 벨트 위 또는 고정 투입대 위에 배치하는 Stage 1 시험."""
+    cfg["advance_for_room"] = True
+    if feeding != "staging":
+        return
+    stage = cfg["feed_stage_mm"] = 250
+    belt = cfg["belt"]
+    seam = belt_center(belt) - belt["length"] / 2
+    cfg["pile_zone_xy"][0] = seam - stage / 2
+    cfg["arm1"]["axis_xy"][0] = seam - 45
+    cam = cfg["cameras"]["top"]
+    cam["eye"] = [belt_center(belt) - stage / 2, 60, 760]
+    cam["target"] = [cam["eye"][0], 60, 0]
+
+
 def fingerprint(data: dict) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
@@ -85,6 +100,8 @@ def prepare(root: Path, cfg: dict, case: str, perception: str, weights: Path | N
     scene = {k: cfg[k] for k in ("pile", "pile_zone_xy", "box", "box_types", "content", "belt")}
     if "test_offset_y" in cfg:
         scene["test_offset_y"] = cfg["test_offset_y"]
+    if "feed_stage_mm" in cfg:
+        scene["feed_stage_mm"] = cfg["feed_stage_mm"]
     weights_hash = digest(weights) if weights else None
     manifest = {
         "profile": profile, "case": case, "perception": perception, "pusher": bool(cfg["arm1"].get("pusher")),
@@ -182,6 +199,8 @@ def main() -> int:
     parser.add_argument("--downhill-deg", type=float, default=0.0, help="진행 방향 내리막은 양수, 오르막은 음수")
     parser.add_argument("--test-offset-y", type=int, choices=(-40, 40),
                         help="basic pair 모델 시험 전용. 첫 놓기 후 y 변위(mm) 주입")
+    parser.add_argument("--feeding", choices=("advance", "staging"),
+                        help="Stage 1 자리 확보 이송 또는 후방 고정 투입대 시험")
     parser.add_argument("--prepare-only", action="store_true", help="Isaac을 켜지 않고 설정과 비교표 작성")
     args = parser.parse_args()
     if args.weights and args.perception != "model":
@@ -199,6 +218,11 @@ def main() -> int:
     except (ValueError, TypeError, KeyError, OSError, yaml.YAMLError) as e:
         parser.error(str(e))
     case = "replay" if args.pile_from else args.case
+    if args.feeding:
+        if (args.profile, args.perception) != ("basic", "model") or args.test_offset_y:
+            parser.error("--feeding은 기본 구성 model 재검증에만 사용합니다.")
+        configure_feeding(cfg, args.feeding)
+        case += f"-{args.feeding}"
     if args.test_offset_y:
         if (args.profile, case, args.perception, args.with_pusher) != ("basic", "pair", "model", True):
             parser.error("횡변위 시험은 basic --case pair --perception model --with-pusher 전용입니다.")

@@ -51,7 +51,8 @@ class Stage1Planning:
             square = b.dims[0] - b.dims[1] < 1  # 끝면으로 선 작은 박스는 위에서 보면 정사각형이라 90도 돌아도 같다
             aligned = abs(math.remainder(b.yaw, math.pi / 2 if square else math.pi)) < YAW_OK
             alone = all(o == b.id or h + LINE_GAP_OK <= lo or hi + LINE_GAP_OK <= l for o, (l, h) in spans.items())
-            ok[b.id] = flat and aligned and abs(b.center[1]) <= Y_OK and alone
+            on_belt = not self.cfg.get("feed_stage_mm") or lo >= self.belt_start
+            ok[b.id] = on_belt and flat and aligned and abs(b.center[1]) <= Y_OK and alone
         return ok
 
     def slot_band(self) -> list[float]:
@@ -217,7 +218,8 @@ class Stage1Planning:
         if self.blade is None:
             return []
         half_w = self.cfg["belt"]["width"] / 2 - 3
-        bounds = (self.belt_start + 3, max(self.slot_xs) + 40, -half_w, half_w)
+        bounds = (self.belt_start - self.cfg.get("feed_stage_mm", 0) + 3,
+                  max(self.slot_xs) + 40, -half_w, half_w)
         # 밀어서 늘어나는지는 푸셔 판 자리까지 빈 집기로 센다. 집기 후보는 있는데 판 자리가 막힌 박스(seed 17)를 그냥 두면
         # 밀기 후보가 없어 멈췄다 (팔이 닿는지는 계산이 무거워 여기서는 보지 않는다)
         free = lambda b, layout: any(self.plate_free(g, b, layout) for d in self._grasp_depths(b)  # noqa: E731
@@ -311,6 +313,19 @@ class Stage1Planning:
     def observations(boxes):
         return {b.id: b.center.round(2).tolist() for b in boxes}
 
+    def room_advance(self, boxes, todo):
+        """앞 상자가 정렬돼 있고 출구 쪽 여유가 있을 때만 벨트를 짧게 이송한다."""
+        if not self.cfg.get("advance_for_room") or not boxes:
+            return None
+        front = max(boxes, key=lambda b: x_span(b)[1])
+        if any(b.id == front.id for b in todo) or x_span(front)[0] < self.belt_start:
+            return None
+        belt_end = self.belt_start + self.cfg["belt"]["length"]
+        distance = min(25.0, belt_end - x_span(front)[1] - 12.0)
+        if distance < 10.0:
+            return None
+        return dict(action="advance", track=front.id, distance=round(distance, 2))
+
     def basic_choices(self, boxes, todo):
         """일반 집기 → 밀기 → 기운 박스 집기. 실행 중 닿지 않은 밀기만 다음 후보로 넘긴다."""
         eligible = [b for b in todo if self.fails(b) < 2 and self._stage1_picks.get(b.id, 0) < 3]
@@ -324,7 +339,7 @@ class Stage1Planning:
             if picks:
                 choice = self.choose_slot(boxes, picks)
                 if choice is None:
-                    yield {"action": "no_room"}, None
+                    yield self.room_advance(boxes, todo) or {"action": "no_room"}, None
                 else:
                     b, options, slot = choice
                     yield {"action": "pick", "track": b.id, "slot": slot,

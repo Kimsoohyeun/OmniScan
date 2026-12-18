@@ -19,6 +19,13 @@ def belt_center(belt):
     return belt.get("center_x", belt.get("start_x", 0) + belt["length"] / 2)
 
 
+def input_area(cfg):
+    """인식·낙하 확인 범위. 고정 투입대가 있어도 구동 벨트 치수는 유지한다."""
+    belt = cfg["belt"]
+    extra = cfg.get("feed_stage_mm", 0)
+    return belt | {"center_x": belt_center(belt) - extra / 2, "length": belt["length"] + extra}
+
+
 def desk_z(cfg, x):
     """검사 장치가 있는 셀은 검사대와 팔 받침 아래에 수평 상판을 둔다."""
     belt = cfg["belt"]

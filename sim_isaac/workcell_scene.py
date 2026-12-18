@@ -378,6 +378,10 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
     belt_x = belt_center(belt)
     belt_thickness = s.slope["thickness_mm"]
     cube = s.block("/World/Belt", (belt_x, 0, z0 - belt_thickness / 2), (belt["length"], belt["width"], belt_thickness), dark)
+    if length := cfg.get("feed_stage_mm"):
+        upstream_x = belt_x - belt["length"] / 2
+        s.block("/World/FeedStage", (upstream_x - length / 2, 0, z0 - 10),
+                (length, belt["width"], 20), gray)
     if "friction_scale" in belt:
         scale = float(belt["friction_scale"])
         if not math.isfinite(scale) or scale < 0:

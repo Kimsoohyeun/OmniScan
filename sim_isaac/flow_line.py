@@ -67,7 +67,7 @@ import flow  # noqa: E402  (Isaac Sim을 띄운다)
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 import perception as perc  # noqa: E402
-from incline import resting_z  # noqa: E402
+from incline import input_area, resting_z  # noqa: E402
 from stage1_feedback import landed_on_belt, lifted_body  # noqa: E402
 from stage1_plan import Stage1Planning, Tracks, x_span, LINE_GAP, LINE_GAP_TIGHT, LINE_GAP_OK, YAW_OK, SLOT_MIN_X, PILE_MAX_TILT  # noqa: E402
 from arms import Unreachable, park_q  # noqa: E402
@@ -314,7 +314,7 @@ class LineCell(flow.Cell):
 
     def pile(self) -> list[Box]:
         """벨트 위의 박스 (더미에서 온 것만)."""
-        belt = self.cfg["belt"]
+        belt = input_area(self.cfg)
         out = []
         for name in self.meta:
             if not name.startswith("pile"):
@@ -1834,8 +1834,9 @@ class LineFlow(Stage1Planning, flow.Flow):
 
     def check_lost(self) -> None:
         """벨트 밖으로 떨어진 박스를 찾아 떨어뜨림으로 남긴다."""
+        support = input_area(self.cfg)
         for b in self.belt_boxes():
-            if not landed_on_belt(b, self.cfg["belt"], self.z0):
+            if not landed_on_belt(b, support, self.z0):
                 self.dropped(b.id, f"벨트 밖 ({b.center[0]:.0f}, {b.center[1]:.0f})")
         # 벨트에서 멀리 떨어진 박스는 pile()에 들지 않아 위에서 보지 못한다 (seed 19: 미처리로만 남았다). 판정 전 박스가
         # 벨트, 뒤집기 받침, 턴테이블, 트레이, 팔에 없으면 떨어뜨림으로 남긴다
@@ -1968,6 +1969,10 @@ class LineFlow(Stage1Planning, flow.Flow):
             for decision, payload in self.basic_choices(boxes, todo):
                 log("관측 판단", str(decision), frame=self._perc_step, tracks=self.observations(boxes), decision=decision)
                 action = decision["action"]
+                if action == "advance":
+                    duration = decision["distance"] / self.cfg["belt"]["speed"]
+                    self.run_belt(lambda: False, "앞 정렬 상자를 하류로 보내고 다시 촬영", limit_s=duration)
+                    return "advanced"
                 if action == "pick":
                     choice, tilt = payload
                     self.note_command(decision, boxes)
@@ -2710,7 +2715,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                     gave_up = True
                     self.stats["stage1_stopped"] = True
                     log("Stage 1", f"인지 오차로 Stage 1 동작이 {stage1_actions}회 이어져 줄 세우기를 멈춘다", todo=[b.id for b in todo])
-                elif result == "picked" or (result == "pushed" and pushes_in_row < 4):
+                elif result in ("picked", "advanced") or (result == "pushed" and pushes_in_row < 4):
                     continue
                 elif result == "no_room" and not self.basic:
                     s1_t0 = getattr(self.cell, "ticks", 0)

@@ -12,7 +12,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from replay_rgbd import Replay, compare, replay, feedback
 from stage1_plan import Tracks
-from sim2real import build_config
+from sim2real import build_config, configure_feeding
 
 
 class Reachable:
@@ -36,6 +36,34 @@ class ReplayTest(unittest.TestCase):
             mask[201:279, x-20:x+20] = True
             self.depth[mask] = 560
         self.file = self.root / "step_01.npz"
+
+    def test_advance_only_with_a_lined_front_and_exit_clearance(self):
+        from cell_logic import Box
+        cfg = build_config("basic", "pair")
+        planner = Replay(cfg, Reachable())
+        rear = Box("rear", 0, np.array([-130., 45., planner.z0 + 20]), np.eye(3), (50, 40, 40))
+        front = Box("front", 0, np.array([60., 0., planner.z0 + 20]), np.eye(3), (50, 40, 40))
+        self.assertIsNone(planner.room_advance([rear, front], [rear]))
+        configure_feeding(cfg, "advance")
+        with patch.object(planner, "arm1_grasps", return_value=[object()]), \
+                patch.object(planner, "choose_slot", return_value=None):
+            cmd, _ = next(planner.basic_choices([rear, front], [rear]))
+        self.assertEqual(cmd, {"action": "advance", "track": "front", "distance": 25.0})
+        self.assertIsNone(planner.room_advance([rear, front], [rear, front]))
+        front.center[0] = 180
+        self.assertIsNone(planner.room_advance([rear, front], [rear]))
+
+    def test_staging_extends_observation_but_not_placement(self):
+        from cell_logic import Box
+        from incline import input_area
+        cfg = build_config("basic", "pair")
+        configure_feeding(cfg, "staging")
+        planner = Replay(cfg, Reachable())
+        self.assertEqual(input_area(cfg)["length"], 700)
+        self.assertEqual(cfg["belt"]["length"], 450)
+        staged = Box("stage", 0, np.array([-350., 0., planner.z0 + 20]), np.eye(3), (50, 40, 40))
+        self.assertFalse(planner.lined_up([staged], use_gt=True)["stage"])
+        self.assertGreaterEqual(planner.free_slot([staged], staged.id), planner.belt_start + 25)
 
     def test_independent_replay_does_not_assume_motion_between_frames(self):
         mask = self.masks[:1]
