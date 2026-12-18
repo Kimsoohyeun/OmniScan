@@ -63,6 +63,7 @@ class ArmDriver:
         self.params = params
         self.tool_y_range = tool_y_range  # 상대 팔과 부딪히지 않는 범위
         self.q = self.home.copy()  # 마지막으로 보낸 목표
+        self._route_cache: tuple[tuple, list[np.ndarray] | None] | None = None
         # 이동 자세: 대기 자세의 그리퍼 끝 자리에서 도구를 아래로 두고 높이 든 자세.
         # 벨트 위를 오갈 때는 이 높이를 지켜 쌓인 박스를 건드리지 않는다.
         home_tip = self.mount.to_world(self.kin.fk(self.home)[0])
@@ -86,6 +87,16 @@ class ArmDriver:
         result = self.kin.solve(
             self.mount.to_base(point), yaw=base_yaw, q_init=q_init, yaw_symmetric=yaw_symmetric, max_iter=120
         )
+        return result.q if result.success else None
+
+    def solve_tilted(self, point, tilt: float, q_init: np.ndarray | None = None, roll: float = 0.0) -> np.ndarray | None:
+        """작업면 좌표의 점에 그리퍼 끝을 두고 도구 축을 수직에서 `tilt`만큼 바깥쪽으로 기울인 관절각. 닿지 않으면 None.
+
+        기울이는 방향은 팔이 뻗은 쪽으로 정해진다(`ArmKinematics.solve_tilted`).
+        """
+        if not self.tool_y_range[0] <= point[1] <= self.tool_y_range[1]:
+            return None
+        result = self.kin.solve_tilted(self.mount.to_base(point), tilt, roll, q_init, max_iter=120)
         return result.q if result.success else None
 
     def _chain(self, points, yaws, q_init, yaw_symmetric: bool) -> list[np.ndarray] | None:
@@ -177,11 +188,54 @@ class ArmDriver:
         speed = self.params.free_speed
         return sum(self._duration(a, b, speed) for a, b in zip(steps[:-1], steps[1:]) if np.abs(b - a).max() > 1e-6)
 
-    def go_home(self) -> None:
-        """대기 자세로 돌아간다. 높이를 지키며 팔을 당기고, 방향을 돌린 뒤, 내려 접는다."""
+    def at_home(self) -> bool:
+        return bool(np.abs(self.q - self.home).max() < 1e-3)
+
+    def _route(self, q_target: np.ndarray) -> list[np.ndarray] | None:
+        """대기 자세가 아닌 지금 자리에서 `q_target`까지 바로 가는 경로. 옮기는 높이를 지키며 어깨 둘레로 돈다. 못 만들면 None."""
+        q_target = np.asarray(q_target, dtype=float)
+        key = (self.q.tobytes(), q_target.tobytes())
+        if self._route_cache is not None and self._route_cache[0] == key:
+            return self._route_cache[1]
+        (p0, r0), (p1, r1) = self.kin.fk(self.q), self.kin.fk(q_target)
+        start, end = self.mount.to_world(p0), self.mount.to_world(p1)
+        yaw0, yaw1 = self.mount.yaw_to_world(self.kin.tool_yaw(r0)), self.mount.yaw_to_world(self.kin.tool_yaw(r1))
+        arc = self.plan_arc(start, end, yaw0, yaw1, self.q)
+        path = None
+        if arc is not None and np.abs(arc[-1] - q_target).max() < 0.6:
+            path = arc[1:] + [q_target]
+        self._route_cache = (key, path)
+        return path
+
+    def leave(self, q_target: np.ndarray) -> None:
+        """지금 있는 자리에서 `q_target`으로 간다. 대기 자세에 있으면 `leave_home`과 같다. 아니면 대기 자세를 거치지 않고 바로 간다."""
+        path = None if self.at_home() else self._route(q_target)
+        if path is not None:
+            self.follow(path)
+            return
+        if not self.at_home():  # 바로 가는 경로가 없다. 팔을 당겨 방향을 돌린 뒤 다시 편다
+            self.pull_in()
+        self.leave_home(q_target)
+
+    def leave_time(self, q_target: np.ndarray) -> float:
+        """`leave`에 걸리는 시간(초). 움직이지 않고 계산만 한다."""
+        if self.at_home():
+            return self.leave_home_time(q_target)
+        path = self._route(q_target)
+        if path is None:
+            return self.leave_home_time(q_target) + 2.0  # 팔을 당기는 시간을 넉넉히 더한다
+        steps = [self.q, *path]
+        return sum(self._duration(a, b, self.params.free_speed) for a, b in zip(steps[:-1], steps[1:]) if np.abs(b - a).max() > 1e-6)
+
+    def pull_in(self) -> None:
+        """그 방향 그대로 높이를 지키며 팔을 당긴다."""
         turned = self.transit.copy()
         turned[0] = self.q[0]
         self._glide(turned)
+
+    def go_home(self) -> None:
+        """대기 자세로 돌아간다. 높이를 지키며 팔을 당기고, 방향을 돌린 뒤, 내려 접는다."""
+        self.pull_in()
         self.move_to(self.transit)
         self.move_to(self.home)
 

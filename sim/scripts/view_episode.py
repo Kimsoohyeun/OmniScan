@@ -12,6 +12,7 @@
   python sim/scripts/view_episode.py --config conveyor --belt-length 1.2    # 벨트를 상류 쪽으로 더 길게
   python sim/scripts/view_episode.py --config conveyor --no-push --no-slow  # 밀지 않고, 벨트도 늦추지 않고(비교용)
   python sim/scripts/view_episode.py --config conveyor --no-scan            # 바코드 읽기를 따지지 않고(전의 동작)
+  python sim/scripts/view_episode.py --config conveyor --flip               # 안 보이는 바코드를 뒤집기 받침에서 굴려 읽기
   python sim/scripts/view_episode.py --config conveyor --perception-error 4 # 인지 오차를 잰 값의 4배로 씌워서
 
 창에서 마우스 왼쪽 끌기는 돌리기, 오른쪽 끌기는 옮기기, 휠은 확대다. 스페이스는 일시 정지가 아니다(계산은 이 스크립트가 한다).
@@ -115,6 +116,8 @@ def view_conveyor(args, parser) -> int:
         set_by_path(overrides, "conveyor.task.slow_ratio", None)
     if args.no_scan:
         set_by_path(overrides, "conveyor.scan.enabled", False)
+    if args.flip:
+        set_by_path(overrides, "conveyor.scan.hidden", "flip")
     if args.perception_error is not None:
         if args.perception_error < 0:
             parser.error("--perception-error는 0 이상이어야 한다")
@@ -132,9 +135,15 @@ def view_conveyor(args, parser) -> int:
     if error_scale > 0:
         print(f"인지 오차: Isaac Sim 쪽 렌더 영상에서 잰 값의 {error_scale:g}배를 씌운다(박스를 못 찾음, 잘못 찾음, 위치·방향·크기·층을 잘못 앎).")
     if bool((line.get("scan") or {}).get("enabled")):
-        print("바코드: 위로 보이면 벨트 위에서 읽는다(판이 목적지 색으로 바뀐다). 안 보이면 팔이 집어 벨트 건너편 판독 자리에 들어 보인다. 끝내 못 읽으면 예외 받침에 놓는다.")
+        if str(line.scan.get("hidden") or "show") == "flip":
+            hidden = "안 보이면 팔이 집어 벨트 건너편 뒤집기 받침(청록색 경사판)에 놓고, 읽힐 때까지 한 번씩 굴린다"
+        else:
+            hidden = "안 보이면 팔이 집어 벨트 건너편 판독 자리에 들어 보인다"
+        print(f"바코드: 위로 보이면 벨트 위에서 읽는다(판이 목적지 색으로 바뀐다). {hidden}. 끝내 못 읽으면 예외 받침(붉은색)에 놓는다.")
     else:
         print("바코드: 읽기를 따지지 않는다(목적지를 처음부터 안다).")
+    if bool((line.get("defect") or {}).get("enabled")):
+        print("불량품: 겉면에 파손 자국(검붉은 조각)이 카메라에 보이면 불량 받침(자주색, 팔 옆)에 놓는다. 바코드가 훼손된(검은 판) 박스는 읽히지 않아 예외 받침으로 간다.")
     print("시뮬레이션 화면이다. 실제 장비의 동작이 아니다. 벨트 속도와 간격은 가정한 값이다. 창을 닫으면 멈춘다.", flush=True)
     names = {"placed": "놓음", "no_window": "집을 시간이 없음", "late": "늦음", "grasp_failed": "집기 실패", "double_pick": "두 개가 함께 들림", "dropped": "옮기다 놓침"}
     push_names = {"pushed": "밀었음", "stalled": "밀다가 막힘", "blocked": "내려가다 걸림", "no_window": "밀 시간이 없음", "late": "늦음"}
@@ -156,19 +165,38 @@ def view_conveyor(args, parser) -> int:
             if event["status"] != "placed":
                 tally["failed"] += 1
             detail = event.get("detail") or ""
+            destination = event["destination"]
+            where = "예외 받침" if not destination else "불량 받침(파손이 보임)" if destination == "defect" else f"팔레트 {destination} {event['slot'] + 1}번 자리"
+            tail = "" if event["status"] == "placed" else f" {detail}"
             if event.get("shown"):  # 집어서 판독 자리에 들어 보였다
                 how = "다시 잡아 보여 읽음" if "regrasp" in detail else "들어 보여 읽음" if detail.startswith("read") else "들어 보였지만 못 읽음" if detail == "unread" else "들어 보이려 함"
-                where = f"팔레트 {event['destination']} {event['slot'] + 1}번 자리" if event["destination"] else "예외 받침"
-                tail = "" if event["status"] == "placed" else f" {detail}"
+                print(f"  {event['t']:6.1f}초  박스 {event['box']} ({how}) → {where}: {status} ({event['duration']:.1f}초){tail}", flush=True)
+            elif event.get("how") == "flip":  # 뒤집기 받침에서 굴렸다
+                if detail == "flip:hand":
+                    how = "받침으로 가져가며 읽음"
+                elif detail.endswith(":tilt"):
+                    how = "받침에서 기울이며 읽음"
+                elif detail == "flip:0":
+                    how = "받침에 놓자마자 읽음"
+                else:
+                    how = f"받침에서 {detail.split(':')[1]}번 굴려 읽음" if detail.startswith("flip:") else "굴려도 못 읽음" if detail in ("unread", "unreadable") else "받침으로 옮기려 함"
                 print(f"  {event['t']:6.1f}초  박스 {event['box']} ({how}) → {where}: {status} ({event['duration']:.1f}초){tail}", flush=True)
             else:
-                print(f"  {event['t']:6.1f}초  박스 {event['box']} → 팔레트 {event['destination']} {event['slot'] + 1}번 자리: {status} ({event['duration']:.1f}초) {detail}".rstrip(), flush=True)
+                why = {"unreadable": " (바코드가 보이는데 읽히지 않음)", "cannot_flip": " (받침에서 굴릴 수 없는 박스)"}.get(detail, "")
+                print(f"  {event['t']:6.1f}초  박스 {event['box']} → {where}{why}: {status} ({event['duration']:.1f}초){'' if why else tail}".rstrip(), flush=True)
+        elif event["kind"] == "to_plate":
+            print(f"  {event['t']:6.1f}초  박스 {event['box']}: 바코드가 위에서 안 보여 뒤집기 받침에 놓았다 ({event['duration']:.1f}초)", flush=True)
+        elif event["kind"] == "roll":
+            how = "돌려서 굴림" if event["switch"] else "굴림"
+            print(f"  {event['t']:6.1f}초  박스 {event['box']}: 받침에서 {how} {'' if event['status'] == 'rolled' else '실패 ' + event['detail']}({event['duration']:.1f}초)", flush=True)
+        elif event["kind"] == "plate_blocked":
+            print(f"  {event['t']:6.1f}초  박스 {event['box']}을(를) 뒤집기 받침에서 치우지 못했다. 받침을 더 쓰지 않는다", flush=True)
         elif event["kind"] == "push":
             tally["pushes"] += 1
             why = reasons.get(event["reason"], event["reason"])
             print(f"  {event['t']:6.1f}초  박스 {event['stuck']}을(를) 집을 수 없어({why}) 박스 {event['box']}을(를) 밀었다: {push_names.get(event['status'], event['status'])} ({event['duration']:.1f}초)", flush=True)
         elif event["kind"] == "belt":
-            why = "바코드가 한 번에 읽히지 않아 동작이 길어진다" if event.get("why") == "show" else "팔 앞이 혼잡하다"
+            why = {"show": "바코드가 한 번에 읽히지 않아 동작이 길어진다", "flip": "받침에서 굴리는 동안"}.get(event.get("why"), "팔 앞이 혼잡하다")
             print(f"  {event['t']:6.1f}초  벨트를 {f'늦춘다({why})' if event['slow'] else '원래 속도로 되돌린다'}", flush=True)
         elif event["kind"] == "judge":
             tally["unread" if event.get("unread") else "placed" if event["success"] else "misplaced"] += 1
@@ -217,6 +245,7 @@ def main() -> int:
     parser.add_argument("--no-push", action="store_true", help="집을 수 없는 박스를 밀지 않는다. conveyor 설정에서만 쓴다")
     parser.add_argument("--no-slow", action="store_true", help="혼잡해도 벨트를 늦추지 않는다. conveyor 설정에서만 쓴다")
     parser.add_argument("--no-scan", action="store_true", help="바코드 읽기를 따지지 않는다(모두 위를 향해 들어오고 목적지를 처음부터 안다). conveyor 설정에서만 쓴다")
+    parser.add_argument("--flip", action="store_true", help="바코드가 안 보이는 박스를 들어 보이는 대신 뒤집기 받침에서 굴려 읽는다. conveyor 설정에서만 쓴다")
     parser.add_argument("--perception-error", type=float, default=None, help="인지 오차의 배수. 1이 Isaac Sim 쪽에서 잰 값, 0은 오차 없음. conveyor 설정에서만 쓴다")
     args = parser.parse_args()
 
