@@ -526,6 +526,7 @@ class Flow:
                 self.episodes += 1
             if ok:
                 self.stats["picks"] += 1
+                self.last_grasp_point = at.copy()
                 if name in self._plan_box:
                     b_est = self._plan_box[name]
                     self.held[name] = (width, float(at[2] - b_est.bottom))

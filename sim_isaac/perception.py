@@ -273,6 +273,28 @@ def insufficient_depth(cfg, cam, depth, masks):
     return False
 
 
+def side_support(cfg, depth, boxes):
+    """측면에서 윗물체와 받침의 점 수를 센다. 본 적 없는 상자의 자세를 만들지 않는다."""
+    cam = camera(cfg, "support")
+    w, h = cam["res"]
+    if depth is None or depth.shape != (h, w):
+        raise ValueError("측면 카메라 해상도에 맞는 깊이 프레임이 필요합니다.")
+    points = to_world(cam, depth, np.ones(depth.shape, bool))
+    if len(points) == 0:
+        raise ValueError("측면 카메라의 유효한 깊이 프레임이 필요합니다.")
+    z0 = cfg["plane_height"]
+    result = {}
+    for box in boxes:
+        poly = box.footprint()
+        low, high = poly.min(axis=0) - 2, poly.max(axis=0) + 2
+        z = points[np.all((points[:, :2] >= low) & (points[:, :2] <= high), axis=1), 2]
+        bottom = float(box.bottom)
+        result[box.id] = dict(elevated=bottom >= z0 + 10,
+                              below=int(((z >= z0 + 6) & (z <= bottom - 4)).sum()),
+                              above=int(((z >= box.top + 12) & (z <= box.top + 110)).sum()))
+    return result
+
+
 def slot_occupied(cam: dict, depth: np.ndarray, z0: float, center_xy, size_xy,
                   margin: float = SLOT_DEPTH_MARGIN, exclude_mask: np.ndarray | None = None) -> tuple[bool, int, int]:
     """놓을 자리 발자국(size_xy + 사방 margin) 안에 벨트면(z0)보다 SLOT_DEPTH_HEIGHT 넘게 높은 깊이 점이

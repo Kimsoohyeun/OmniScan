@@ -511,8 +511,15 @@ class LineFlow(Stage1Planning, flow.Flow):
             preds = seg_train.predict(self._seg_model, rgb, device=self._seg_device)
             masks = [p["mask"] for p in preds]
             scores = [p["score"] for p in preds]
+        side = {}
+        if self.sensor_plan and "support" in self.cell.cams:
+            side_t0 = time.perf_counter()
+            shot_side = self.cell.shoot("support", depth=True)
+            t_render += time.perf_counter() - side_t0
+            side = dict(side_rgb=shot_side["rgb"],
+                        side_depth_mm=np.where(np.isfinite(shot_side["depth"]), shot_side["depth"] * 1000, 0))
         if self.sensor_plan:
-            found, est_boxes = self.observe(noisy_depth, masks)
+            found, est_boxes = self.observe(noisy_depth, masks, side.get("side_depth_mm"))
             self.cell.observed = {b.id: b for b in est_boxes}
         else:
             found = perc.perceive_belt(self.cfg, noisy_depth, masks)
@@ -572,7 +579,12 @@ class LineFlow(Stage1Planning, flow.Flow):
             path = flow.OUT / "perception" / f"step_{self._perc_step:02d}.npz"
             path.parent.mkdir(parents=True, exist_ok=True)
             np.savez_compressed(path, rgb=rgb, depth_mm=noisy_depth, scores=np.asarray(scores),
-                                masks=np.asarray(masks, dtype=bool).reshape(-1, *noisy_depth.shape))
+                                masks=np.asarray(masks, dtype=bool).reshape(-1, *noisy_depth.shape), **side)
+        if side and (self._perc_step == 1 or self.side_blocked):
+            save(f"perception/step_{self._perc_step:02d}_side.png", side["side_rgb"])
+        if side:
+            log("측면 확인", "상부 검출의 받침과 위쪽 점 확인", frame=self._perc_step,
+                evidence=self.side_evidence, blocked=sorted(self.side_blocked))
         if self._perc_step <= 5:
             save(f"perception/step_{self._perc_step:02d}_overlay.png",
                  perc.draw_overlay(rgb, self._perc_cam, found, masks, self.cfg, self.z0, gt_boxes=None, matched_names=matched_names))
@@ -1155,6 +1167,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         if self.sensor_plan:
             self._pickup_heights = other_z0
         self._last_grasp_other_z0 = None
+        self._lift_aborted = False
         try:
             # 기본 구성은 한 시도마다 팔을 치우고 새 프레임으로 전체 후보와 측정 대상을 다시 고른다.
             res = super().grasp_box(arm, name, options, record, refresh=refresh,
@@ -1170,9 +1183,37 @@ class LineFlow(Stage1Planning, flow.Flow):
             self.stats["stage1_pick_successes"] += dpicks
         if res is not None:
             other_z0.pop(self.cell.track_bodies.get(name, name), None)
-            if not self._check_double_pick(arm.name, name, other_z0):
+            doubled = self._check_double_pick(arm.name, name, other_z0)
+            if doubled and record and arm.name == "arm1" and self.cfg.get("guard_double_lift"):
+                self.abort_double_lift(arm, name)
+                return None
+            if not doubled:
                 self._last_grasp_other_z0 = (arm.name, name, other_z0)
         return res
+
+    def abort_double_lift(self, arm, name):
+        """운반 전 수직으로 원래 집은 위치까지 돌아가 내려놓는다."""
+        self._lift_aborted = True
+        self.stats["guarded_lifts"] = self.stats.get("guarded_lifts", 0) + 1
+        cam = "support" if "support" in self.cell.cams else "pile_side"
+        if cam in self.cell.cams:
+            save("double_lift_before.png", self.cell.shoot(cam)["rgb"])
+        tcp = self.tcp_of(name)
+        now = arm.kin.grip(arm.target[:-1], tcp)
+        yaw = math.atan2(now[1, 0], now[0, 0])
+        try:
+            arm.line(lambda p: arm.kin.solve_down(p, yaw, tcp), now[:3, 3], self.last_grasp_point, 40)
+        except Unreachable as error:
+            log("운반 중단", f"이중 들림. 제자리 내리기 경로 불가, 그리퍼를 유지하고 중단 ({error})",
+                box=name, lowered=False)
+            return
+        self.release_attach(name)
+        arm.gripper(self.jaw_angle(OPEN_GAP), 0.4)
+        self.let_go(name)
+        arm.park()
+        if cam in self.cell.cams:
+            save("double_lift_after.png", self.cell.shoot(cam)["rgb"])
+        log("운반 중단", "이중 들림. 제자리에 내려놓고 운반 중단", box=name, lowered=True)
 
     def lift_to_carry(self, arm, keep_above: float, exclude: str, box_in_grip: np.ndarray | None = None) -> None:
         super().lift_to_carry(arm, keep_above, exclude, box_in_grip)
@@ -1180,7 +1221,9 @@ class LineFlow(Stage1Planning, flow.Flow):
             arm_n, target_n, other_z0 = self._last_grasp_other_z0
             self._last_grasp_other_z0 = None
             if arm_n == arm.name and target_n == exclude:
-                self._check_double_pick(arm.name, exclude, other_z0)
+                doubled = self._check_double_pick(arm.name, exclude, other_z0)
+                if doubled and arm.name == "arm1" and self.cfg.get("guard_double_lift"):
+                    self.abort_double_lift(arm, exclude)
 
     def open_gap(self, width: float) -> float:
         """집으러 내려갈 때 벌리는 간격. 좁은 박스(25~30mm)가 이웃 옆에 반듯이 놓였을 때 폭+20mm(50mm)까지 벌리면
@@ -1904,6 +1947,8 @@ class LineFlow(Stage1Planning, flow.Flow):
                 return grasp_fn(new_b, new_boxes, max_tilt=max_tilt)
         with self.using_perceived(boxes, b):
             box_in_grip = self.grasp_box(arm, b.id, options, record=True, refresh=refresh)
+            if self._lift_aborted:
+                return "double_lift_stop"
             if box_in_grip is None:
                 if self.perception != "gt":
                     info = self._perc_info.get(b.id, {})
@@ -1921,6 +1966,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             b_use = self._plan_box.get(b.id, b)
             try:
                 self.lift_to_carry(arm, self.z0 + 40, b_use.id, box_in_grip)
+                if self._lift_aborted:
+                    return "double_lift_stop"
                 extra_z = max(0.0, float(np.abs(box_in_grip[2, :3]) @ (np.asarray(b_use.size) / 2)) - b_use.dims[2] / 2) if b_use.tilt > MAX_TILT else 0.0
                 self.place(arm, b_use.id, box_in_grip, (slot, 0.0), 0.0, self.z0 + extra_z, prefer_high=True)
             except Unreachable as error:
@@ -2607,10 +2654,19 @@ class LineFlow(Stage1Planning, flow.Flow):
                 dz_mm={name: float(d[2]) for name, d in delta.items()},
                 off_belt=sorted(set(names) - {b.id for b in self.cell.pile()}))
         print(f"[시작] 벨트 위 더미 {len(self.cell.pile())}개", flush=True)
+        if self.cfg.get("advance_for_room"):
+            # 초기 안착이 끝난 물리 자세는 시험 확인용 기록으로만 남긴다.
+            initial = {name: self.cell.box(name) for name in sorted(self.input_boxes)}
+            log("초기 자세", "안착 후 물리 자세", boxes={
+                name: dict(center=b.center.round(2).tolist(), bottom=round(float(b.bottom), 2),
+                           tilt_deg=round(math.degrees(b.tilt), 2))
+                for name, b in initial.items()})
         if "belt_side" in self.cell.cams:
             log("경사", "벨트 기준 중력과 양 끝 높이 차", **self.cell.scene.slope)
             save("belt_side.png", self.cell.shoot("belt_side")["rgb"])
         save("start_top.png", self.cell.shoot("top")["rgb"])
+        if "pile_side" in self.cell.cams:
+            save("start_pile_side.png", self.cell.shoot("pile_side")["rgb"])
         save("start_overview.png", self.cell.shoot("overview")["rgb"])
         if "assist" in self.cell.cams:
             save("start_assist.png", self.cell.shoot("assist")["rgb"])
@@ -2654,19 +2710,10 @@ class LineFlow(Stage1Planning, flow.Flow):
                     continue
                 if self.buffered:  # 트레이에 둔 박스를 올릴 자리가 나도록 판정이 끝난 박스를 내보낸다
                     if self.done - self.finished:
-        if self.cfg.get("advance_for_room"):
-            # 초기 안착이 끝난 물리 자세는 시험 확인용 기록으로만 남긴다.
-            initial = {name: self.cell.box(name) for name in sorted(self.input_boxes)}
-            log("초기 자세", "안착 후 물리 자세", boxes={
-                name: dict(center=b.center.round(2).tolist(), bottom=round(float(b.bottom), 2),
-                           tilt_deg=round(math.degrees(b.tilt), 2))
-                for name, b in initial.items()})
                         self.run_belt(lambda: not (self.done - self.finished), "판정이 끝난 박스를 벨트 끝으로 내보냄", min(self.done - self.finished))
                         continue
                     name, _ = self.buffered.pop(0)
                     self.fail(name, RuntimeError("신상품 트레이에 둔 박스를 다시 올릴 자리가 없다"))
-        if "pile_side" in self.cell.cams:
-            save("start_pile_side.png", self.cell.shoot("pile_side")["rgb"])
                     continue
                 break
             if self.perception == "gt":
@@ -2700,6 +2747,10 @@ class LineFlow(Stage1Planning, flow.Flow):
                 s1_t0 = getattr(self.cell, "ticks", 0)
                 result = self.stage1_step(boxes, todo)
                 self._stage1_ticks += getattr(self.cell, "ticks", 0) - s1_t0
+                if result == "double_lift_stop":
+                    self.stats["stage1_stopped"] = True
+                    self._record_gt_lined_up(self.belt_boxes())
+                    break
                 stage1_actions += 1
                 pushes_in_row = pushes_in_row + 1 if result == "pushed" else 0
                 if self.human_remove:

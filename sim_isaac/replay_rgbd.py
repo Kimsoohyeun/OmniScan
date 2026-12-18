@@ -56,7 +56,7 @@ class Replay(Stage1Planning):
     def open_gap(self, width):
         return min(OPEN_GAP, width + 20.0)
 
-    def step(self, depth, masks):
+    def step(self, depth, masks, side_depth=None):
         width, height = self.cfg["cameras"]["top"]["resolution"]
         if depth.shape != (height, width) or not np.isfinite(depth).all() or not np.any(depth > 0):
             raise ValueError("상부 카메라의 깊이(mm)와 해상도를 확인하세요.")
@@ -67,7 +67,7 @@ class Replay(Stage1Planning):
             raise ValueError("카메라 설치 높이와 맞지 않는 깊이입니다. 단위(mm)를 확인하세요.")
         if masks.ndim != 3 or masks.shape[1:] != depth.shape or masks.dtype != bool:
             raise ValueError("분할 마스크는 (개수, 높이, 너비) 모양의 bool 배열이어야 합니다.")
-        _, boxes = self.observe(depth, masks)
+        _, boxes = self.observe(depth, masks, side_depth)
         if self.depth_decision:
             return {"tracks": {}, "decision": self.depth_decision}
         state = self.lined_up(boxes)
@@ -100,7 +100,8 @@ def replay(cfg, folder, *, reverse=False, predict=None, kin=None, independent=Fa
                 masks = np.asarray([p["mask"] for p in predict(rgb)], bool).reshape(-1, *depth.shape)
             if independent:
                 planner.reset_history()
-            rows.append({"frame": number, **planner.step(depth, masks[::-1] if reverse else masks)})
+            side = frame["side_depth_mm"] if "side_depth_mm" in frame else None
+            rows.append({"frame": number, **planner.step(depth, masks[::-1] if reverse else masks, side)})
     return rows
 
 

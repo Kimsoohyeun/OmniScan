@@ -12,7 +12,7 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from replay_rgbd import Replay, compare, replay, feedback
 from stage1_plan import Tracks
-from sim2real import build_config, configure_feeding
+from sim2real import build_config, configure_feeding, configure_stage1_guard
 
 
 class Reachable:
@@ -64,6 +64,41 @@ class ReplayTest(unittest.TestCase):
         staged = Box("stage", 0, np.array([-350., 0., planner.z0 + 20]), np.eye(3), (50, 40, 40))
         self.assertFalse(planner.lined_up([staged], use_gt=True)["stage"])
         self.assertGreaterEqual(planner.free_slot([staged], staged.id), planner.belt_start + 25)
+
+    def test_side_support_prevents_elevated_box_from_counting_as_aligned(self):
+        cfg = self.cfg
+        configure_stage1_guard(cfg, "side")
+        planner = Replay(cfg, Reachable())
+        side = np.full((480, 832), 650., dtype=np.float32)
+        mask = np.zeros_like(self.masks[:1])
+        mask[0, 220:260, 280:360] = True
+        depth = np.where(mask[0], 535., 600.)
+        with patch("perception.side_support", return_value={
+            "track0": dict(elevated=True, below=100, above=0),
+        }):
+            decision = planner.step(depth, mask, side)["decision"]
+            self.assertNotEqual(decision["action"], "aligned")
+            self.assertEqual(planner._perc_layer, {"track0": 1})
+        with patch("perception.side_support", return_value={
+            "track0": dict(elevated=False, below=0, above=100),
+        }):
+            self.assertEqual(planner.step(depth, mask, side)["decision"]["action"], "stuck")
+            self.assertEqual(planner.side_blocked, {"track0"})
+
+    def test_side_support_counts_only_points_near_the_observed_box(self):
+        from cell_logic import Box
+        import perception
+        cfg = self.cfg
+        configure_stage1_guard(cfg, "side")
+        z0 = cfg["plane_height"]
+        box = Box("target", 0, np.array([0., 0., z0 + 45]), np.eye(3), (80, 40, 40))
+        side = np.full((480, 832), 650., dtype=np.float32)
+        points = np.array([[0., 0., z0 + 10], [70., 0., z0 + 12], [0., 0., z0 + 78]])
+        with patch("perception.to_world", return_value=points):
+            self.assertEqual(perception.side_support(cfg, side, [box]),
+                             {"target": dict(elevated=True, below=1, above=1)})
+        with self.assertRaises(ValueError):
+            perception.side_support(cfg, np.zeros_like(side), [box])
 
     def test_independent_replay_does_not_assume_motion_between_frames(self):
         mask = self.masks[:1]

@@ -52,7 +52,8 @@ class Stage1Planning:
             aligned = abs(math.remainder(b.yaw, math.pi / 2 if square else math.pi)) < YAW_OK
             alone = all(o == b.id or h + LINE_GAP_OK <= lo or hi + LINE_GAP_OK <= l for o, (l, h) in spans.items())
             on_belt = not self.cfg.get("feed_stage_mm") or lo >= self.belt_start
-            ok[b.id] = on_belt and flat and aligned and abs(b.center[1]) <= Y_OK and alone
+            visible_clear = use_gt or b.id not in getattr(self, "side_blocked", set())
+            ok[b.id] = on_belt and flat and aligned and abs(b.center[1]) <= Y_OK and alone and visible_clear
         return ok
 
     def slot_band(self) -> list[float]:
@@ -278,10 +279,12 @@ class Stage1Planning:
                 return b, g, slot
         return None
 
-    def observe(self, depth, masks):
+    def observe(self, depth, masks, side_depth=None):
         """검출 순서와 무관하게 기하를 추정한다. 정답 매칭 이전에 모든 후보를 확정한다."""
         # 결측 프레임은 트랙·시도 횟수를 갱신하지 않는다. 50%는 실측 전 시험 기준이다.
         self.depth_decision = None
+        self.side_evidence = {}
+        self.side_blocked = set()
         if perc.insufficient_depth(self.cfg, self._perc_cam, depth, masks):
             self.depth_decision = {"action": "stop" if getattr(self, "_retry_depth", False) else "recapture",
                                    "reason": "insufficient_mask_depth"}
@@ -298,7 +301,15 @@ class Stage1Planning:
         self._perc_depth = depth
         self._perc_layer = {n: int(f["layer"]) for n, f in zip(names, found)}
         self._perc_masks = {n: masks[f["mask_index"]] for n, f in zip(names, found)}
-        return found, [perc.perceived_box(f, n, self.cfg, self.z0) for n, f in zip(names, found)]
+        boxes = [perc.perceived_box(f, n, self.cfg, self.z0) for n, f in zip(names, found)]
+        if "support" in self.cfg["cameras"]:
+            self.side_evidence = perc.side_support(self.cfg, side_depth, boxes)
+            for name, evidence in self.side_evidence.items():
+                if evidence["elevated"]:
+                    self._perc_layer[name] = 1
+                if evidence["above"] >= 24 or (evidence["elevated"] and evidence["below"] < 24):
+                    self.side_blocked.add(name)
+        return found, boxes
 
     def note_command(self, decision, boxes):
         """재시도 제한도 같은 관측·명령 이력만 쓴다. 같은 위치에서는 두 번까지 시도한다."""
@@ -328,10 +339,11 @@ class Stage1Planning:
 
     def basic_choices(self, boxes, todo):
         """일반 집기 → 밀기 → 기운 박스 집기. 실행 중 닿지 않은 밀기만 다음 후보로 넘긴다."""
-        eligible = [b for b in todo if self.fails(b) < 2 and self._stage1_picks.get(b.id, 0) < 3]
+        blocked = getattr(self, "side_blocked", set())
+        eligible = [b for b in todo if b.id not in blocked and self.fails(b) < 2 and self._stage1_picks.get(b.id, 0) < 3]
         for tilt in (MAX_TILT, PILE_MAX_TILT):
             if tilt != MAX_TILT:
-                for p in self.push_options(boxes, todo)[:4]:
+                for p in self.push_options(boxes, [b for b in todo if b.id not in blocked])[:4]:
                     yield {"action": "push", "track": p.box_id, "distance": float(p.distance),
                            "start": p.start.round(2).tolist(), "direction": np.asarray(p.direction).tolist()}, p
                 eligible = [b for b in eligible if MAX_TILT < b.tilt <= tilt]

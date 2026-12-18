@@ -103,6 +103,15 @@ def configure_feeding(cfg: dict, feeding: str) -> None:
     cam["target"] = [cam["eye"][0], 60, 0]
 
 
+def configure_stage1_guard(cfg: dict, guard: str) -> None:
+    if guard in ("side", "both"):
+        x = belt_center(cfg["belt"]) - cfg.get("feed_stage_mm", 0) / 2
+        cfg["cameras"]["support"] = {
+            "eye": [x, -660, 175], "target": [x, 0, 35], "hfov": 64, "resolution": [832, 480],
+        }
+    cfg["guard_double_lift"] = guard in ("lift", "both")
+
+
 def fingerprint(data: dict) -> str:
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
 
@@ -217,6 +226,8 @@ def main() -> int:
                         help="basic pair 모델 시험 전용. 첫 놓기 후 y 변위(mm) 주입")
     parser.add_argument("--feeding", choices=("advance", "staging"),
                         help="Stage 1 자리 확보 이송 또는 후방 고정 투입대 시험")
+    parser.add_argument("--stage1-guard", choices=("side", "lift", "both"),
+                        help="측면 깊이 확인, 이중 들림 중단 또는 둘 다")
     parser.add_argument("--prepare-only", action="store_true", help="Isaac을 켜지 않고 설정과 비교표 작성")
     args = parser.parse_args()
     if args.weights and args.perception != "model":
@@ -239,6 +250,11 @@ def main() -> int:
             parser.error("--feeding은 기본 구성 model 재검증에만 사용합니다.")
         configure_feeding(cfg, args.feeding)
         case += f"-{args.feeding}"
+    if args.stage1_guard:
+        if (args.profile, args.perception) != ("basic", "model"):
+            parser.error("--stage1-guard는 기본 구성 model에서 지원합니다.")
+        configure_stage1_guard(cfg, args.stage1_guard)
+        case += f"-guard-{args.stage1_guard}"
     if args.test_offset_y:
         if (args.profile, case, args.perception, args.with_pusher) != ("basic", "pair", "model", True):
             parser.error("횡변위 시험은 basic --case pair --perception model --with-pusher 전용입니다.")
