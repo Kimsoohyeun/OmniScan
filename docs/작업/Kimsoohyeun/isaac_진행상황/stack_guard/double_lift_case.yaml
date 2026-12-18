@@ -1,0 +1,22 @@
+pile:
+- type: standard
+  product: 0
+  barcode: top
+  xy: [-10, 0]
+  yaw: -22
+  layer: 0
+  z: 0
+- type: small
+  product: 2
+  barcode: top
+  xy: [0, 0]
+  yaw: -22
+  layer: 1
+  z: 40
+- type: tiny
+  product: 7
+  barcode: top
+  xy: [10, 4]
+  yaw: -22
+  layer: 2
+  z: 80
