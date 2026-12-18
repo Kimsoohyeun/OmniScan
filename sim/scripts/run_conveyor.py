@@ -13,6 +13,8 @@
   python sim/scripts/run_conveyor.py --sweep defect          # 불량품 없음 / 본 면만 검사 / 모든 면 검사(밀리면 바로 놓음, 밀려도 모두 봄)
   python sim/scripts/run_conveyor.py --sweep flip            # 위에서 안 읽히는 박스: 들어 보이기 / 뒤집기 받침에서 굴리기
   python sim/scripts/run_conveyor.py --sweep products        # 신상품 없음 / 찍어서 등록 / 등록하지 않고 예외 받침
+  python sim/scripts/run_conveyor.py --sweep arms            # 한 팔(모두 팔레트로) / 두 팔(Arm 1 떼어 놓기, Arm 2 판독, 정상품은 벨트 끝으로), 들어오는 간격 둘
+  python sim/scripts/run_conveyor.py --config conveyor_dual  # 두 팔 라인만
   python sim/scripts/run_conveyor.py --seeds 3 --set conveyor.speed=0.05 --tag fast
   python sim/scripts/run_conveyor.py --seeds 20 --first-seed 100 --tag unseen   # 고치면서 보지 않은 시드로
 결과는 sim/out/conveyor/<tag>/ 에 쌓인다. 모든 값은 시뮬레이션 값이고, 벨트 속도와 간격은 가정한 값이다.
@@ -36,7 +38,7 @@ from omniscan_sim.line_interfaces import DEFECT, EXCEPTION
 from omniscan_sim.paths import REPO_DIR, out_dir
 from omniscan_sim.push_policy import make_policy
 from omniscan_sim.sim_backend import SimWorld
-from omniscan_sim.sim_conveyor import barcode_toward, generate_stream, make_line
+from omniscan_sim.sim_conveyor import barcode_toward, generate_stream, is_dual, make_dual_line, make_line, run_dual
 
 from run_episode import parse_overrides
 
@@ -85,6 +87,13 @@ PRODUCT_KEYS = ("new", "new_correct", "new_to_exception", "registered", "repeat"
 DEFECT_KEYS = ("item", "item_caught", "item_escaped", "barcode", "barcode_caught", "barcode_to_pallet", "good", "good_correct", "good_to_defect", "good_to_exception")
 # 바코드 읽기: 바코드가 위로 놓여 들어오는 비율을 바꿔 가며. 나머지는 아래:긴 옆면:끝면 = 4:3:3으로 나눈다.
 SWEEP_SCAN_UP = (0.9, 0.7, 0.5, 0.3)
+# 한 팔과 두 팔: (이름, 설정 파일). 들어오는 간격의 평균(초)마다 견준다
+SWEEP_ARMS = (("한 팔: 모든 박스를 팔레트로", "conveyor"), ("두 팔: 떼어 놓기 + 판독, 정상품은 벨트 끝으로", "conveyor_dual"))
+SWEEP_ARMS_LOADS = (  # (이름, 덮어쓸 값)
+    ("평균 10초", {"conveyor.mean_interval": 10.0}),
+    ("평균 6초", {"conveyor.mean_interval": 6.0}),
+    ("평균 10초, 붙어 30%·겹쳐 35%", {"conveyor.mean_interval": 10.0, "conveyor.burst_ratio": 0.30, "conveyor.stack_ratio": 0.35}),
+)
 TOWARD = ("up", "down", "long_side", "end")
 TOWARD_NAMES = {"up": "위", "down": "아래", "long_side": "긴 옆면", "end": "끝면"}
 
@@ -95,9 +104,15 @@ def run_one(job: dict) -> dict:
     cfg = load_config(job["config"], overrides)
     specs, feed = generate_stream(cfg, job["seed"])
     started = time.perf_counter()
+    dual = is_dual(cfg)
     with SimWorld(cfg, specs) as world:
-        cell, conveyor, pallets = make_line(world, feed, seed=job["seed"])
-        result = run_line(cell, LineParams.from_config(cfg), policy=make_policy("rule", cfg, job["seed"]))
+        arm1 = None
+        if dual:  # Arm 1이 떼어 놓고 Arm 2가 읽는다. 정상품은 벨트 끝으로 나간다
+            cell1, cell, conveyor, pallets = make_dual_line(world, feed, seed=job["seed"])
+            result, arm1 = run_dual(world, cell1, cell, policy=make_policy("rule", cfg, job["seed"]))
+        else:
+            cell, conveyor, pallets = make_line(world, feed, seed=job["seed"])
+            result = run_line(cell, LineParams.from_config(cfg), policy=make_policy("rule", cfg, job["seed"]))
         summary = summarize(result, conveyor.fed_at, conveyor.fell_at)
         bases = set(conveyor.stacked_on.values())
         first = {} if conveyor.database is None else {conveyor.products[r.box_id]: r.finished_at for r in result.records.values() if r.registered}
@@ -122,12 +137,18 @@ def run_one(job: dict) -> dict:
             elif record is not None and record.outcome == "unread":
                 went = EXCEPTION
             correct = bool(record is not None and went == expected and record.outcome in ("placed", "unread"))
+            shipped = dual and item.box_id in conveyor.exited
+            if shipped:
+                # 벨트 끝으로 나갔다(출고). 바코드가 읽혔고 그때 DB에 있던 상품이면 목적지대로 나간 것이다. 아니면 사람이 다시 봐야 한다
+                in_db = conveyor.database is None or item.product in known_at(item.box_id)
+                went = conveyor.destinations[item.box_id] if item.box_id in conveyor.read_at and in_db else ""
+                correct = went == expected
             # 놓인 자세에서 좁은 쪽이 그리퍼보다 넓으면 집을 수 없는 박스다(정답 치수로 판단).
             narrow = min(size[0], size[2] if conveyor._on_side[item.box_id] else size[1])
             boxes.append({
                 "label": job["label"], "seed": job["seed"], "box": item.box_id, "destination": item.destination,
                 "fed_at": round(conveyor.fed_at[item.box_id], 2) if item.box_id in conveyor.fed_at else None,
-                "outcome": record.outcome if record else ("missed" if item.box_id in conveyor.fell_at else "unaccounted" if item.box_id in conveyor.fed_at else "not_fed"),
+                "outcome": "shipped" if shipped else record.outcome if record else ("missed" if item.box_id in conveyor.fell_at else "unaccounted" if item.box_id in conveyor.fed_at else "not_fed"),
                 "attempts": record.attempts if record else 0,
                 "last_status": record.last_status if record else "",
                 "started_at": record.started_at if record else None,
@@ -171,6 +192,12 @@ def run_one(job: dict) -> dict:
         "mean_interval": float(cfg.conveyor.mean_interval),
         **summary, "missed_too_wide": sum(1 for box in boxes if box["outcome"] == "missed" and box["too_wide"]),
         "correct": sum(1 for box in boxes if box["correct"]),
+        "dual": dual,
+        "shipped": sum(1 for b in boxes if b["outcome"] == "shipped"),
+        "shipped_read": sum(1 for b in boxes if b["outcome"] == "shipped" and b["went"]),
+        # 사람이 다시 봐야 하는 박스: 읽히지 않고 벨트 끝으로 나갔거나, 놓쳤거나, 집으려다 잃었다
+        "unhandled": sum(1 for b in boxes if (b["outcome"] == "shipped" and not b["went"]) or b["outcome"] in ("missed", "unaccounted", "pick_failed")),
+        "arm1": {"moves": arm1.unstacked, "fails": arm1.unstack_failed, "pushes": arm1.pushes, "busy": round(arm1.busy_time, 2)} if arm1 is not None else None,
         "defect_on": conveyor.defect,
         "defects": {
             "item": sum(1 for b in boxes if b["defect"] == "item"),
@@ -357,6 +384,32 @@ def shape_table(groups: dict[str, list[dict]]) -> str:
     return "\n".join(lines)
 
 
+def arms_table(groups: dict[str, list[dict]]) -> str:
+    """한 팔과 두 팔을 견준 표. 맞게 처리한 수는 가야 할 곳(정상품은 목적지, 파손은 불량 받침, 바코드 훼손은 예외 받침)에 간 수다."""
+    lines = [
+        "| 조건 | 평균 간격 | 들어온 수 | 맞게 처리 | 시간당 맞게 처리 | 정상품을 목적지로 | 읽히지 않고 나감·놓침 | 파손 찾음 / 놓침 | 바코드 훼손 예외로 | Arm 1 떼어 놓기 (실패) / 밀기 | 판독 팔이 집은 횟수 | 걸린 시간 |",
+        "|---|---|---|---|---|---|---|---|---|---|---|---|",
+    ]
+    for label, rows in groups.items():
+        fed, correct = sum(r["fed"] for r in rows), sum(r["correct"] for r in rows)
+        hours = sum(r["duration"] for r in rows) / 3600.0
+        good = sum(r["defects"]["good_correct"] for r in rows) if rows[0].get("defect_on") else correct
+        lost = sum(r["unhandled"] for r in rows)
+        caught = sum(r["defects"]["item_caught"] for r in rows)
+        items = sum(r["defects"]["item"] for r in rows)
+        barcode = f"{sum(r['defects']['barcode_caught'] for r in rows)}/{sum(r['defects']['barcode'] for r in rows)}"
+        arm1 = [r["arm1"] for r in rows if r.get("arm1")]
+        arm1_text = f"{sum(a['moves'] for a in arm1)} ({sum(a['fails'] for a in arm1)}) / {sum(a['pushes'] for a in arm1)}" if arm1 else "-"
+        lines.append(
+            f"| {label} | {rows[0]['mean_interval']:g}초 | {fed} | {correct} ({100 * correct / fed:.1f}%) | {correct / hours:.0f} | {good} | {lost} | "
+            f"{caught}/{items} / {items - caught} | {barcode} | {arm1_text} | {sum(r['pick_attempts'] for r in rows)} | {sum(r['duration'] for r in rows) / 60:.0f}분 |"
+        )
+    return (
+        "\n\n한 팔과 두 팔(맞게 처리: 정상품은 목적지 팔레트나 출고, 파손은 불량 받침, 바코드 훼손은 예외 받침에 간 수. "
+        "두 팔 라인의 출고는 바코드가 읽히고 DB에 있는 상품으로 벨트 끝을 나간 것이다)\n\n" + "\n".join(lines)
+    )
+
+
 def table(groups: dict[str, list[dict]]) -> str:
     lines = [
         "| 조건 | 벨트 속도 | 평균 간격 | 들어온 수 | 바르게 놓음 (그중 불량 받침) | 자리 벗어남 | 놓침 (그중 너무 넓어 집을 수 없는 것) | 집으려다 잃음 | 못 읽어 예외 받침 | 집기 실패(시도) | 시간당 들어온 수 | 시간당 놓은 수 | 한 개 평균 시간 |",
@@ -378,15 +431,22 @@ def main() -> int:
     parser.add_argument("--config", default="conveyor")
     parser.add_argument("--seeds", type=int, default=10, help="시드 수")
     parser.add_argument("--first-seed", type=int, default=0, help="첫 시드. 고치면서 본 시드(0~19)와 다른 시드로 재려면 100처럼 준다")
-    parser.add_argument("--sweep", choices=("mode", "load", "speed_error", "perception", "perception_parts", "scan", "defect", "flip", "products"), default=None, help="products: 신상품 없음, 찍어서 등록, 등록하지 않음. flip: 위에서 읽히지 않는 박스를 들어 보이기, 뒤집기 받침에서 굴리기. defect: 불량품 없음, 본 면만 검사, 모든 면 검사. scan: 바코드가 위로 놓여 들어오는 비율을 바꿔 가며. mode: 처리 방식 비교. load: 벨트 속도와 들어오는 간격을 바꿔 가며. speed_error: 팔이 아는 벨트 속도의 오차를 바꿔 가며. perception: 인지 오차의 크기를 바꿔 가며. perception_parts: 인지 오차를 종류별로 하나씩만 켜서")
+    parser.add_argument("--sweep", choices=("mode", "load", "speed_error", "perception", "perception_parts", "scan", "defect", "flip", "products", "arms"), default=None, help="arms: 한 팔과 두 팔을 들어오는 간격 둘에서 견줌. products: 신상품 없음, 찍어서 등록, 등록하지 않음. flip: 위에서 읽히지 않는 박스를 들어 보이기, 뒤집기 받침에서 굴리기. defect: 불량품 없음, 본 면만 검사, 모든 면 검사. scan: 바코드가 위로 놓여 들어오는 비율을 바꿔 가며. mode: 처리 방식 비교. load: 벨트 속도와 들어오는 간격을 바꿔 가며. speed_error: 팔이 아는 벨트 속도의 오차를 바꿔 가며. perception: 인지 오차의 크기를 바꿔 가며. perception_parts: 인지 오차를 종류별로 하나씩만 켜서")
     parser.add_argument("--set", dest="overrides", action="append", default=[], help="설정 덮어쓰기. 예: conveyor.speed=0.05")
     parser.add_argument("--tag", default=None, help="결과 폴더 이름")
     parser.add_argument("--workers", type=int, default=min(6, os.cpu_count() or 1))
     args = parser.parse_args()
 
     base = parse_overrides(args.overrides)
-    conditions: list[tuple[str, dict]] = []
-    if args.sweep == "mode":
+    conditions: list[tuple] = []  # (이름, 덮어쓸 값[, 설정 파일])
+    if args.sweep == "arms":
+        for load, values in SWEEP_ARMS_LOADS:
+            for name, config in SWEEP_ARMS:
+                overrides = json.loads(json.dumps(base))
+                for key, value in values.items():
+                    set_by_path(overrides, key, value)
+                conditions.append((f"{name}, {load}", overrides, config))
+    elif args.sweep == "mode":
         for name, task in SWEEP_MODES:
             overrides = json.loads(json.dumps(base))
             for key, value in task.items():
@@ -447,8 +507,8 @@ def main() -> int:
     else:
         conditions.append(("설정 그대로" if not base else " ".join(args.overrides), base))
     jobs = [
-        {"config": args.config, "label": label, "seed": seed, "overrides": json.dumps(overrides)}
-        for label, overrides in conditions
+        {"config": condition[2] if len(condition) > 2 else args.config, "label": condition[0], "seed": seed, "overrides": json.dumps(condition[1])}
+        for condition in conditions
         for seed in range(args.first_seed, args.first_seed + args.seeds)
     ]
     tag = args.tag or (f"sweep_{args.sweep}" if args.sweep else "base")
@@ -477,6 +537,7 @@ def main() -> int:
         "시뮬레이션 값이다. 벨트 속도와 박스가 들어오는 방식은 가정한 값이다. 인지는 정답 자세를 쓰고, "
         "인지 오차를 켠 조건에서는 그 위에 오차를 씌운다(오차의 크기는 Isaac Sim 쪽 렌더 영상에서 잰 값의 배수다).\n\n"
         + table(groups)
+        + (arms_table(groups) if any(row.get("dual") for row in rows) or args.sweep == "arms" else "")
         + f"\n\n행방을 모르는 박스(위 표의 어디에도 들지 않는다): {sum(row['unaccounted'] for row in rows)}개"
         + "\n\n들어온 모양별로 바르게 놓은 수\n\n"
         + shape_table(groups)
