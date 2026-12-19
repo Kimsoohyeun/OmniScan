@@ -2183,7 +2183,8 @@ class LineFlow(Stage1Planning, flow.Flow):
                 self.push(p)
                 if p.gain < 1:
                     self._prep_pushes += 1
-                    log("Stage 1", f"{p.box_id} 준비 밀기 ({self._prep_pushes}번째): 바로 집기는 늘지 않지만 다음 밀기로 집을 박스가 생김",
+                    log("Stage 1", f"{p.box_id} 준비 밀기 ({self._prep_pushes}번째): 바로 집기는 늘지 않는 밀기 ("
+                        f"{'학습 모델 점수' if self.push_scorer is not None else '다음 밀기로 집을 박스가 생김'})",
                         box=p.box_id, prep_push=self._prep_pushes)
                 return "pushed"
             except Unreachable as error:
