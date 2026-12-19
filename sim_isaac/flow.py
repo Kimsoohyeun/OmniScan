@@ -473,6 +473,13 @@ class Flow:
     def lift_rise(self, name: str, z_before: float) -> float:
         return float(self.cell.box(name).center[2] - z_before)
 
+    def before_test_lift(self, arm, name: str) -> None:
+        """시험 들림 전 관측을 추가할 때만 재정의한다."""
+
+    def test_lift_rise(self, arm, name: str, z_before: float) -> float | None:
+        """들림 높이 또는 이미 운반을 중단한 경우 None."""
+        return self.lift_rise(name, z_before)
+
     def grasp_box(self, arm: ArmDriver, name: str, options, record: bool, refresh=None, *, attempts: int = 4) -> np.ndarray | None:
         """박스를 집어 30mm 든다. 성공하면 잡는 점 좌표계에서 본 박스 자세 (4, 4). 네 번까지 해 본다.
 
@@ -514,8 +521,16 @@ class Flow:
                 arm.line(hold, at - f * FIXED_GAP, at, 20)  # 고정 손가락을 박스 면에 붙인다
                 arm.gripper(CLOSED, 0.6)
                 arm.wait(0.3)
+                self.last_grasp_point = at.copy()
+                self.before_test_lift(arm, name)
                 arm.line(hold, at, at + [0, 0, 30], 40)
-                rise = self.lift_rise(name, z_before)
+                rise = self.test_lift_rise(arm, name, z_before)
+                if rise is None:
+                    if recorder:
+                        self.cell.recorder = None
+                        recorder.save(False, f"pick {name}")
+                        self.episodes += 1
+                    return None
                 ok = bool(rise > LIFT_OK)
                 log("집기", f"{arm.name}가 {name} 집기 {'성공' if ok else '실패'}: {rise:.0f}mm 따라 올라옴, "
                            f"그리퍼 {math.degrees(arm.joints()[5]):.1f}도, 가운데에서 {g.shift:+.0f}mm",
@@ -526,7 +541,6 @@ class Flow:
                 self.episodes += 1
             if ok:
                 self.stats["picks"] += 1
-                self.last_grasp_point = at.copy()
                 if name in self._plan_box:
                     b_est = self._plan_box[name]
                     self.held[name] = (width, float(at[2] - b_est.bottom))

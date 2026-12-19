@@ -303,7 +303,7 @@ class Stage1Planning:
         self._perc_layer = {n: int(f["layer"]) for n, f in zip(names, found)}
         self._perc_masks = {n: masks[f["mask_index"]] for n, f in zip(names, found)}
         boxes = [perc.perceived_box(f, n, self.cfg, self.z0) for n, f in zip(names, found)]
-        if "support" in self.cfg["cameras"]:
+        if "support" in self.cfg["cameras"] and self.cfg.get("side_support_planning", True):
             self.side_evidence = perc.side_support(self.cfg, side_depth, boxes)
             for name, evidence in self.side_evidence.items():
                 if evidence["elevated"]:
