@@ -1,0 +1,8 @@
+# 실측 입력용 시작 설정. 아래 base의 치수는 Isaac 기준이며 장비에서 다시 잰 값으로 교체한다.
+# basic --workcell sim_isaac/workcell_real_setup.yaml --prepare-only로 적용 장비와 입력을 확인한다.
+base: workcell_line.yaml
+
+# 실측 뒤 arm_riser, arm1.axis_xy/facing, 벨트 길이·폭·속도·downhill_deg를 기록한다.
+# cameras.top의 eye/target/up은 벨트 좌표로 보정하고, 같은 해상도의 RGB-D 내부 행렬을 기록한다.
+# 측면 RGB-D를 추가하면 cameras.support도 별도로 보정한다.
+# base의 항목은 같은 최상위 키 단위로 덮어쓰므로 belt, arm1, cameras는 기존 항목을 함께 복사한다.
