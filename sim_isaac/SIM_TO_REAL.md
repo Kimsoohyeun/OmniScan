@@ -361,3 +361,13 @@ RUN의 프레임은 위에 설명한 RGB와 정합 깊이 NPZ 규격을 사용�
 값은 같은 해상도로 왜곡 보정된 프레임의 OpenCV 내부 행렬 기준이다. 프레임을 잘라내거나 크기를 바꿨다면 그 결과 영상의 내부 값을 사용한다.
 `eye`, `target`, `up`에는 별도로 구한 장착 보정값을 적용한다. [OpenCV 카메라 모델](https://docs.opencv.org/4.x/d9/d0c/group__calib3d.html)
 Isaac 렌더링 설정은 기존 `hfov`를 사용한다. 실측 내부 파라미터는 재생용 설정에 넣는다.
+
+### 실물 기준 배치와 적층 시험 설정
+
+[실측 설정 템플릿](workcell_real_setup.yaml)을 복사해 측정한 벨트 치수·속도·경사, 팔 기준점·받침 높이, 카메라 보정값을 넣는다. 템플릿의 기본값은 Isaac 작업 셀이다. `--prepare-only`로 실행하면 생성된 `workcell.yaml`에서 장비와 좌표를 확인할 수 있다.
+
+```bash
+python sim_isaac/sim2real.py basic --case single --workcell sim_isaac/workcell_real_setup.yaml --prepare-only
+```
+
+기본 명령은 상부 Astra S에 해당하는 RGB-D 하나와 기본 손가락을 사용한다. Arm 1 푸셔, 벨트 이송·재촬영, 측면 카메라는 각각 `--with-pusher`, `--feeding advance`, `--stage1-guard side`로 선택한다. 현장 설정에는 `--workcell`을 전달해 측정한 배치를 유지하고, 팔 받침을 별도로 비교할 때 `--arm-riser-mm`를 사용한다. `--stack-recovery`의 20mm 높이 증가는 실측 배치나 받침 높이를 전달하지 않은 기존 Isaac 시험 명령에 적용된다. `cameras.support`에 보정한 측면 카메라를 넣으면 측면 기능을 켰을 때 그 값을 사용한다.
