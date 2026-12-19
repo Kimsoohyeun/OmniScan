@@ -67,6 +67,7 @@ import flow  # noqa: E402  (Isaac Sim을 띄운다)
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 import perception as perc  # noqa: E402
+from lift_rgbd import check_lift, side_boxes  # noqa: E402
 from incline import input_area, resting_z  # noqa: E402
 from stage1_feedback import landed_on_belt, lifted_body  # noqa: E402
 from stage1_plan import Stage1Planning, Tracks, x_span, LINE_GAP, LINE_GAP_TIGHT, LINE_GAP_OK, YAW_OK, SLOT_MIN_X, PILE_MAX_TILT  # noqa: E402
@@ -403,6 +404,10 @@ class LineFlow(Stage1Planning, flow.Flow):
                        "inspect_boxes": 0, "inspect_shots": 0, "inspect_s": 0.0}
         self.perception = extra.perception
         self.sensor_plan = self.basic and self.perception == "model"
+        self._rgbd_lift_guard = cfg.get("lift_guard_source") == "rgbd"
+        if self._rgbd_lift_guard and (not self.sensor_plan or "support" not in self.cell.cams):
+            raise ValueError("RGB-D 들림 확인은 기본 model 구성과 측면 카메라가 필요합니다.")
+        self._lift_probe = None
         self.tracks = Tracks()
         self.cell.track_bodies = {}
         self._perc_rng = np.random.default_rng(0)
@@ -513,7 +518,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             masks = [p["mask"] for p in preds]
             scores = [p["score"] for p in preds]
         side = {}
-        if self.sensor_plan and "support" in self.cell.cams:
+        if self.sensor_plan and "support" in self.cell.cams and self.cfg.get("side_support_planning", True):
             side_t0 = time.perf_counter()
             shot_side = self.cell.shoot("support", depth=True)
             t_render += time.perf_counter() - side_t0
@@ -1155,6 +1160,66 @@ class LineFlow(Stage1Planning, flow.Flow):
             self.cell.track_bodies[name] = body
         return rise
 
+    def _lift_side_boxes(self, target, phase: str, travel_mm: float = 0.0):
+        import seg_train
+
+        shot = self.cell.shoot("support", depth=True)
+        rgb = shot["rgb"]
+        depth = np.where(np.isfinite(shot["depth"]), shot["depth"] * 1000, 0).astype(np.float32)
+        found = seg_train.predict(self._seg_model, rgb, device=self._seg_device)
+        masks = np.asarray([d["mask"] for d in found], bool).reshape(-1, *depth.shape)
+        if extra.save_rgbd:
+            folder = Path(flow.OUT) / "lift_rgbd"
+            folder.mkdir(exist_ok=True)
+            np.savez_compressed(folder / f"step_{self._perc_step:02d}_{phase}.npz", rgb=rgb, depth_mm=depth,
+                                masks=masks, center=target.center, rotation=target.rot, size=target.size,
+                                travel_mm=travel_mm)
+        return side_boxes(perc.camera(self.cfg, "support"), depth, masks, target, travel_mm), depth
+
+    def before_test_lift(self, arm, name: str) -> None:
+        if not self._rgbd_lift_guard or arm.name != "arm1":
+            return
+        target = self._plan_box[name]
+        xy = target.footprint()
+        margin = 35
+        low, high = xy.min(axis=0) - margin, xy.max(axis=0) + margin
+        before, side_depth = self._lift_side_boxes(target, "before")
+        support = perc.side_support(self.cfg, side_depth, [target])[name]["below"] if before else 0
+        # 집은 뒤에는 팔이 목표 위에 있다. 위쪽 증거는 접근 전 관측에서만 읽는다.
+        above = self.side_evidence.get(name, {}).get("above", 0)
+        neighbor_expected = (support >= 24 or above >= 24 or
+                             any(b.id != name and np.all((b.center[:2] >= low) & (b.center[:2] <= high))
+                                 for b in self._plan_boxes))
+        if not neighbor_expected:
+            neighbor_expected = bool(perc.mask_top_levels(self._perc_cam, self._perc_depth,
+                                                          self._perc_masks[name], self.z0))
+        self._lift_probe = (target, before, neighbor_expected)
+
+    def _read_lift_probe(self, arm, name: str, phase: str):
+        target, before, neighbor_expected = self._lift_probe
+        tcp = self.tcp_of(name)
+        actual_z = arm.kin.grip(arm.joints()[:-1], tcp)[2, 3]
+        travel = max(0.0, float(actual_z - self.last_grasp_point[2]))
+        after, _ = self._lift_side_boxes(target, phase, travel)
+        result = check_lift(before, after, target, travel, neighbor_expected=neighbor_expected)
+        log("측면 들림 확인", "측면 RGB-D로 수직 이동 확인", box=name, phase=phase,
+            travel_mm=round(travel, 2), before_count=len(before), after_count=len(after),
+            neighbor_expected=neighbor_expected, **result)
+        # 이중 들림 정답값은 실험 채점에만 남긴다.
+        if not self._lift_gt_counted:
+            others = {n: z for n, z in self._pickup_heights.items() if n != self.cell.track_bodies.get(name, name)}
+            self._lift_gt_counted = self._check_double_pick(arm.name, name, others)
+        return result
+
+    def test_lift_rise(self, arm, name: str, z_before: float) -> float | None:
+        if self._lift_probe is None:
+            return super().test_lift_rise(arm, name, z_before)
+        result = self._read_lift_probe(arm, name, "test")
+        if result["result"] != "single":
+            self.abort_double_lift(arm, name, reason=result["result"], source="rgbd")
+            return None
+        return result["rise_mm"]
+
     def grasp_box(self, arm, name: str, options, record: bool, refresh=None):
         """좁은 박스(25~30mm)가 더미에서 이웃과 가까울 때만(반듯하고 주변 45mm 안에 이웃 있음) 덜 벌려 내려간다.
         뒤집기 받침에서 12도 기운 채 혼자 놓인 박스는 여유가 필요하므로 폭+20mm를 그대로 쓴다 (seed 9 pile0)."""
@@ -1169,6 +1234,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             self._pickup_heights = other_z0
         self._last_grasp_other_z0 = None
         self._lift_aborted = False
+        self._lift_probe = None
+        self._lift_gt_counted = False
         try:
             # 기본 구성은 한 시도마다 팔을 치우고 새 프레임으로 전체 후보와 측정 대상을 다시 고른다.
             res = super().grasp_box(arm, name, options, record, refresh=refresh,
@@ -1177,12 +1244,13 @@ class LineFlow(Stage1Planning, flow.Flow):
             self._tight_open = False
         dpicks = self.stats["picks"] - picks0
         dretries = self.stats["pick_retries"] - retries0
-        self.stats["pick_attempts"] += dpicks + dretries
+        attempts = dpicks + dretries + int(self._lift_aborted and self._lift_probe is not None)
+        self.stats["pick_attempts"] += attempts
         self.stats["pick_successes"] += dpicks
         if arm.name == "arm1" and record:
-            self.stats["stage1_pick_attempts"] += dpicks + dretries
+            self.stats["stage1_pick_attempts"] += attempts
             self.stats["stage1_pick_successes"] += dpicks
-        if res is not None:
+        if res is not None and self._lift_probe is None:
             other_z0.pop(self.cell.track_bodies.get(name, name), None)
             doubled = self._check_double_pick(arm.name, name, other_z0)
             if doubled and record and arm.name == "arm1" and self.cfg.get("guard_double_lift"):
@@ -1192,10 +1260,13 @@ class LineFlow(Stage1Planning, flow.Flow):
                 self._last_grasp_other_z0 = (arm.name, name, other_z0)
         return res
 
-    def abort_double_lift(self, arm, name):
+    def abort_double_lift(self, arm, name, *, reason="double", source="sim"):
         """운반 전 수직으로 원래 집은 위치까지 돌아가 내려놓는다."""
         self._lift_aborted = True
         self.stats["guarded_lifts"] = self.stats.get("guarded_lifts", 0) + 1
+        if source == "rgbd":
+            self.stats["rgbd_lift_stops"] = self.stats.get("rgbd_lift_stops", 0) + 1
+        message = "이중 들림" if reason == "double" else "측면 RGB-D에서 단일 집기를 확인하지 못함"
         cam = "support" if "support" in self.cell.cams else "pile_side"
         if cam in self.cell.cams:
             save("double_lift_before.png", self.cell.shoot(cam)["rgb"])
@@ -1205,8 +1276,8 @@ class LineFlow(Stage1Planning, flow.Flow):
         try:
             arm.line(lambda p: arm.kin.solve_down(p, yaw, tcp), now[:3, 3], self.last_grasp_point, 40)
         except Unreachable as error:
-            log("운반 중단", f"이중 들림. 제자리 내리기 경로 불가, 그리퍼를 유지하고 중단 ({error})",
-                box=name, lowered=False)
+            log("운반 중단", f"{message}. 제자리 내리기 경로 불가, 그리퍼를 유지하고 중단 ({error})",
+                box=name, lowered=False, source=source, reason=reason)
             return
         self.release_attach(name)
         arm.gripper(self.jaw_angle(OPEN_GAP), 0.4)
@@ -1214,10 +1285,16 @@ class LineFlow(Stage1Planning, flow.Flow):
         arm.park()
         if cam in self.cell.cams:
             save("double_lift_after.png", self.cell.shoot(cam)["rgb"])
-        log("운반 중단", "이중 들림. 제자리에 내려놓고 운반 중단", box=name, lowered=True)
+        log("운반 중단", f"{message}. 제자리에 내려놓고 운반 중단", box=name, lowered=True, source=source, reason=reason)
 
     def lift_to_carry(self, arm, keep_above: float, exclude: str, box_in_grip: np.ndarray | None = None) -> None:
         super().lift_to_carry(arm, keep_above, exclude, box_in_grip)
+        if self._lift_probe is not None:
+            result = self._read_lift_probe(arm, exclude, "carry")
+            self._lift_probe = None
+            if result["result"] != "single":
+                self.abort_double_lift(arm, exclude, reason=result["result"], source="rgbd")
+            return
         if self._last_grasp_other_z0 is not None:
             arm_n, target_n, other_z0 = self._last_grasp_other_z0
             self._last_grasp_other_z0 = None

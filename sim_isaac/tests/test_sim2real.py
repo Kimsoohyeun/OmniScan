@@ -43,6 +43,20 @@ class ProfilesTest(unittest.TestCase):
         self.assertEqual(with_tool["arm1"].pop("pusher"), [60, 6, 24])
         self.assertEqual(basic, with_tool)
 
+    def test_measured_workcell_keeps_only_requested_camera_calibrations(self):
+        stock = load_config("workcell_line.yaml")
+        top = stock["cameras"]["top"] | {"intrinsics": {"fx": 525, "fy": 525, "cx": 320, "cy": 240}}
+        side = {"eye": [10, -600, 180], "target": [0, 0, 30], "hfov": 60, "resolution": [832, 480]}
+        path = self.root / "measured.yaml"
+        path.write_text(yaml.safe_dump({"base": "workcell_line.yaml", "arm_riser": 42,
+                                       "cameras": {"top": top, "support": side}}))
+        basic = sim.build_config("basic", "single", workcell=path)
+        self.assertEqual(basic["arm_riser"], 42)
+        self.assertEqual(basic["cameras"], {"top": top})
+        bench = sim.build_config("basic", "single", workcell=path, with_side_camera=True)
+        sim.configure_stage1_guard(bench, "both")
+        self.assertEqual(bench["cameras"], {"top": top, "support": side})
+
     def test_replay_imports_only_pile(self):
         src = self.root / "source.yaml"
         pile = sim.build_config("full", "stack")["pile"]
