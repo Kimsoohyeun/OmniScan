@@ -18,3 +18,4 @@
 | [perception_pile_overlay.jpg](perception_pile_overlay.jpg) | 상부 RGB-D 인지 결과: 2층 더미에서 Mask R-CNN 분할 마스크와 깊이 추정 윗면 사각형·종류·층을 겹쳐 표시, 초록 선은 정답 (시뮬레이션) | trials.py --perception model seed 10 step 1 | 41bfed4+수정 | 2026-12-16 | 41KB |
 | [perception_unstacked_overlay.jpg](perception_unstacked_overlay.jpg) | 상부 RGB-D 인지 결과: Arm 1이 2층 박스를 내려놓은 뒤 드러난 아래 박스까지 6개 모두 분할·분류한 화면, 초록 선은 정답 (시뮬레이션) | trials.py --perception model seed 10 step 2 | 41bfed4+수정 | 2026-12-16 | 43KB |
 | [rgbd_perception_modes.png](rgbd_perception_modes.png) | 상부 RGB-D 인지 세 모드(gt/mask/model) 20배치 비교: 성공률과 계획 위치 오차 | trials.py --perception gt\|mask\|model, 코드 2d58402 | 2d58402 | 2026-12-16 | 102KB |
+| [kpi_push_vs_direct.png](kpi_push_vs_direct.png) | KPI: 밀집도별 밀고 집기 vs 바로 집기 (줄 세움, 집기 성공률, 낙하), seed 100–119 | trials.py --condition direct\|push --stage1-only, gt | 9ec3ffb | 2026-12-19 | 85KB |
