@@ -26,6 +26,7 @@ PUSH_FINGER_HALF_W = 10.0  # 푸셔 뒤쪽 손가락·턱 반폭 (실측 ±8.7mm
 PUSH_ROOT_BACK = (35.0, 63.0)  # 밀 때 움직이는 턱 뿌리가 차지하는 범위 (실측 36.6~62.3mm, z0+37.8mm 이상)
 PUSH_ROOT_HALF_W = 24.0  # 움직이는 턱 뿌리 반폭 (실측 ±23.2mm)
 SHALLOW_DEPTHS = (14.0, 12.0)  # 기본 깊이(22mm)로 이웃의 낮은 박스에 막힐 때 쓰는 얕은 잡기 깊이 (seed 15)
+PREP_PUSH_MAX = 4  # 한 실행에서 준비 밀기(바로는 집기가 늘지 않지만 다음 밀기를 여는 밀기)를 허용하는 횟수. 같은 박스를 오가며 미는 것을 막는다
 
 
 def x_span(b: Box) -> tuple[float, float]:
@@ -34,6 +35,10 @@ def x_span(b: Box) -> tuple[float, float]:
 
 
 class Stage1Planning:
+    grasp_clear = None  # (고정 손가락 쪽, 움직이는 손가락 쪽) 비어 있어야 할 폭 mm. None이면 cell_logic 기본값 (--grasp-clear)
+    push_lookahead = 0  # 바로 집기가 늘지 않을 때 내다볼 밀기 수 (--push-lookahead)
+    _prep_pushes = 0  # 이번 실행에서 한 준비 밀기 수
+
     def is_layer0(self, b: Box) -> bool:
         """1층(벨트 바닥) 박스인가. 인지 모드에서는 깊이 잡음의 영향이 적은 perceive 분류 층을 쓴다."""
         if self.perception != "gt" and b.id in self._perc_layer:
@@ -111,7 +116,7 @@ class Stage1Planning:
     def _reachable_at(self, arm: str, b: Box, boxes: list[Box], depth: float, max_tilt: float) -> list:
         kin, width = self.kinematics[arm], b.dims[1]
         tcp_open, tcp_hold = self.grip_offset(width + 2 * FIXED_GAP), self.grip_offset(width)
-        return [g for g in grasps(b, boxes, self.tray, depth, GRIP_DEPTH, max_tilt)
+        return [g for g in grasps(b, boxes, self.tray, depth, GRIP_DEPTH, max_tilt, self.grasp_clear)
                 if all(kin.solve_down(g.point + [0, 0, up], g.finger_yaw, tcp) is not None for up, tcp in ((60, tcp_open), (0, tcp_open), (30, tcp_hold)))]
 
     def _grasp_depths(self, b: Box) -> list[float]:
@@ -224,7 +229,7 @@ class Stage1Planning:
         # 밀어서 늘어나는지는 푸셔 판 자리까지 빈 집기로 센다. 집기 후보는 있는데 판 자리가 막힌 박스(seed 17)를 그냥 두면
         # 밀기 후보가 없어 멈췄다 (팔이 닿는지는 계산이 무거워 여기서는 보지 않는다)
         free = lambda b, layout: any(self.plate_free(g, b, layout) for d in self._grasp_depths(b)  # noqa: E731
-                                     for g in grasps(b, layout, self.tray, d, GRIP_DEPTH))
+                                     for g in grasps(b, layout, self.tray, d, GRIP_DEPTH, clear=self.grasp_clear))
         # 벨트는 폭이 150mm라 나란히 누운 두 박스를 3cm 넘게 밀면 벨트 밖으로 나간다. 1~2cm만 밀어 틈을 벌리는 후보도 둔다
         push_tray = Tray(1e4, self.z0 + 15.0, self.z0) if self.perception != "gt" else self.tray
         if correcting:
@@ -234,8 +239,9 @@ class Stage1Planning:
             out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, self.blade[:2],
                          self.z0 + 10, bounds, centered, (25, 35, 45))
         else:
+            lookahead = self.push_lookahead if self._prep_pushes < PREP_PUSH_MAX else 0
             out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, self.blade[:2],
-                         self.z0 + 10, bounds, free, LINE_PUSH_DISTANCES)
+                         self.z0 + 10, bounds, free, LINE_PUSH_DISTANCES, lookahead)
         todo_ids = {b.id for b in todo}
         ids = {b.id for b in todo if self.is_layer0(b)} if self.perception != "gt" else todo_ids
         by_id = {b.id: b for b in boxes}

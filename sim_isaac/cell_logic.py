@@ -110,7 +110,7 @@ class Push:
     start: np.ndarray  # 푸셔 면의 가운데가 처음 내려오는 자리 (x, y)
     direction: np.ndarray  # 단위 벡터
     distance: float  # 박스가 움직일 거리
-    gain: int  # 민 뒤 집을 수 있는 박스가 몇 개 늘어나는가
+    gain: float  # 민 뒤 집을 수 있는 박스가 몇 개 늘어나는가. 1보다 작으면 다음 밀기를 위한 준비 밀기 (pushes의 lookahead)
     height: float = 0.0  # 푸셔 기준 높이 (z). 0이면 호출 쪽 기본 높이를 쓴다
 
     @property
@@ -161,9 +161,12 @@ def grip_depth(box: Box, depth: float) -> float:
     return min(depth, box.dims[2] - TIP_CLEAR)
 
 
-def grasps(box: Box, boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, max_tilt: float = MAX_TILT) -> list[Grasp]:
+def grasps(box: Box, boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, max_tilt: float = MAX_TILT,
+           clear: tuple[float, float] | None = None) -> list[Grasp]:
     """이 박스를 위에서 집을 수 있는 방법. 좋은 것부터. 집을 수 없으면 빈 목록.
-    잡는 점은 윗면에서 grip_depth만큼 내려간 손끝보다 tip_to_grip(so101.GRIP_DEPTH) 위다."""
+    잡는 점은 윗면에서 grip_depth만큼 내려간 손끝보다 tip_to_grip(so101.GRIP_DEPTH) 위다.
+    clear: 박스 면에서 (고정 손가락 쪽, 움직이는 손가락 쪽)으로 비어 있어야 하는 폭 (mm). None이면 FIXED_CLEAR, MOVING_CLEAR."""
+    fixed_clear, moving_clear = clear or (FIXED_CLEAR, MOVING_CLEAR)
     if box.tilt > max_tilt or covered(box, boxes):
         return []
     along, across = box.axes()
@@ -177,11 +180,11 @@ def grasps(box: Box, boxes: list[Box], tray: Tray, depth: float, tip_to_grip: fl
         if abs(shift) + FINGER_SPAN / 2 > length / 2:
             continue
         mid = box.center[:2] + along * shift
-        fixed = mid - sign * across * (width / 2 + FIXED_CLEAR / 2)
-        moving = mid + sign * across * (width / 2 + MOVING_CLEAR / 2)
-        if _blocked(rect(fixed, along, across, FINGER_SPAN / 2, FIXED_CLEAR / 2), low, boxes, box.id, tray):
+        fixed = mid - sign * across * (width / 2 + fixed_clear / 2)
+        moving = mid + sign * across * (width / 2 + moving_clear / 2)
+        if _blocked(rect(fixed, along, across, FINGER_SPAN / 2, fixed_clear / 2), low, boxes, box.id, tray):
             continue
-        if _blocked(rect(moving, along, across, FINGER_SPAN / 2, MOVING_CLEAR / 2), low, boxes, box.id, tray):
+        if _blocked(rect(moving, along, across, FINGER_SPAN / 2, moving_clear / 2), low, boxes, box.id, tray):
             continue
         yaw = math.atan2(sign * across[1], sign * across[0])
         out.append(Grasp(box.id, np.array([*mid, low + tip_to_grip]), yaw, shift))
@@ -193,16 +196,21 @@ def moved(box: Box, offset: np.ndarray) -> Box:
 
 
 def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade: tuple[float, float],
-           push_height: float, bounds=None, graspable=None, distances=PUSH_DISTANCES) -> list[Push]:
+           push_height: float, bounds=None, graspable=None, distances=PUSH_DISTANCES, lookahead: int = 0,
+           first: bool = False) -> list[Push]:
     """집을 수 있는 박스를 늘리는 밀기 후보. 좋은 것부터. blade는 푸셔 (폭, 두께).
     bounds: 민 뒤 박스가 있어야 할 (x 최소, x 최대, y 최소, y 최대). None이면 트레이 안 (가운데 기준 ±half).
     graspable(box, boxes): 집을 수 있는가. 없으면 grasps가 있는가로 본다 (손가락 바깥에 푸셔 판이 있는 팔은 그 자리도 봐야 한다).
-    distances: 밀 거리 후보."""
+    distances: 밀 거리 후보.
+    lookahead: 바로 늘어나는 밀기가 없을 때 몇 수 더 내다볼지. 1이면 '이 밀기 뒤에 집을 수 있는 박스를 늘리는 밀기가 생기는' 준비
+    밀기를 돌려준다 (gain은 다음 밀기 gain의 절반, 1 미만). 밀고 나서 다시 보고 계획하므로 첫 밀기만 돌려준다.
+    first: 집기가 늘어나는 밀기를 하나 찾으면 바로 돌려준다 (lookahead 안쪽에서 '있는가'만 볼 때)."""
     blade_w, blade_t = blade
     if graspable is None:
         graspable = lambda b, layout: bool(grasps(b, layout, tray, depth, tip_to_grip))  # noqa: E731
     before = sum(graspable(b, boxes) for b in boxes)
     out = []
+    prep = {}  # gain 0인 밀기: (박스, 방향, 거리) -> (Push, 민 뒤 배치). 푸셔를 옆으로 옮긴 후보(slide)는 민 뒤 배치가 같아 하나만 둔다
     for box in boxes:
         if box.tilt > MAX_TILT or covered(box, boxes) or box.bottom > tray.floor + 5:
             continue
@@ -241,6 +249,16 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
                         if gain > 0:
                             for h in clear_heights:
                                 out.append(Push(box.id, behind + d * blade_t / 2, d, dist, gain, h))
+                            if first:
+                                return out
+                        elif lookahead > 0 and gain == 0:
+                            prep.setdefault((box.id, sign, axis is along, dist),
+                                            (Push(box.id, behind + d * blade_t / 2, d, dist, 0, clear_heights[0]), layout))
+    if not out and lookahead > 0:
+        for step, layout in prep.values():
+            nxt = pushes(layout, tray, depth, tip_to_grip, blade, push_height, bounds, graspable, distances, lookahead - 1, first=True)
+            if nxt:
+                out.append(replace(step, gain=nxt[0].gain / 2))
     return sorted(out, key=lambda p: (p.height > push_height, -p.gain, p.distance))
 
 
