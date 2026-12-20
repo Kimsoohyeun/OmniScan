@@ -95,12 +95,17 @@ _extra.add_argument("--stage1-only", action="store_true",
                     help="Stage 1이 끝나면 판정 단계로 가지 않고 끝낸다")
 _extra.add_argument("--baseline", action="store_true",
                     help="KPI 조건 (가) 개입 없음: Arm 1 쉬고, 스캔 지점 위 카메라로 벨트를 계속 돌리며 바코드 판독")
+_extra.add_argument("--push-lookahead", type=int, default=0,
+                    help="Stage 1에서 바로 집기가 늘어나는 밀기가 없을 때 몇 수 더 내다볼지 (0이면 기존 동작, 1이면 준비 밀기까지 찾음)")
+_extra.add_argument("--grasp-clear", default="",
+                    help="집기 때 박스 면에서 비어 있어야 할 폭 '고정,움직이는' mm (기본 20,30). 움직이는 쪽을 줄이면 그만큼 덜 벌리고 내려간다")
 extra, _ = _extra.parse_known_args()
 args = flow.args
 BELT_CLEAR = 40.0  # 벨트 위 박스 위로 들고 지나갈 때의 여유. 15mm에서 턴테이블→스캔 지점 운반 중 벨트 위 박스를 건드리고 든 박스가 54도 돌았다
 EXIT_X = 185.0  # 판정이 끝난 박스가 여기를 지나면 벨트 끝에서 다음 공정으로 넘어간 것으로 본다
 ASIDE_PAN = {"arm1": 45.0, "arm2": -20.0}  # 턴테이블을 다른 팔이 쓸 때 비켜 두는 어깨 각. 옮기는 팔의 관절과 박스가 다른 팔의 링크 축
 # (손가락 끝까지)에서 37mm → 83~85mm. 처음에 고른 Arm 1 -45는 손가락 끝을 경로 쪽으로 내밀어 10mm였고, 실제로 옮기던 박스를 떨어뜨렸다
+MOVING_PAD_OUT = 18.0  # 움직이는 턱 패드가 턱 안쪽 면보다 바깥으로 나온 폭 16.5mm + 여유 1.5mm (폭+20으로 벌리면 면에서 30.5mm, open_gap)
 PLATE_MAX_TILT = math.radians(20.0)  # 뒤집기 받침 근처의 박스를 다시 집을 때 받아들이는 기운 각 (그 밖은 cell_logic.MAX_TILT 15도)
 REINDUCT_MAX_X = -20.0  # 턴테이블에서 Arm 1이 벨트에 바로 올릴 때의 최대 x. 더 하류로 가면 Arm 2 베이스·팔과 닿아 떨어뜨렸다 (seed 5, 17)
 TRAY_ARM = {"new_product": "arm1", "item_damage": "arm2", "barcode_damage": "arm2"}
@@ -422,6 +427,13 @@ class LineFlow(Stage1Planning, flow.Flow):
         self._stage1_picks: dict[str, int] = {}
         self._stack_push_used = False
         self.no_push = bool(extra.no_push)
+        self.push_lookahead = max(0, int(extra.push_lookahead))
+        self._prep_pushes = 0
+        if extra.grasp_clear:
+            fixed_c, moving_c = (float(v) for v in extra.grasp_clear.split(","))
+            if fixed_c < FIXED_GAP + 6.0 or moving_c < MOVING_PAD_OUT + 6.0:
+                raise SystemExit(f"--grasp-clear가 손가락보다 좁습니다 (고정 {FIXED_GAP + 6.0:.0f}, 움직이는 {MOVING_PAD_OUT + 6.0:.0f}mm 이상)")
+            self.grasp_clear = (fixed_c, moving_c)
         self.human_remove = bool(extra.human_remove)
         self.stage1_only = bool(extra.stage1_only)
         self.baseline = bool(extra.baseline)
@@ -1307,6 +1319,10 @@ class LineFlow(Stage1Planning, flow.Flow):
         """집으러 내려갈 때 벌리는 간격. 좁은 박스(25~30mm)가 이웃 옆에 반듯이 놓였을 때 폭+20mm(50mm)까지 벌리면
         짧은 손가락(trim 18mm)의 턱 패드가 MOVING_CLEAR(30mm) 밖(30.5mm)으로 나가고 턱 뿌리가 높은 이웃에 걸린다 (seed 1, 13 pile0).
         그때는 폭+15mm(고정 6mm + 움직이는 쪽 9mm 여유)만 벌리고, 혼자 있거나 기운 박스는 폭+20mm를 쓴다."""
+        if self.grasp_clear is not None:
+            # 움직이는 턱 패드는 손가락 안쪽 면보다 MOVING_PAD_OUT 바깥까지 나온다 (폭+20으로 벌리면 면에서 30.5mm).
+            # 비워 둘 폭을 줄였으면 패드가 그 안에 들어오도록 덜 벌린다 (고정 쪽 틈 FIXED_GAP은 그대로)
+            return min(OPEN_GAP, width + FIXED_GAP + self.grasp_clear[1] - MOVING_PAD_OUT)
         if getattr(self, "_tight_open", False) and width < 38.0:
             return min(OPEN_GAP, width + 15.0)
         return min(OPEN_GAP, width + 20.0)
@@ -2155,6 +2171,10 @@ class LineFlow(Stage1Planning, flow.Flow):
             try:
                 self._log_planned("밀기", p.box_id)
                 self.push(p)
+                if p.gain < 1:
+                    self._prep_pushes += 1
+                    log("Stage 1", f"{p.box_id} 준비 밀기 ({self._prep_pushes}번째): 바로 집기는 늘지 않지만 다음 밀기로 집을 박스가 생김",
+                        box=p.box_id, prep_push=self._prep_pushes)
                 return "pushed"
             except Unreachable as error:
                 log("Stage 1", f"{p.box_id} 밀기 자세가 닿지 않음 ({error}). 다음 후보", box=p.box_id)
@@ -2881,6 +2901,8 @@ class LineFlow(Stage1Planning, flow.Flow):
                                 self._log_planned("밀기", p.box_id)
                                 self.push(p)
                                 pushes_in_row += 1
+                                if p.gain < 1:
+                                    self._prep_pushes += 1
                                 pushed_alt = True
                                 break
                             except Unreachable as error:

@@ -430,7 +430,9 @@ def out_dir(seed: int, perception: str = "gt", density: str | None = None, condi
 
 
 def run(seeds: list[int], jobs: int, perception: str = "gt", weights: str = "",
-        density: str | None = None, condition: str | None = None, stage1_only: bool = False) -> Path:
+        density: str | None = None, condition: str | None = None, stage1_only: bool = False,
+        flow_args: list[str] | tuple = (), tag: str = "") -> Path:
+    """flow_args: flow_line.py에 그대로 넘길 옵션 (예: --push-lookahead 1). tag: 실험 폴더 이름 앞에 붙여 변형끼리 구분한다."""
     batch.check_seeds(seeds)
     if jobs < 1:
         raise ValueError("--jobs는 1 이상이어야 합니다.")
@@ -443,11 +445,11 @@ def run(seeds: list[int], jobs: int, perception: str = "gt", weights: str = "",
         weights = str(default if default.exists() else default.with_name("model.pt"))
     if weights:
         weights = str(Path(weights).resolve(strict=True))
-    root = batch.new_folder(trials_dir(perception, density, eff_cond) / "runs", mode)
+    root = batch.new_folder(trials_dir(perception, density, eff_cond) / "runs", f"{mode}_{tag}" if tag else mode)
     print(f"[실험 폴더] {root}", flush=True)
     files = {str(seed): batch.digest(write_config(seed, root, density)) for seed in seeds}
     manifest = dict(seeds=seeds, perception=perception, density=density, condition=eff_cond,
-                    stage1_only=stage1_only, configs=files, weights_sha256=batch.digest(Path(weights)) if weights else None)
+                    stage1_only=stage1_only, flow_args=list(flow_args), tag=tag, configs=files, weights_sha256=batch.digest(Path(weights)) if weights else None)
     (root / "batch.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     queue = list(seeds)
     running: dict[int, tuple[subprocess.Popen, float]] = {}
@@ -468,6 +470,7 @@ def run(seeds: list[int], jobs: int, perception: str = "gt", weights: str = "",
                 cmd += ["--human-remove"]
             if stage1_only and eff_cond != "none":
                 cmd += ["--stage1-only"]
+            cmd += list(flow_args)
             with log.open("x") as stream:
                 running[seed] = (subprocess.Popen(cmd, stdout=stream, stderr=subprocess.STDOUT, cwd=root), time.time())
             tag = perception if density is None else f"{density}/{eff_cond}/{perception}" + ("/s1" if stage1_only else "")
@@ -1082,6 +1085,9 @@ def main() -> None:
                     help="KPI 실험용 밀집도 (지정하지 않으면 기존 무작위 더미 사용)")
     ap.add_argument("--condition", choices=("none", "direct", "push"), default=None,
                     help="KPI 실험 조건: none(개입 없음), direct(바로 집기), push(밀고 집기)")
+    ap.add_argument("--flow-arg", action="append", default=[], metavar="ARG",
+                    help="flow_line.py에 넘길 옵션. 여러 번 쓴다 (예: --flow-arg=--push-lookahead --flow-arg=1)")
+    ap.add_argument("--tag", default="", help="실험 폴더 이름에 붙일 변형 이름 (run)")
     ap.add_argument("--stage1-only", action="store_true",
                     help="Stage 1이 끝나면 판정 단계로 가지 않고 종료")
     a = ap.parse_args()
@@ -1106,7 +1112,8 @@ def main() -> None:
             print(path.name, [f"{e['type']}/p{e['product']}/{e['barcode']}" + (f"/{e['damage']}@{e['damage_face']}" if e.get("damage") else "")
                               + f"/L{e['layer']}" for e in pile])
     elif a.what == "run":
-        folder = run(seeds, a.jobs, a.perception, a.weights, density=a.density, condition=eff_cond, stage1_only=a.stage1_only)
+        folder = run(seeds, a.jobs, a.perception, a.weights, density=a.density, condition=eff_cond, stage1_only=a.stage1_only,
+                     flow_args=a.flow_arg, tag=a.tag)
         if not report_batch(folder):
             raise SystemExit(1)
     elif not report(seeds, a.perception, density=a.density, condition=eff_cond, stage1_only=a.stage1_only):
