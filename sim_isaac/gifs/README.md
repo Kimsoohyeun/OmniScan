@@ -10,3 +10,4 @@
 | [wrist_scan_wet_box.gif](wrist_scan_wet_box.gif) | 손목 카메라로 면마다 바코드를 읽고 등록 사진과 비교해 얼룩 파손(바뀐 자리 7.3%)을 찾음 (시뮬레이션) | trials seed 10 pile2, f5e2899 | f5e2899 | 2026-12-15 | 2.08MB |
 | [turntable_12view.gif](turntable_12view.gif) | 턴테이블 고정 카메라로 12방향 촬영하는 동안 두 팔은 다음 박스를 처리 (시뮬레이션) | trials seed 10 pile2, f5e2899 | f5e2899 | 2026-12-15 | 2.50MB |
 | [rgbd_perception_steps.gif](rgbd_perception_steps.gif) | 위 RGB-D 인지: Arm 1이 한 동작 할 때마다 다시 찍어 박스를 분할하고 종류·층(L0/L1)을 붙인 화면 5단계 (시뮬레이션, 학습한 분할 모델) | trials.py --perception model seed 10, 2d58402 | f5b244a+수정 | 2026-12-16 | 192KB |
+| [push_lookahead_seed105.gif](push_lookahead_seed105.gif) | 높음 밀집도 seed 105: 기존 규칙은 사람 개입 후 6/7, 여러 수 앞 밀기는 준비 밀기와 이어진 밀기 후 사람 개입 없이 7/7 정렬 (시뮬레이션, 핵심 구간 발췌·배속) | flow_line.py --stage1-only --human-remove, 정답 인지 gt, --push-lookahead 0\|1, Stage 1 영상 시점 | 9a9cff8 | 2026-12-20 | 4.89MB |
