@@ -38,6 +38,7 @@ class Stage1Planning:
     grasp_clear = None  # (고정 손가락 쪽, 움직이는 손가락 쪽) 비어 있어야 할 폭 mm. None이면 cell_logic 기본값 (--grasp-clear)
     push_lookahead = 0  # 바로 집기가 늘지 않을 때 내다볼 밀기 수 (--push-lookahead)
     _prep_pushes = 0  # 이번 실행에서 한 준비 밀기 수
+    push_scorer = None  # 밀기 후보 점수 모델 (push_scorer.PushScorer, --push-model). None이면 규칙 순서
 
     def is_layer0(self, b: Box) -> bool:
         """1층(벨트 바닥) 박스인가. 인지 모드에서는 깊이 잡음의 영향이 적은 perceive 분류 층을 쓴다."""
@@ -216,7 +217,8 @@ class Stage1Planning:
         """밀 때 움직이는 턱 뿌리(z0+37mm 이상)가 이웃의 키 큰 박스를 건드리지 않는가."""
         return self._push_back_free(p, boxes, PUSH_ROOT_BACK, PUSH_ROOT_HALF_W, self.z0 + 37.0)
 
-    def push_options(self, boxes: list[Box], todo: list[Box], allow_hit_ready: bool = True, *, correcting=False) -> list:
+    def push_options(self, boxes: list[Box], todo: list[Box], allow_hit_ready: bool = True, *, correcting=False,
+                     keep_zero: bool | None = None) -> list:
         """밀기 후보 (줄 서지 않은 박스만). 민 뒤에도 벨트 폭 안(트레이 벽처럼 가장자리에서 3mm), Arm 1이 놓을 수 있는 구간 안에 있어야 한다.
         푸셔 뒤쪽 손가락·턱이 이웃을 건드리지 않는 후보를 우선 고르되, 그런 후보가 전혀 없으면(seed 5, 8) 남은 후보를 쓴다.
         단, 이미 줄 선 박스(ready)를 뒤쪽 손가락·턱으로 치는 후보는 하류(+x)나 벨트 옆으로 밀어 Arm 1 범위 밖으로 보내므로(seed 16),
@@ -239,9 +241,11 @@ class Stage1Planning:
             out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, self.blade[:2],
                          self.z0 + 10, bounds, centered, (25, 35, 45))
         else:
-            lookahead = self.push_lookahead if self._prep_pushes < PREP_PUSH_MAX else 0
+            scored = self.push_scorer is not None if keep_zero is None else keep_zero
+            lookahead = self.push_lookahead if self._prep_pushes < PREP_PUSH_MAX and not scored else 0
+            more = {"keep_zero": True} if scored and self._prep_pushes < PREP_PUSH_MAX else {}
             out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, self.blade[:2],
-                         self.z0 + 10, bounds, free, LINE_PUSH_DISTANCES, lookahead)
+                         self.z0 + 10, bounds, free, LINE_PUSH_DISTANCES, lookahead, **more)
         todo_ids = {b.id for b in todo}
         ids = {b.id for b in todo if self.is_layer0(b)} if self.perception != "gt" else todo_ids
         by_id = {b.id: b for b in boxes}
@@ -264,6 +268,13 @@ class Stage1Planning:
         if not ok and not correcting and self.perception == "model" and self.cfg.get("equipment_profile") == "basic":
             return self.push_options(boxes, todo, allow_hit_ready=False, correcting=True)
         ok.sort(key=lambda item: (item[1], not self.push_finger_free(item[0], boxes), not self.push_root_free(item[0], boxes)))
+        if self.push_scorer is not None and keep_zero is None and not correcting and ok:
+            # 학습한 점수로 순위를 다시 매긴다. 후보는 위 규칙 검사를 모두 통과한 것뿐이라 모델이 틀려도 위험한 밀기는 고르지 않는다
+            safe = [p for p, hit in ok if not hit and self.push_finger_free(p, boxes) and self.push_root_free(p, boxes)] or [p for p, _ in ok]
+            scores = self.push_scorer.score(self, boxes, todo, safe)
+            order = sorted(range(len(safe)), key=lambda i: -scores[i])
+            self.last_push_scores = [(safe[i], float(scores[i])) for i in order]
+            return [safe[i] for i in order]
         return [p for p, _ in ok]
 
     def fails(self, b: Box) -> int:

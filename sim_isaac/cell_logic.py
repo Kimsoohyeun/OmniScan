@@ -197,14 +197,15 @@ def moved(box: Box, offset: np.ndarray) -> Box:
 
 def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade: tuple[float, float],
            push_height: float, bounds=None, graspable=None, distances=PUSH_DISTANCES, lookahead: int = 0,
-           first: bool = False) -> list[Push]:
+           first: bool = False, keep_zero: bool = False) -> list[Push]:
     """집을 수 있는 박스를 늘리는 밀기 후보. 좋은 것부터. blade는 푸셔 (폭, 두께).
     bounds: 민 뒤 박스가 있어야 할 (x 최소, x 최대, y 최소, y 최대). None이면 트레이 안 (가운데 기준 ±half).
     graspable(box, boxes): 집을 수 있는가. 없으면 grasps가 있는가로 본다 (손가락 바깥에 푸셔 판이 있는 팔은 그 자리도 봐야 한다).
     distances: 밀 거리 후보.
     lookahead: 바로 늘어나는 밀기가 없을 때 몇 수 더 내다볼지. 1이면 '이 밀기 뒤에 집을 수 있는 박스를 늘리는 밀기가 생기는' 준비
     밀기를 돌려준다 (gain은 다음 밀기 gain의 절반, 1 미만). 밀고 나서 다시 보고 계획하므로 첫 밀기만 돌려준다.
-    first: 집기가 늘어나는 밀기를 하나 찾으면 바로 돌려준다 (lookahead 안쪽에서 '있는가'만 볼 때)."""
+    first: 집기가 늘어나는 밀기를 하나 찾으면 바로 돌려준다 (lookahead 안쪽에서 '있는가'만 볼 때).
+    keep_zero: 집기가 늘지 않는 밀기(gain 0)도 돌려준다. 학습한 점수 모델이 후보 전체에 순위를 매길 때 쓴다."""
     blade_w, blade_t = blade
     if graspable is None:
         graspable = lambda b, layout: bool(grasps(b, layout, tray, depth, tip_to_grip))  # noqa: E731
@@ -251,6 +252,8 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
                                 out.append(Push(box.id, behind + d * blade_t / 2, d, dist, gain, h))
                             if first:
                                 return out
+                        elif keep_zero and gain == 0:
+                            out.append(Push(box.id, behind + d * blade_t / 2, d, dist, 0, clear_heights[0]))
                         elif lookahead > 0 and gain == 0:
                             prep.setdefault((box.id, sign, axis is along, dist),
                                             (Push(box.id, behind + d * blade_t / 2, d, dist, 0, clear_heights[0]), layout))
