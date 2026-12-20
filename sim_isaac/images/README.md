@@ -20,6 +20,7 @@
 | [rgbd_perception_modes.png](rgbd_perception_modes.png) | 상부 RGB-D 인지 세 모드(gt/mask/model) 20배치 비교: 성공률과 계획 위치 오차 | trials.py --perception gt\|mask\|model, 코드 2d58402 | 2d58402 | 2026-12-16 | 102KB |
 | [push_planning_variants.png](push_planning_variants.png) | Stage 1 밀기 계획 변형 비교 (기존, 틈 줄이기, 여러 수 앞 밀기, 학습 점수 모델): 사람이 치운 박스, 더미당 밀기, 낙하 | trials.py --tag, seed 100–119, gt | bc861df, 361917b | 2026-12-20 | 75KB |
 | [push_lookahead_100seeds.png](push_lookahead_100seeds.png) | Stage 1 여러 수 앞 밀기와 기존 규칙 비교 (밀집도별 사람이 치운 박스 합계와 짝 비교) | trials.py --stage1-only, seed 100–199, gt | bc861df | 2026-12-20 | 67KB |
+| [push_lookahead_model_perception.png](push_lookahead_model_perception.png) | Stage 1 정답 인지와 분할 모델 인지에서 밀집도·밀기 규칙별 사람이 치운 박스 수 비교 | trials.py --stage1-only, seed 100–119, gt와 model | bc861df | 2026-12-21 | 68KB |
 | [push_lookahead_seed105.jpg](push_lookahead_seed105.jpg) | 높음 seed 105: 기존 규칙은 사람을 부른 장면에서 준비 밀기와 이어진 밀기로 사람 없이 7/7 정렬 | trials.py --flow-arg=--push-lookahead, Stage 1 보조 카메라 | bc861df | 2026-12-20 | 350KB |
 | [push_lookahead_seed105_sequence.jpg](push_lookahead_seed105_sequence.jpg) | 높음 밀집도 seed 105: 준비 밀기 전, 파란 박스를 20mm 민 뒤, 사람 개입 없이 7/7 정렬한 뒤의 세 장면 (시뮬레이션) | flow_line.py --stage1-only --human-remove --push-lookahead 1, 정답 인지 gt, Stage 1 보조 카메라 | 9a9cff8 | 2026-12-20 | 172KB |
 | [kpi_push_vs_direct.png](kpi_push_vs_direct.png) | KPI: 밀집도별 밀고 집기 vs 바로 집기 (줄 세움, 집기 성공률, 낙하), seed 100–119 | trials.py --condition direct\|push --stage1-only, gt | 9ec3ffb | 2026-12-19 | 85KB |
