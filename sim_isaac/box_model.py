@@ -239,33 +239,41 @@ def _draw_damage(img: Image.Image, kind: str, keep: tuple | None, seed: int) -> 
             di.line([(x, 0), (x, h)], fill=(150, 115, 70), width=max(2, step // 3))
         img.paste(inner, (0, 0), img_mask)
         d.line(pts[:-1], fill=(245, 240, 225, 255), width=max(3, m // 40))  # 찢긴 겉종이의 흰 테두리
-    elif kind == "crushed":  # 눌려 접힌 자국: 모서리에서 뻗은 어두운 주름과 그늘
-        for _ in range(4):
-            a = rng.uniform(0.15, 1.4)
-            length = rng.uniform(0.45, 0.9) * m
-            sx = cx + (1 if cx == 0 else -1) * rng.uniform(0, 0.25) * m
-            sy = cy + (1 if cy == 0 else -1) * rng.uniform(0, 0.25) * m
-            ex = sx + (1 if cx == 0 else -1) * length * math.cos(a)
-            ey = sy + (1 if cy == 0 else -1) * length * math.sin(a)
-            d.line([(sx, sy), (ex, ey)], fill=(20, 15, 10, 200), width=max(4, m // 25))
-            d.line([(sx + 4, sy + 4), (ex + 4, ey + 4)], fill=(255, 255, 255, 110), width=max(2, m // 50))
-        r = 0.6 * m
-        d.pieslice([cx - r, cy - r, cx + r, cy + r], 0, 360, fill=(0, 0, 0, 130))  # 눌려 꺼진 자리의 그늘
-    elif kind == "wet":  # 젖은 얼룩: 겹친 갈색 반투명 덩어리
-        for _ in range(7):
-            r = rng.uniform(0.15, 0.32) * m
-            x = cx + (1 if cx == 0 else -1) * rng.uniform(0.05, 0.55) * m
-            y = cy + (1 if cy == 0 else -1) * rng.uniform(0.05, 0.55) * m
-            d.ellipse([x - r, y - r, x + r, y + r], fill=(90, 60, 25, 120))
+    elif kind == "crushed":
+        paint_crushed(d, rng, m, cx, cy)
+    elif kind == "wet":
+        paint_wet(d, rng, m, cx, cy, left=cx == 0, top=cy == 0)
     else:
         raise ValueError(f"damage는 {DAMAGES} 중 하나여야 한다: {kind}")
 
 
-def _draw_face(product: int, w_mm: float, h_mm: float, with_barcode: bool, damage: str | None = None, seed: int = 0) -> Image.Image:
-    base, accent = PALETTE[product % len(PALETTE)]
-    w, h = round(w_mm * PX_PER_MM), round(h_mm * PX_PER_MM)
-    img = Image.new("RGB", (w, h), base)
-    d = ImageDraw.Draw(img)
+def paint_crushed(d, rng: np.random.Generator, m: int, cx: int, cy: int) -> None:
+    """Pillow 이미지나 벡터 면에 같은 눌림 자국을 그린다."""
+    for _ in range(4):
+        a = rng.uniform(0.15, 1.4)
+        length = rng.uniform(0.45, 0.9) * m
+        sx = cx + (1 if cx == 0 else -1) * rng.uniform(0, 0.25) * m
+        sy = cy + (1 if cy == 0 else -1) * rng.uniform(0, 0.25) * m
+        ex = sx + (1 if cx == 0 else -1) * length * math.cos(a)
+        ey = sy + (1 if cy == 0 else -1) * length * math.sin(a)
+        d.line([(sx, sy), (ex, ey)], fill=(20, 15, 10, 200), width=max(4, m // 25))
+        d.line([(sx + 4, sy + 4), (ex + 4, ey + 4)], fill=(255, 255, 255, 110), width=max(2, m // 50))
+    r = 0.6 * m
+    d.pieslice([cx - r, cy - r, cx + r, cy + r], 0, 360, fill=(0, 0, 0, 130))  # 눌려 꺼진 자리의 그늘
+
+
+def paint_wet(d, rng: np.random.Generator, m: int, cx: float, cy: float, *, left: bool, top: bool) -> None:
+    """지정한 위치에서 면 안쪽으로 퍼지는 얼룩을 그린다."""
+    for _ in range(7):
+        r = rng.uniform(0.15, 0.32) * m
+        x = cx + (1 if left else -1) * rng.uniform(0.05, 0.55) * m
+        y = cy + (1 if top else -1) * rng.uniform(0.05, 0.55) * m
+        d.ellipse([x - r, y - r, x + r, y + r], fill=(90, 60, 25, 120))
+
+
+def paint_pattern(d, product: int, w: int, h: int) -> None:
+    """배경 위에 상품 무늬와 테두리를 그린다."""
+    _, accent = PALETTE[product % len(PALETTE)]
     m = min(w, h)
     kind = product % 3
     if kind == 0:
@@ -279,6 +287,13 @@ def _draw_face(product: int, w_mm: float, h_mm: float, with_barcode: bool, damag
     else:
         d.polygon([(w // 2, h // 8), (w * 7 // 8, h * 7 // 8), (w // 8, h * 7 // 8)], fill=accent)
     d.rectangle([0, 0, w - 1, h - 1], outline=(25, 25, 25), width=max(4, m // 45))
+
+
+def _draw_face(product: int, w_mm: float, h_mm: float, with_barcode: bool, damage: str | None = None, seed: int = 0) -> Image.Image:
+    base, _ = PALETTE[product % len(PALETTE)]
+    w, h = round(w_mm * PX_PER_MM), round(h_mm * PX_PER_MM)
+    img = Image.new("RGB", (w, h), base)
+    paint_pattern(ImageDraw.Draw(img), product, w, h)
     keep = None
     if with_barcode:
         scale = barcode_scale(w_mm, h_mm)

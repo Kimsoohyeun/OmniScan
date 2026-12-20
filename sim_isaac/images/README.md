@@ -1,6 +1,6 @@
 # Isaac Sim 포트폴리오 그림 목록
 
-> 모두 Isaac Sim 시뮬레이션 렌더 영상이며 실제 장비 영상이 아니다.
+> Isaac Sim 시뮬레이션 이미지와 실물 시험을 준비하는 전개도 미리보기다.
 
 | 파일 | 설명 | 출처 | 커밋 | 날짜 | 크기 |
 | --- | --- | --- | --- | --- | --- |
@@ -22,3 +22,4 @@
 | [push_lookahead_100seeds.png](push_lookahead_100seeds.png) | Stage 1 여러 수 앞 밀기와 기존 규칙 비교 (밀집도별 사람이 치운 박스 합계와 짝 비교) | trials.py --stage1-only, seed 100–199, gt | bc861df | 2026-12-20 | 67KB |
 | [push_lookahead_seed105.jpg](push_lookahead_seed105.jpg) | 높음 seed 105: 기존 규칙은 사람을 부른 장면에서 준비 밀기와 이어진 밀기로 사람 없이 7/7 정렬 | trials.py --flow-arg=--push-lookahead, Stage 1 보조 카메라 | bc861df | 2026-12-20 | 350KB |
 | [kpi_push_vs_direct.png](kpi_push_vs_direct.png) | KPI: 밀집도별 밀고 집기 vs 바로 집기 (줄 세움, 집기 성공률, 낙하), seed 100–119 | trials.py --condition direct\|push --stage1-only, gt | 9ec3ffb | 2026-12-19 | 85KB |
+| [real_box_dielines.png](real_box_dielines.png) | 실물 시험용 A3 종이 상자 전개도, 긁힌 바코드와 눌림 표시 예시 | real_box_dielines.py 기본 세트 10쪽 | c4282f2 | 2026-12-20 | 89KB |
