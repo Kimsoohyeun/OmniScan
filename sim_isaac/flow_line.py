@@ -99,6 +99,8 @@ _extra.add_argument("--push-lookahead", type=int, default=0,
                     help="Stage 1에서 바로 집기가 늘어나는 밀기가 없을 때 몇 수 더 내다볼지 (0이면 기존 동작, 1이면 준비 밀기까지 찾음)")
 _extra.add_argument("--grasp-clear", default="",
                     help="집기 때 박스 면에서 비어 있어야 할 폭 '고정,움직이는' mm (기본 20,30). 움직이는 쪽을 줄이면 그만큼 덜 벌리고 내려간다")
+_extra.add_argument("--push-model", default="",
+                    help="Arm 1 밀기 후보에 순위를 매길 학습 모델 (push_learn.py train 결과). 규칙 검사를 통과한 후보 안에서만 고른다")
 extra, _ = _extra.parse_known_args()
 args = flow.args
 BELT_CLEAR = 40.0  # 벨트 위 박스 위로 들고 지나갈 때의 여유. 15mm에서 턴테이블→스캔 지점 운반 중 벨트 위 박스를 건드리고 든 박스가 54도 돌았다
@@ -428,6 +430,11 @@ class LineFlow(Stage1Planning, flow.Flow):
         self._stack_push_used = False
         self.no_push = bool(extra.no_push)
         self.push_lookahead = max(0, int(extra.push_lookahead))
+        if extra.push_model:
+            from push_scorer import PushScorer
+
+            self.push_scorer = PushScorer(extra.push_model)
+            log("Stage 1", f"밀기 후보 순위를 학습 모델로 매김: {extra.push_model}", push_model=extra.push_model)
         self._prep_pushes = 0
         if extra.grasp_clear:
             fixed_c, moving_c = (float(v) for v in extra.grasp_clear.split(","))
@@ -2170,10 +2177,14 @@ class LineFlow(Stage1Planning, flow.Flow):
         for p in self.push_options(boxes, todo)[:4]:
             try:
                 self._log_planned("밀기", p.box_id)
+                if self.push_scorer is not None and getattr(self, "last_push_scores", None):
+                    top = [(q.box_id, round(float(q.distance)), round(s, 2)) for q, s in self.last_push_scores[:3]]
+                    log("Stage 1", f"학습 모델 밀기 점수 상위 {top}", push_scores=top)
                 self.push(p)
                 if p.gain < 1:
                     self._prep_pushes += 1
-                    log("Stage 1", f"{p.box_id} 준비 밀기 ({self._prep_pushes}번째): 바로 집기는 늘지 않지만 다음 밀기로 집을 박스가 생김",
+                    log("Stage 1", f"{p.box_id} 준비 밀기 ({self._prep_pushes}번째): 바로 집기는 늘지 않는 밀기 ("
+                        f"{'학습 모델 점수' if self.push_scorer is not None else '다음 밀기로 집을 박스가 생김'})",
                         box=p.box_id, prep_push=self._prep_pushes)
                 return "pushed"
             except Unreachable as error:
