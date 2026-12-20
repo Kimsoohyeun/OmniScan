@@ -40,6 +40,8 @@ class Box:
     rot: np.ndarray  # (3, 3) 박스 축 -> 작업 셀 축
     size: tuple[float, float, float]
     barcode: str = "top"
+    # footprint 캐시. 계획은 같은 박스의 발자국을 수만 번 묻는다. replace()로 만든 새 박스는 비운 채로 시작한다 (init=False)
+    _fp: tuple | None = field(default=None, init=False, repr=False, compare=False)  # (center, rot, 발자국)
 
     @property
     def top(self) -> float:
@@ -78,14 +80,20 @@ class Box:
         return a, np.array([-a[1], a[0]])
 
     def footprint(self) -> np.ndarray:
-        """위에서 본 네 꼭짓점 (4, 2). 기울어진 박스도 꼭짓점 8개를 내려 둘러싼 사각형으로 본다."""
+        """위에서 본 네 꼭짓점 (4, 2). 기울어진 박스도 꼭짓점 8개를 내려 둘러싼 사각형으로 본다.
+        계산할 때의 center, rot과 같으면 앞 결과를 돌려준다 (제자리에서 바꾼 박스는 다시 계산, 돌려준 배열은 읽기 전용)."""
+        if self._fp is not None and np.array_equal(self._fp[0], self.center) and np.array_equal(self._fp[1], self.rot):
+            return self._fp[2]
         a, b = self.axes()
         half = np.asarray(self.size) / 2
         corners = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)]) * half
         flat = (corners @ self.rot.T)[:, :2]
         u, v = flat @ a, flat @ b
         c = self.center[:2]
-        return np.array([c + a * x + b * y for x, y in ((u.min(), v.min()), (u.max(), v.min()), (u.max(), v.max()), (u.min(), v.max()))])
+        fp = np.array([c + a * x + b * y for x, y in ((u.min(), v.min()), (u.max(), v.min()), (u.max(), v.max()), (u.min(), v.max()))])
+        fp.flags.writeable = False
+        self._fp = (np.array(self.center, copy=True), np.array(self.rot, copy=True), fp)
+        return fp
 
 
 @dataclass(frozen=True)
