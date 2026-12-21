@@ -5,22 +5,23 @@ from math import cos, radians, sin
 from build123d import Axis
 
 from .geometry import Hole, Model, axial_cylinder, box, cylinder, prism
-from .specs import ACRYLIC_RECESS, ACRYLIC_Z, LENS_Z, OV5640
+from .specs import (ACRYLIC_RECESS, ACRYLIC_Z, ASSIST_ANGLE, ASSIST_SHIFT, ASTRA_M6_Y,
+                    LENS_Z, MAST_HINGE_Z, MAST_TOP_Z, OV5640, TRAY_BOARD_Y, TRAY_HINGE)
 
 
 def assist(_):
-    angle = 50
+    angle = ASSIST_ANGLE
     # 기판 법선이 수평에서 40° 아래를 보도록 기판을 +X축 회전한다.
-    plate = Model(box(36, 36, 4))
+    plate = Model(box(38, 36, 4))
     plate.bore(18, (0, 0, 0), "z", 4)
     for x in (-14, 14):
         for y in (-14, 14):
             plate.bore(2.6, (x, y, 0), "z", 4)
-    shift = (0, 2, 21)
+    shift = ASSIST_SHIFT
     frame = plate.shape.rotate(Axis.X, -angle).translate(shift)
-    base = Model(box(42, 43, 5))
-    for x in (-17, 17):
-        base.shape += prism([(x-1.25, -16, 4), (x-1.25, 16, 4), (x-1.25, -8, 35.5)],
+    base = Model(box(45, 43, 5))
+    for x in (-19.75, 19.75):
+        base.shape += prism([(x-1.25, -16, 4), (x-1.25, 16, 4), (x-1.25, -8, 38.5)],
                             2.5, (1, 0, 0))
     base.shape += frame
     for x in (-13, 13):
@@ -52,6 +53,8 @@ def inspection(_):
                     (11, -41, 52), (-11, -41, 52), (-31.8, -41, 31)],
                    11, (0, 1, 0))
     shape -= box(13, 11, 9, y=36, z=4)
+    for x in (-33.25, 33.25):
+        shape -= box(3.7, 18, 15, x=x, z=15)
     board_width, board_depth, board_height = OV5640
     deck = LENS_Z - board_height - 0.5
     for x in (-27, 27):
@@ -67,11 +70,11 @@ def inspection(_):
 
 
 def astra(_):
-    shape = box(174, 52, 6) + box(50, 8, 50, y=-22)
+    shape = box(176, 66, 6, y=7) + box(50, 8, 50, y=-22)
     for x in (-23, 19):
-        shape += prism([(x, -19, 5.5), (x, -19, 25), (x, -3, 5.5)], 4, (1, 0, 0))
-    for x in (-85, 85):
-        shape += box(4, 8, 13, x=x, y=17, z=5.5)
+        shape += prism([(x, -19, 5.5), (x, -19, 25), (x, -7, 5.5)], 4, (1, 0, 0))
+    for x in (-86, 86):
+        shape += box(4, 8, 13, x=x, y=ASTRA_M6_Y, z=5.5)
     # V홈과 밴드 통로는 평판 뒷면. 네 모서리의 M4 체결부는 평탄하다.
     shape -= prism([(-9, -26.01, 6), (0, -21.5, 6), (9, -26.01, 6)], 44.1, (0, 0, 1))
     for z in (17, 33):
@@ -80,17 +83,17 @@ def astra(_):
     for x in (-14, 14):
         for z in (11, 39):
             model.bore("M4", (x, -26, z), "y", 8)
-    model.bore("M6", (0, 8, 0), "z", 6)
+    model.bore("M6", (0, ASTRA_M6_Y, 0), "z", 6)
     model.wall("카메라 받침판", (30, 10, 0), (30, 10, 6))
     model.wall("V홈 뒤 평판", (0, -21.5, 25), (0, -18, 25))
     return model
 
 
 def mast(_):
-    shape = box(50, 48, 7) + box(22, 20, 185, z=6)
+    shape = box(50, 48, 7) + box(22, 20, MAST_TOP_Z - 6, z=6)
     for x in (-9, 9):
-        shape += axial_cylinder(18, 4, x-2, 0, 193, "x")
-        shape += box(4, 18, 10, x=x, z=185)
+        shape += axial_cylinder(18, 4, x-2, 0, MAST_HINGE_Z, "x")
+        shape += box(4, 18, MAST_HINGE_Z - MAST_TOP_Z + 1, x=x, z=MAST_TOP_Z - 1)
     for x in (-9, 5):
         shape += prism([(x, -22, 6), (x, -9, 50), (x, -9, 6)], 4, (1, 0, 0))
     model = Model(shape)
@@ -98,18 +101,21 @@ def mast(_):
         for y in (-17, 17):
             model.bore("M4", (x, y, 0), "z", 7)
     for x in (-11, 7):
-        model.bore("M4", (x, 0, 193), "x", 4)
+        model.bore("M4", (x, 0, MAST_HINGE_Z), "x", 4)
     model.wall("기둥 중앙", (-11, 0, 100), (11, 0, 100))
     return model
 
 
 def camera_tray(_):
-    shape = box(68, 19, 3, y=2.5) + box(68, 2, 5, y=11)
-    shape += axial_cylinder(14, 12, -6, -5, 7, "x")
+    hinge_y, hinge_z = TRAY_HINGE
+    shape = box(68, 19, 3, y=TRAY_BOARD_Y - 0.5) + box(68, 2, 5, y=5)
+    # 아래쪽 목으로 연결해 기판과 케이블타이가 놓이는 면을 비운다.
+    shape += box(12, 18, 3, y=-4)
+    shape += axial_cylinder(14, 12, -6, hinge_y, hinge_z, "x")
     model = Model(shape)
-    model.bore("M4", (-6, -5, 7), "x", 12)
+    model.bore("M4", (-6, hinge_y, hinge_z), "x", 12)
     for x in (-26, 26):
-        for y in (-4, 7):
-            model.shape -= box(4.4, 3, 3.2, x, y, -0.1)
-    model.wall("기판 받침", (20, 2, 0), (20, 2, 3))
+        for y in (7.5, 21):
+            model.shape -= box(4.4, 2.4, 3.2, x, y, -0.1)
+    model.wall("기판 받침", (20, TRAY_BOARD_Y, 0), (20, TRAY_BOARD_Y, 3))
     return model

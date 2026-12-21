@@ -43,6 +43,16 @@ class CadSpecsTests(unittest.TestCase):
         self.assertEqual(specs.MOTOR_D_DEPTH, 7)
         self.assertLessEqual(next(part for part in specs.PARTS if part.key == "cradle").bounds[1], 25)
 
+    def test_inner_race_spacer_order(self):
+        spacers = [part for part in specs.PARTS if part.key == "spacer"]
+        self.assertCountEqual([part.bounds for part in spacers],
+                              [(12, 12, 10), (12, 12, 6), (12, 12, 2)])
+        for part in spacers:
+            self.assertEqual((part.material, part.fill, part.qty, part.orientation),
+                             ("PETG", 100, 2, specs.FLAT))
+            self.assertTrue(part.small)
+            self.assertIn("M8×50", part.notes)
+
     def test_order_metadata_and_zip(self):
         files = [name for part in specs.PARTS for name in part.files]
         self.assertEqual(len(files), len(set(files)))
@@ -75,8 +85,30 @@ class CadGeometryTests(unittest.TestCase):
         from sim_isaac.cad.assembly import verify_assembly
 
         checks = verify_assembly()
-        self.assertTrue(checks)
+        names = {check["check"] for check in checks}
+        self.assertTrue({
+            "Astra S 본체와 직각 어댑터",
+            "기둥과 힌지 받침 (0°)", "기둥과 힌지 받침 (33°)",
+            "힌지 받침과 OV5640 (0°)", "힌지 받침과 OV5640 (33°)",
+            "보조 카메라 PCB와 브래킷",
+            "커플러 상단부터 상판까지 누적 높이",
+            "감지편 날 한 바퀴와 ONE022 센서 다리",
+            "감지편 좌우 중 작은 슬롯 여유",
+            "M3 육각너트와 6 mm C턱 삽입 경로",
+            "가이드와 프레임 클램프 x=-40", "가이드와 프레임 클램프 x=40",
+        }.issubset(names))
         self.assertEqual([check for check in checks if not check["passed"]], [])
+
+    def test_black_arm_rear_wall_closes_all_rib_bays(self):
+        from sim_isaac.cad.arms import arm
+
+        stand = arm(False).shape
+        for x in (-35, 0, 35):
+            for z in (15.1, 70, 114):
+                with self.subTest(x=x, z=z):
+                    self.assertTrue(stand.is_inside((x, 43.01, z)))
+                    self.assertTrue(stand.is_inside((x, 47.99, z)))
+                    self.assertFalse(stand.is_inside((x, 48.01, z)))
 
     def test_round_trip_all_parametric_parts(self):
         from sim_isaac.cad.generate import export
@@ -90,6 +122,9 @@ class CadGeometryTests(unittest.TestCase):
                     stl, step = export(part, model, Path(directory))
                     result = audit(part, stl, step, model)
                     self.assertTrue(result["passed"], result["failures"])
+                    if part.key == "lip":
+                        self.assertFalse(part.supports)
+                        self.assertLess(result["overhang_45_area_fraction"], 0.05)
 
 
 if __name__ == "__main__":

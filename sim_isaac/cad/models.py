@@ -21,6 +21,7 @@ BUILDERS = {
     "housing": turntable.housing,
     "ring": turntable.ring,
     "coupler": turntable.coupler,
+    "spacer": turntable.spacer,
     "sensor": turntable.sensor,
     "flag": turntable.flag,
     "flag_mount": turntable.flag_mount,

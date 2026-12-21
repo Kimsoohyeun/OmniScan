@@ -3,7 +3,8 @@
 from build123d import Axis
 
 from .geometry import Hole, Model, box, cylinder, hex_prism, prism
-from .specs import BELT_Z, CRADLE_LIFT, FLIP_FAR_Z, FLIP_LENGTH, FLIP_RUNOUT, FRAME_WIDTH
+from .specs import (BELT_Z, CLAMP_BACK_Y, CLAMP_M3_Z, CRADLE_LIFT, FLIP_FAR_Z,
+                    FLIP_LENGTH, FLIP_RUNOUT, FRAME_WIDTH, GUIDE_CLAMP_X)
 
 
 def flip(_):
@@ -54,8 +55,8 @@ def tray(_):
 def guide(_):
     shape = box(110, 6, 22, y=-5) + box(98, 12, 4, y=2)
     model = Model(shape)
-    for x in (-40, 40):
-        model.bore("M3", (x, -8, 12), "y", 6)
+    for x in GUIDE_CLAMP_X:
+        model.bore("M3", (x, -8, CLAMP_M3_Z), "y", 6)
     model.wall("가이드 직립부", (0, -8, 13), (0, -2, 13))
     return model
 
@@ -66,11 +67,11 @@ def clamp(_):
     model = Model(shape)
     model.bore("M4", (0, -5, 0), "z", 6)
     model.shape -= hex_prism(7.2, 4.1, 6).translate((0, -5, 0))
-    for x in (-8, 8):
-        model.bore("M3", (x, 6.7, 12), "y", 6.8)
-        nut = hex_prism(5.7, 2.8).rotate(Axis.X, -90).translate((x, 3.95, 12))
-        model.shape -= nut
-    model.wall("클램프 턱 등판", (0, 4, 13), (0, 13.5, 13))
+    model.bore("M3", (0, 6.7, CLAMP_M3_Z), "y", CLAMP_BACK_Y - 6.7)
+    # C턱의 6 mm 높이에 육각너트 맞변이 오도록 회전한다.
+    nut = hex_prism(5.7, 2.8).rotate(Axis.Z, 30).rotate(Axis.X, -90)
+    model.shape -= nut.translate((0, 3.95, CLAMP_M3_Z))
+    model.wall("클램프 턱 등판", (8, 4, 13), (8, CLAMP_BACK_Y, 13))
     return model
 
 

@@ -100,7 +100,6 @@ def arm(white):
         # 전면 벽을 물려 상판 아래 클램프 물림 폭을 확보한다.
         shell -= box(129, 12, 21, y=-58, z=94)
         shell += box(128, 5, 22, y=-49.5, z=93)
-    # Arm 2 상판 후단에서 짧아진 내부 리브는 상판과 만나는 높이까지만 남긴다.
     shell = shell & box(width, depth, mid_height, z=14.5)
     # 턴테이블 쪽만 좁혀 책상부터 회전판 윗면까지 접촉을 없앤다.
     inward = 1 if white else -1
@@ -108,13 +107,19 @@ def arm(white):
     trim = box(100, flange_d + 1, ARM_Z, x=inward * (limit + 50), z=-0.1)
     inner_wall = box(5, depth, mid_height, x=inward * (limit - 2.5), z=14.5)
     shell = (shell - trim) + inner_wall
+    if not white:
+        shell &= box(width, 109, mid_height, y=-6.5, z=14.5)
+        back = box(width, 5, mid_height, y=45.5, z=14.5)
+        shell += back - trim
     # 내측 상판 돌출부는 회전 높이 위에서 측면 리브로 지지한다.
     inner_edge = 82 if white else 68
     for y in (-32, 32):
         shell += prism([(inward * (limit - 1), y-2, TABLE_Z + 1),
                         (inward * inner_edge, y-2, 115.2),
                         (inward * (limit - 1), y-2, 115.2)], 4, (0, 1, 0))
-    flange = box(flange_w, flange_d, 15) - box(width - 10, depth - 10, 15.2, z=-0.1)
+    well_depth = depth - 10 if white else 99
+    well_y = 0 if white else -6.5
+    flange = box(flange_w, flange_d, 15) - box(width - 10, well_depth, 15.2, y=well_y, z=-0.1)
     flange = (flange - trim) + box(5, depth, 15, x=inward * (limit - 2.5))
     model = Model(flange + shell + top)
     for x in (-inward * (flange_w / 2 - 10), inward * (limit - 10)):
