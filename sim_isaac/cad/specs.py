@@ -1,0 +1,141 @@
+"""장비 치수와 출력 카탈로그. CAD 패키지 없이 읽을 수 있다."""
+
+from dataclasses import dataclass
+from math import radians, tan
+
+BELT_Z = 75.0
+BELT_WIDTH = 85.0
+FRAME_WIDTH = 100.6
+CRADLE_LIFT = (17, 40)
+SHIMS = (0.5, 1.0, 2.0, 3.0)
+ARM_Z = BELT_Z + 50
+ARM_AXES_X = (-125, 125)
+ARM_AXES_Y = 150
+TABLE_CENTER_Y = 170
+ARM_TOWER_INBOARD = 58
+ACRYLIC_Z = BELT_Z - 10
+LENS_Z = BELT_Z - 45
+ACRYLIC_RECESS = (70.8, 70.8, 3.3)
+OV5640 = (62, 9, 5)
+TABLE_Z = BELT_Z + 20
+TABLE_HEIGHT = 20
+TABLE_BOTTOM = TABLE_Z - TABLE_HEIGHT
+TABLE_HOUSING_LIMIT = TABLE_BOTTOM - 2
+BEARING_CENTERS = (48.5, 65.5)
+BEARING_THICKNESS = 7
+BEARING_RING_IDS = (22.0, 22.15, 22.3)
+BEARING_RING_PILOT = 22.8
+BEARING_RING_FLANGE = 30
+BEARING_BORE = 23
+BEARING_SPACER_LENGTH = BEARING_CENTERS[1] - BEARING_CENTERS[0] - BEARING_THICKNESS
+MOTOR_OFFSET = 8
+MOTOR_EAR_PITCH = 35
+MOTOR_FACE = 23
+MOTOR_FLATS = (3.0, 3.2, 3.4)
+MOTOR_D_DEPTH = 7
+FLIP_LENGTH = 100
+FLIP_RUNOUT = 25
+FLIP_ANGLE = 12
+FLIP_FAR_Z = BELT_Z + FLIP_LENGTH * tan(radians(FLIP_ANGLE))
+LIPS = (-2, 0, 2)
+PUSHER_SLOTS = (7.8, 8.2, 8.6, 9.0)
+FINGER_GAUGE = tuple((74 + i * 2) / 10 for i in range(11))
+CLEARANCE = {"M3": 3.4, "M4": 4.5, "M5": 5.5, "M6": 6.6}
+# 실제 장비와 조립되는 방향은 별도로 표시한다. 숫자는 출력 시 X축 회전각이다.
+FLAT, SIDE, INVERTED = "바닥면", "옆면", "뒤집어윗면"
+PRINT_ANGLES = {FLAT: 0, SIDE: 90, INVERTED: 180}
+OMITTED = {
+    "05a": "높이 비교용 선택품. 125 mm 기준 적용",
+    "06": "실측에서 기존 32 mm 손목 카메라와 거치대 장착 확인. 장착 인터페이스 확인 전 예비품 생략",
+    "07–09": "실측표와 출력 요청 목록에 배정된 부품 없음",
+}
+
+
+@dataclass(frozen=True)
+class Part:
+    number: str
+    key: str
+    name: str
+    bounds: tuple[float, float, float]
+    qty: int = 1
+    material: str = "PETG"
+    fill: int = 35
+    orientation: str = FLAT
+    small: bool = False
+    step: bool = True
+    notes: str = ""
+    value: float = 0.0
+    supports: bool = False
+
+    @property
+    def stem(self):
+        material = self.material.replace(" ", "")
+        return f"{self.number}_{self.name}_{material}_{self.qty}ea_{self.orientation}"
+
+    @property
+    def files(self):
+        return tuple(f"{self.stem}.{suffix}" for suffix in ("stl", "step") if suffix == "stl" or self.step)
+
+
+PARTS = (
+    Part("01", "finger_gauge", "그리퍼_두께게이지", (66, 16, 9.4), material="PLA"),
+    Part("01", "bearing_gauge", "베어링_공차게이지", (92, 32, 7), material="PLA"),
+    Part("01", "motor_gauge", "D컷_공차게이지", (38, 15, 9), material="PLA"),
+    Part("01", "hole_gauge", "볼트_홀게이지", (48, 14, 4), material="PLA"),
+    *(Part("02", "pusher", f"푸셔_슬롯{slot:.1f}", (40, 28, 24), fill=55,
+           orientation=SIDE, value=slot, supports=True,
+           notes="슬롯 4종 중 장착되는 것을 선택. 4 mm 케이블타이 2개와 0.5 mm 폼테이프 사용.")
+      for slot in PUSHER_SLOTS),
+    Part("04", "pad", "짧은손가락_패드28도", (13, 18, 8), qty=6,
+         material="TPU 95A", fill=100, small=True, value=28),
+    Part("04", "pad", "공식손가락_패드20도", (13, 18, 8), qty=4,
+         material="TPU 95A", fill=100, small=True, value=20),
+    Part("05", "arm1", "흰색팔_받침", (185, 204, 125), fill=55,
+         supports=True, notes="M4 장공 4개. 짧아진 플랜지를 턴테이블 쪽으로. 옆 접근구에서 M4 와셔와 너트 조임. 바닥판 M5 ×4."),
+    Part("05", "arm2", "검은색팔_받침", (157, 172, 129), fill=55,
+         supports=True, notes="위치결정 턱 사이에 베이스를 놓고 돌출된 앞 상판을 클램프로 조임. 짧아진 플랜지는 턴테이블 쪽. 바닥판 M5 ×4."),
+    *(Part("06a", "clip", f"케이블_클립{d}", (d + 14, 12, d/2 + 3 + ((d/2 + 2)**2 - (d*0.315)**2)**0.5), qty=2, small=True,
+           orientation=SIDE, value=d, notes="얇은 케이블타이로 평면 받침에 고정.") for d in (4, 5, 6, 8)),
+    Part("10", "assist", "보조카메라_브래킷", (42, 43, 37.36), supports=True,
+         notes="40° 하향. Ø2.6 mm M2/M2.5 여유 홀. 레일이나 2020 지주에 달아 높이 조정."),
+    Part("11", "inspection", "검사카메라_하우징", (81, 81, 65), supports=True,
+         notes="70×70×3 mm 아크릴 별도. OV5640은 폼테이프와 케이블타이로 고정해 렌즈 Z30 조절."),
+    Part("12", "astra", "AstraS_직각어댑터", (174, 52, 50), supports=True,
+         notes="M6×12 이하 볼트 사용, 나사 깊이 7.2 mm 주의. 밴드 2개와 기둥 별도."),
+    Part("12a", "mast", "턴테이블카메라_기둥", (50, 48, 202), supports=True,
+         notes="M4 힌지 1개. 턴테이블 중심에서 약 150 mm 뒤에 세워 카메라 각도 조정."),
+    Part("12a", "camera_tray", "턴테이블카메라_힌지받침", (68, 24, 14), supports=True,
+         notes="OV5640을 폼테이프·케이블타이로 고정. 각도는 우선 33° 하향으로 조정."),
+    Part("13", "platter", "턴테이블_상판", (120, 120, 20), qty=2, orientation=INVERTED,
+         supports=True, notes="무광 검정. 강재 M8 육각머리 홈. 작은 육각 홈에만 필요한 서포트 적용."),
+    Part("14", "housing", "모터_베어링_하우징", (122, 132, 72), fill=50, supports=True,
+         notes="출력축과 베어링 중심 일치. 귀 M4×2. +Y 판은 센서와 ULN2003 결속용."),
+    *(Part("14", "ring", f"608ZZ_링{bore:.2f}", (30, 30, 9), qty=2, small=True,
+           orientation=INVERTED, value=bore, supports=True,
+           notes="동일 규격 두 개 선택. Ø22.8 파일럿을 Ø23 하우징에 삽입.") for bore in BEARING_RING_IDS),
+    *(Part("14", "coupler", f"D컷_커플러{flat:.1f}", (22, 22, 16), qty=2, small=True,
+           value=flat, notes="상부 M8 맞변 13.2 너트 트랩. 축 끝 1 mm 간극 확인.") for flat in MOTOR_FLATS),
+    Part("15", "sensor", "ONE022_센서브래킷", (38, 27, 16), material="PLA",
+         notes="PCB를 위로 향하게 삽입. +Y 방향, 원 둘레는 X축."),
+    Part("15", "flag_mount", "감지편_체결블록", (22, 8, 9), material="PLA", small=True,
+         notes="회전판 아랫면에 M3 두 개로 고정. 가로 M3 볼트로 감지편 고정."),
+    Part("15", "flag", "홈센서_감지편", (20, 4, 12.5), material="PLA", orientation=SIDE,
+         small=True, notes="M3 가로 볼트와 와셔로 높이 조절. 5 mm 홈 가운데로 지나가게 조절."),
+    Part("16", "flip", "뒤집기_경사받침", (190, 125, FLIP_FAR_Z), qty=2, supports=True,
+         notes="25 mm 평탄부를 벨트 쪽에 설치. M4 나사발 또는 심으로 높이 조절."),
+    *(Part("16", "lip", f"뒤집기_탈착립{rise:+d}", (176, 12, 12 + max(0, rise)), value=rise,
+           supports=True, notes="상대 높이 −2/0/+2 mm 중 하나 선택. M3 관통 볼트 두 개 사용.")
+      for rise in LIPS),
+    Part("17", "tray", "격리_트레이", (108, 68, 20), qty=3, material="PLA",
+         notes="내부 100×60 mm. 3가지 색을 각각 한 개씩."),
+    Part("18", "guide", "벨트_가장자리가이드", (110, 16, 22), qty=2, material="PLA",
+         notes="19번의 측면에 M3로 체결. 가이드마다 클램프 2개로 고정."),
+    Part("19", "clamp", "프레임_클램프", (28, 27, 24), qty=4, orientation=SIDE,
+         supports=True, notes="0.5–3 mm 판 대응. M4 너트와 패드형 조임볼트. M3 측면 가이드 결합."),
+    *(Part("20", "cradle", f"벨트_{side}_크래들", (114.6, depth, lift + 12), value=lift,
+           notes="받침 위 심으로 벨트 윗면을 75 mm에 맞춤. M4 고정홀 2개.")
+      for side, depth, lift in zip(("높은쪽", "낮은쪽"), (25, 38), CRADLE_LIFT)),
+    *(Part("20", "shim", f"벨트_심{height:.1f}", (100, 23, height), qty=2,
+           value=height, notes="각 끝단에서 조합해 사용. 0.5 mm를 0.2 mm 첫층으로 고정하지 말고 총 두께 보정.")
+      for height in SHIMS),
+)
