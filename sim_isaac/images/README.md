@@ -24,3 +24,4 @@
 | [push_lookahead_seed105_sequence.jpg](push_lookahead_seed105_sequence.jpg) | 높음 밀집도 seed 105: 준비 밀기 전, 파란 박스를 20mm 민 뒤, 사람 개입 없이 7/7 정렬한 뒤의 세 장면 (시뮬레이션) | flow_line.py --stage1-only --human-remove --push-lookahead 1, 정답 인지 gt, Stage 1 보조 카메라 | 9a9cff8 | 2026-12-20 | 172KB |
 | [kpi_push_vs_direct.png](kpi_push_vs_direct.png) | KPI: 밀집도별 밀고 집기 vs 바로 집기 (줄 세움, 집기 성공률, 낙하), seed 100–119 | trials.py --condition direct\|push --stage1-only, gt | 9ec3ffb | 2026-12-19 | 85KB |
 | [real_box_dielines.png](real_box_dielines.png) | 실물 시험용 A3 종이 상자 전개도, 긁힌 바코드와 눌림 표시 예시 | real_box_dielines.py 기본 세트 10쪽 | c4282f2 | 2026-12-20 | 89KB |
+| [guard_check_seed113.png](guard_check_seed113.png) | Isaac Sim 시뮬레이션. 높음 seed 113의 수정 전후 비교. 벨트 141mm 이동 뒤 4/7 정렬한 장면과 보호가 작동해 7/7 정렬한 장면 | `trials.py --stage1-only`, 분할 모델 인지, `--push-lookahead 1`, Stage 1 종료 시점 | `bc861df` → `0b396e7` | 2026-12-21 | 243KB |
