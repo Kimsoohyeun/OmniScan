@@ -26,3 +26,7 @@
 | [kpi_push_vs_direct.png](kpi_push_vs_direct.png) | KPI: 밀집도별 밀고 집기 vs 바로 집기 (줄 세움, 집기 성공률, 낙하), seed 100–119 | trials.py --condition direct\|push --stage1-only, gt | 9ec3ffb | 2026-12-19 | 85KB |
 | [real_box_dielines.png](real_box_dielines.png) | 실물 시험용 A3 종이 상자 전개도, 긁힌 바코드와 눌림 표시 예시 | real_box_dielines.py 기본 세트 10쪽 | c4282f2 | 2026-12-20 | 89KB |
 | [guard_check_seed113.png](guard_check_seed113.png) | Isaac Sim 시뮬레이션. 높음 seed 113의 수정 전후 비교. 벨트 141mm 이동 뒤 4/7 정렬한 장면과 보호가 작동해 7/7 정렬한 장면 | `trials.py --stage1-only`, 분할 모델 인지, `--push-lookahead 1`, Stage 1 종료 시점 | `bc861df` → `0b396e7` | 2026-12-21 | 243KB |
+| [content_shift.jpg](content_shift.jpg) | 박스를 앞뒤로 넘길 때 속 물건(위: 공, 아래: 네모)이 쏠리는 모습 (시뮬레이션) | docs/포트폴리오/에서 이동 (PR #20) | 1b3a976 | 2026-12-14 | 41KB |
+| [flow_steps.jpg](flow_steps.jpg) | 일렬 배치 흐름을 단계별로 찍은 사진 6장 (시뮬레이션) | docs/포트폴리오/에서 이동 (PR #20) | 1b3a976 | 2026-12-14 | 155KB |
+| [layout_cameras.jpg](layout_cameras.jpg) | 작업 셀과 카메라 세 대의 화면: 전체, 상부 카메라, 보조 카메라, Arm 2 손목 카메라 (시뮬레이션) | docs/포트폴리오/에서 이동 (PR #20) | 1b3a976 | 2026-12-14 | 145KB |
+| [tipping_angle.png](tipping_angle.png) | 넘어가는 각의 분포와 Arm 2가 기울일 수 있는 각(50°, 61°, 64°) (시뮬레이션) | docs/포트폴리오/에서 이동 (PR #20) | 1b3a976 | 2026-12-14 | 53KB |
