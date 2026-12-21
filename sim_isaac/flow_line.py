@@ -70,7 +70,7 @@ import perception as perc  # noqa: E402
 from lift_rgbd import check_lift, side_boxes  # noqa: E402
 from incline import input_area, resting_z  # noqa: E402
 from stage1_feedback import landed_on_belt, lifted_body  # noqa: E402
-from stage1_plan import Stage1Planning, Tracks, x_span, LINE_GAP, LINE_GAP_TIGHT, LINE_GAP_OK, YAW_OK, SLOT_MIN_X, PILE_MAX_TILT  # noqa: E402
+from stage1_plan import DEFAULT_PUSH_LOOKAHEAD, Stage1Planning, Tracks, x_span, LINE_GAP, LINE_GAP_TIGHT, LINE_GAP_OK, YAW_OK, SLOT_MIN_X, PILE_MAX_TILT  # noqa: E402
 from arms import Unreachable, park_q  # noqa: E402
 from box_model import FACES, barcode_scale, ean13, matrix_to_wxyz  # noqa: E402
 from cell_logic import MAX_TILT, Box, Tray, _sep_axis_overlap, covered, face_frame, grasps, grip_depth, judge, moved, project, view_pose  # noqa: E402
@@ -95,8 +95,8 @@ _extra.add_argument("--stage1-only", action="store_true",
                     help="Stage 1이 끝나면 판정 단계로 가지 않고 끝낸다")
 _extra.add_argument("--baseline", action="store_true",
                     help="KPI 조건 (가) 개입 없음: Arm 1 쉬고, 스캔 지점 위 카메라로 벨트를 계속 돌리며 바코드 판독")
-_extra.add_argument("--push-lookahead", type=int, default=0,
-                    help="Stage 1에서 바로 집기가 늘어나는 밀기가 없을 때 몇 수 더 내다볼지 (0이면 기존 동작, 1이면 준비 밀기까지 찾음)")
+_extra.add_argument("--push-lookahead", type=int, default=DEFAULT_PUSH_LOOKAHEAD,
+                    help="Stage 1에서 바로 집기가 늘어나는 밀기가 없을 때 몇 수 더 내다볼지 (기본 %(default)d: 준비 밀기까지 찾음, 0: 이전 밀기 규칙)")
 _extra.add_argument("--grasp-clear", default="",
                     help="집기 때 박스 면에서 비어 있어야 할 폭 '고정,움직이는' mm (기본 20,30). 움직이는 쪽을 줄이면 그만큼 덜 벌리고 내려간다")
 _extra.add_argument("--push-model", default="",
@@ -2139,7 +2139,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                             return "stuck"
                         continue
                     if not elevated:
-                        self.note_command(decision, boxes)
+                        self.note_command(decision, boxes, push=payload)
                     return "pushed"
                 if action == "stuck":
                     self.explain_stuck(boxes, todo)
@@ -2751,7 +2751,8 @@ class LineFlow(Stage1Planning, flow.Flow):
                 dx_mm={name: float(d[0]) for name, d in delta.items()},
                 dz_mm={name: float(d[2]) for name, d in delta.items()},
                 off_belt=sorted(set(names) - {b.id for b in self.cell.pile()}))
-        print(f"[시작] 벨트 위 더미 {len(self.cell.pile())}개", flush=True)
+        log("시작", f"벨트 위 더미 {len(self.cell.pile())}개, 준비 밀기 탐색 {self.push_lookahead}수",
+            push_lookahead=self.push_lookahead)
         if self.cfg.get("advance_for_room"):
             # 초기 안착이 끝난 물리 자세는 시험 확인용 기록으로만 남긴다.
             initial = {name: self.cell.box(name) for name in sorted(self.input_boxes)}
