@@ -8,6 +8,7 @@ from __future__ import annotations
 import argparse
 import json
 from collections import Counter
+from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
@@ -17,7 +18,8 @@ from ..box_model import ean13
 from ..cell_logic import SIZE_TOL, Gallery
 from ..config import load_config
 from .dataset import DEFAULT_ROOT, TrialSplit, load_dataset, split_trials
-from .extractors import Embeddings, ResNet18HsvExtractor, embed, load_cache, sample_metadata, save_cache
+from .extractors import (BACKBONE_NAMES, DEFAULT_BACKBONE, Embeddings, create_extractor,
+                         embed, get_extractor_class, load_cache, sample_metadata, save_cache)
 
 
 def nominal_sizes() -> dict[str, tuple[float, ...]]:
@@ -37,7 +39,18 @@ def _distribution(values: np.ndarray) -> dict:
             "median": float(np.median(values)), "max": float(values.max())}
 
 
-def evaluate(split: TrialSplit, embeddings: Embeddings, sizes: dict[str, tuple[float, ...]]) -> dict:
+@dataclass(frozen=True)
+class GalleryEvaluation:
+    report: dict
+    same: np.ndarray
+    different: np.ndarray
+    correct_without_size: np.ndarray
+    correct_with_size: np.ndarray
+    best_correct_similarity: np.ndarray
+
+
+def evaluate_gallery(split: TrialSplit, embeddings: Embeddings,
+                     sizes: dict[str, tuple[float, ...]]) -> GalleryEvaluation:
     """학습 trial의 전체 시점을 등록하고 평가 trial의 시점별 top-1을 잰다."""
     if embeddings.samples != sample_metadata(split.train + split.evaluation):
         raise ValueError("임베딩 메타데이터와 학습·평가 표본이 일치하지 않습니다.")
@@ -54,27 +67,40 @@ def evaluate(split: TrialSplit, embeddings: Embeddings, sizes: dict[str, tuple[f
         gallery.add(vector, class_ids[label], sizes.get(label))
 
     def top1(use_size):
-        correct = no_candidate = 0
+        correct = []
+        no_candidate = 0
         for vector, label in zip(eval_vectors, eval_labels, strict=True):
             found, _ = gallery.nearest(vector, sizes.get(label) if use_size else None)
-            correct += found is not None and found == class_ids.get(label)
+            correct.append(found is not None and found == class_ids.get(label))
             no_candidate += found is None
-        return {"correct": correct, "total": len(eval_labels),
-                "accuracy": correct / len(eval_labels), "no_candidate": no_candidate}
+        count = sum(correct)
+        return ({"correct": count, "total": len(eval_labels),
+                 "accuracy": count / len(eval_labels), "no_candidate": no_candidate},
+                np.asarray(correct))
 
     cosine = (eval_vectors / np.linalg.norm(eval_vectors, axis=1, keepdims=True)) @ np.stack(gallery.features).T
     cosine = np.clip(cosine, -1, 1)
     same = eval_labels[:, None] == train_labels[None, :]
-    return {
+    without_size, correct_without_size = top1(False)
+    with_size, correct_with_size = top1(True)
+    same_values, different_values = cosine[same], cosine[~same]
+    best_correct = np.max(cosine, axis=1, where=same, initial=-np.inf)
+    report = {
         "train_views": train_count,
         "eval_views": len(eval_labels),
         "size_tolerance_mm": SIZE_TOL,
         "missing_nominal_sizes": sorted((set(train_labels) | set(eval_labels)) - sizes.keys()),
-        "top1_without_size": top1(False),
-        "top1_with_size": top1(True),
-        "cosine_same_class": _distribution(cosine[same]),
-        "cosine_different_class": _distribution(cosine[~same]),
+        "top1_without_size": without_size,
+        "top1_with_size": with_size,
+        "cosine_same_class": _distribution(same_values),
+        "cosine_different_class": _distribution(different_values),
     }
+    return GalleryEvaluation(report, same_values, different_values, correct_without_size,
+                             correct_with_size, best_correct)
+
+
+def evaluate(split: TrialSplit, embeddings: Embeddings, sizes: dict[str, tuple[float, ...]]) -> dict:
+    return evaluate_gallery(split, embeddings, sizes).report
 
 
 def main():
@@ -82,6 +108,7 @@ def main():
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT, help="촬영이 저장된 out 루트")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--eval-fraction", type=float, default=0.25)
+    parser.add_argument("--backbone", choices=BACKBONE_NAMES, default=DEFAULT_BACKBONE)
     parser.add_argument("--cache", type=Path, help="특징 캐시 경로. 기존 파일이 없으면 생성")
     parser.add_argument("--threads", type=int, default=4, help="CPU 추론 스레드 수")
     args = parser.parse_args()
@@ -95,10 +122,12 @@ def main():
     if not split.train or not split.evaluation:
         parser.error("평가하려면 학습·평가에 배정 가능한 trial이 모두 필요합니다.")
     if args.cache and args.cache.is_file():
-        embeddings = load_cache(args.cache, ResNet18HsvExtractor)
+        embeddings = load_cache(args.cache, get_extractor_class(args.backbone))
     else:
-        extractor = ResNet18HsvExtractor()
-        extractor.torch.set_num_threads(args.threads)
+        import torch
+
+        torch.set_num_threads(args.threads)
+        extractor = create_extractor(args.backbone)
         embeddings = embed(trials, extractor)
         if args.cache:
             save_cache(args.cache, embeddings)
