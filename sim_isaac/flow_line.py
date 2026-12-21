@@ -2229,13 +2229,6 @@ class LineFlow(Stage1Planning, flow.Flow):
         log("Stage 1", "Arm 1이 집지도 밀지도 못하는 까닭: " + "; ".join(f"{k} ({v}, x {by_id[k].center[0]:.0f})" for k, v in reasons.items()),
             reasons=reasons, poses={b.id: {"center": b.center.round(1).tolist(), "rot": b.rot.round(4).tolist()} for b in boxes})
 
-    def _arm1_reaches_alone(self, b: Box) -> bool:
-        """이웃을 치웠을 때 Arm 1이 이 박스에 닿을 수 있는가 (벨트 이동 안전 확인용)."""
-        if b.tilt <= PILE_MAX_TILT:
-            return bool(self.arm1_grasps(b, [b], max_tilt=max(MAX_TILT, min(PILE_MAX_TILT, b.tilt + 0.02))))
-        upright = Box(b.id, b.product, np.array([b.center[0], b.center[1], self.z0 + b.dims[2] / 2]), rot_z(b.yaw), b.dims, "")
-        return bool(self.arm1_grasps(upright, [upright], max_tilt=MAX_TILT))
-
     def _free_spot_2d(self, boxes: list[Box], b: Box, check_depth: bool = False) -> tuple[float, float] | None:
         """1차원 줄 세우기 자리(y=0)가 없을 때, 집을 수 있는 박스를 평평하게 치워 앞쪽 박스를 풀 벨트 위 2차원 빈자리."""
         others = [o for o in boxes if o.id != b.id]
@@ -2298,20 +2291,6 @@ class LineFlow(Stage1Planning, flow.Flow):
                     self._stage1_picks[b.id] = self._stage1_picks.get(b.id, 0) + 1
                 return True
         return False
-
-    def _todo_safe_after_belt(self, todo: list[Box], dx: float) -> bool:
-        """벨트를 dx만큼 움직인 뒤에도 아직 줄 서지 않은(todo) 박스가 Arm 1이 닿는 범위를 벗어나지 않는가."""
-        if dx <= 0:
-            return False
-        max_slot = max(self.slot_xs)
-        # 벨트 정지 오차와 인지 오차 여유(5mm)를 더해 확인한다
-        shift = np.array([dx + 5.0, 0.0])
-        for b in todo:
-            if b.center[0] + dx > max_slot:
-                return False
-            if self._arm1_reaches_alone(b) and not self._arm1_reaches_alone(moved(b, shift)):
-                return False
-        return True
 
     def make_room(self, boxes: list[Box], todo: list[Box]) -> bool:
         """뒤쪽에 박스 하나 놓을 자리가 나도록 벨트를 움직인다. 줄 서지 않은 박스가 Arm 1이 닿는 곳을, 줄 선 박스가 스캔 지점을 넘지 않을 때만."""

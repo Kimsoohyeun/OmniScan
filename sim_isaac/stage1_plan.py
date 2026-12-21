@@ -8,7 +8,7 @@ import numpy as np
 
 import perception as perc
 from cell_logic import (FINGER_SPAN, FIXED_CLEAR, MAX_TILT, MOVING_CLEAR, PUSH_GAP, Box, Push, Tray,
-                        _blocked, _sep_axis_overlap, covered, grasps, grip_depth, pushes, rect)
+                        _blocked, _sep_axis_overlap, covered, grasps, grip_depth, moved, pushes, rect)
 from so101 import FIXED_GAP, GRIP_DEPTH, pusher_tcp, rot_z
 
 LINE_GAP = 20.0  # 늘어놓을 때 앞뒤 박스 사이 (벨트 방향)
@@ -18,6 +18,7 @@ YAW_OK = math.radians(12)  # 길이 방향이 벨트 방향에서 이만큼 안�
 Y_OK = 35.0  # 벨트 가운데에서 이만큼 안
 SLOT_MIN_X = -180.0  # Arm 1이 놓는 자리 중 가장 상류 (벨트 시작 -225에서 80mm 박스의 반 길이와 여유를 뺀 자리)
 BELT_END_CLEAR = 5.0  # 놓은 박스의 끝과 벨트 시작 사이
+BELT_MOVE_MARGIN = 5.0  # 벨트 정지 오차와 인지 오차 여유 (mm)
 PILE_MAX_TILT = math.radians(38.0)  # Stage 1에서 집을 것도 밀 것도 없을 때, 위층에 비스듬히 얹힌 박스를 집어 보는 최대 기운 각 (길이 축으로 기운 박스는 _span_along으로 가른다; seed 1, 15)
 LINE_PUSH_DISTANCES = (10.0, 20.0, 30.0, 45.0)  # 벨트 위 밀기 거리 후보. 트레이(cell_logic.PUSH_DISTANCES, 3~5cm)보다 짧은 것도 둔다
 PUSHER_FROM_FACE = (15.0, 31.0)  # Arm 1이 집으러 내려갈 때 푸셔 판이 박스 면에서 떨어진 범위 (arms.PUSHER_X, 판 두께 6, 내려갈 때 틈 6)
@@ -73,6 +74,27 @@ class Stage1Planning:
                     break
         self.plan_log("Stage 1", f"Arm 1이 벨트 가운데에 놓을 수 있는 박스 가운데 x: {min(xs):.0f}~{max(xs):.0f}mm", band=[min(xs), max(xs)])
         return xs
+
+    def _arm1_reaches_alone(self, b: Box) -> bool:
+        """이웃을 치웠을 때 Arm 1이 이 박스에 닿을 수 있는가 (벨트 이동 안전 확인용)."""
+        if b.tilt <= PILE_MAX_TILT:
+            return bool(self.arm1_grasps(b, [b], max_tilt=max(MAX_TILT, min(PILE_MAX_TILT, b.tilt + 0.02))))
+        upright = Box(b.id, b.product, np.array([b.center[0], b.center[1], self.z0 + b.dims[2] / 2]), rot_z(b.yaw), b.dims, "")
+        return bool(self.arm1_grasps(upright, [upright], max_tilt=MAX_TILT))
+
+    def _todo_safe_after_belt(self, todo: list[Box], dx: float) -> bool:
+        """벨트를 dx만큼 움직인 뒤에도 아직 줄 서지 않은(todo) 박스가 Arm 1이 닿는 범위를 벗어나지 않는가."""
+        if dx <= 0:
+            return False
+        max_slot = max(self.slot_xs)
+        guarded_dx = dx + BELT_MOVE_MARGIN
+        shift = np.array([guarded_dx, 0.0])
+        for b in todo:
+            if b.center[0] + guarded_dx > max_slot:
+                return False
+            if self._arm1_reaches_alone(b) and not self._arm1_reaches_alone(moved(b, shift)):
+                return False
+        return True
 
     def slot_min(self, half: float) -> float:
         """반 길이가 half인 박스를 놓을 수 있는 가장 상류 자리. 긴 박스는 벨트 시작 밖으로 나가지 않게 더 하류에 놓는다."""
