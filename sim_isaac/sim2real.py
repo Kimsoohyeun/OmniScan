@@ -211,8 +211,7 @@ def command(run: Path, cfg: dict, perception: str, weights: Path | None) -> list
     cmd = [sys.executable, str(HERE / "flow_line.py"), "--config", str(run / "workcell.yaml"),
            "--out", str(run / "flow"), "--no-movie", "--perception", perception]
     if cfg.get("equipment_profile") == "basic":
-        # 오프라인 재생(Replay)과 같은 밀기 규칙을 쓴다.
-        cmd.extend(["--stage1-only", "--push-lookahead", "0"])
+        cmd.append("--stage1-only")
     if perception != "gt":
         cmd.append("--save-rgbd")
     if weights:

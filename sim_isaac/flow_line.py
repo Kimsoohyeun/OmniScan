@@ -51,9 +51,36 @@ import time
 from dataclasses import replace
 from pathlib import Path
 
-_extra = argparse.ArgumentParser(description="Isaac Sim에서 일렬 배치의 Stage 1~3을 실행한다.")
-_extra.add_argument("--config", default="workcell_line.yaml", help="작업 셀 설정 (기본 workcell_line.yaml)")
-_extra.add_argument("--out", default="", help="결과 폴더 (비우면 설정 이름으로 정한다)")
+_pre = argparse.ArgumentParser(add_help=False)
+_pre.add_argument("--config", default="workcell_line.yaml")
+_pre.add_argument("--out", default="")
+_pre.add_argument("--perception", choices=("gt", "mask", "model"), default="gt")
+_pre.add_argument("--weights", default="")
+_pre_args, _ = _pre.parse_known_args()
+if "--config" not in sys.argv:  # flow를 불러오기 전에 정해야 결과 폴더가 out/flow_line이 된다
+    sys.argv += ["--config", "workcell_line.yaml"]
+if not _pre_args.out and _pre_args.perception != "gt":
+    _stem = Path(_pre_args.config).stem.removeprefix("workcell_")
+    sys.argv += ["--out", str(Path(__file__).resolve().parent / "out" / f"flow_{_stem}_{_pre_args.perception}")]
+
+import flow  # noqa: E402  (Isaac Sim을 띄운다)
+import cv2  # noqa: E402
+import numpy as np  # noqa: E402
+import perception as perc  # noqa: E402
+from lift_rgbd import check_lift, side_boxes  # noqa: E402
+from incline import input_area, resting_z  # noqa: E402
+from stage1_feedback import landed_on_belt, lifted_body  # noqa: E402
+from stage1_plan import DEFAULT_PUSH_LOOKAHEAD, Stage1Planning, Tracks, x_span, LINE_GAP, LINE_GAP_TIGHT, LINE_GAP_OK, YAW_OK, SLOT_MIN_X, PILE_MAX_TILT  # noqa: E402
+from arms import Unreachable, park_q  # noqa: E402
+from box_model import FACES, barcode_scale, ean13, matrix_to_wxyz  # noqa: E402
+from cell_logic import MAX_TILT, Box, Tray, _sep_axis_overlap, covered, face_frame, grasps, grip_depth, judge, moved, project, view_pose  # noqa: E402
+from config import load_config  # noqa: E402
+from flow import CLEAR_ABOVE, CLOSED, FIXED_GAP, MATCH_THRESHOLD, OPEN_GAP, decode, flatten_face, log, save  # noqa: E402
+from PIL import Image  # noqa: E402
+from so101 import GRIP_DEPTH, rot_z  # noqa: E402
+from surface_check import EDGE_PX, EDGE_PX_SIDE, MIN_AREA, damage_score  # noqa: E402
+
+_extra = argparse.ArgumentParser()
 _extra.add_argument("--only", help="Stage 1 없이 이 박스를 스캔 지점에 놓고 Arm 2 동작만 본다 (예: pile2)")
 _extra.add_argument("--no-movie", action="store_true", help="영상(GIF)을 찍지 않는다")
 _extra.add_argument("--perception", choices=("gt", "mask", "model"), default="gt",
@@ -68,36 +95,13 @@ _extra.add_argument("--stage1-only", action="store_true",
                     help="Stage 1이 끝나면 판정 단계로 가지 않고 끝낸다")
 _extra.add_argument("--baseline", action="store_true",
                     help="KPI 조건 (가) 개입 없음: Arm 1 쉬고, 스캔 지점 위 카메라로 벨트를 계속 돌리며 바코드 판독")
-_extra.add_argument("--push-lookahead", type=int, default=1,
-                    help="Stage 1에서 바로 집기가 늘어나는 밀기가 없을 때 몇 수 더 내다볼지 (기본 1: 준비 밀기까지 찾음, 0: 이전 밀기 규칙)")
+_extra.add_argument("--push-lookahead", type=int, default=DEFAULT_PUSH_LOOKAHEAD,
+                    help="Stage 1에서 바로 집기가 늘어나는 밀기가 없을 때 몇 수 더 내다볼지 (기본 %(default)d: 준비 밀기까지 찾음, 0: 이전 밀기 규칙)")
 _extra.add_argument("--grasp-clear", default="",
                     help="집기 때 박스 면에서 비어 있어야 할 폭 '고정,움직이는' mm (기본 20,30). 움직이는 쪽을 줄이면 그만큼 덜 벌리고 내려간다")
 _extra.add_argument("--push-model", default="",
                     help="Arm 1 밀기 후보에 순위를 매길 학습 모델 (push_learn.py train 결과). 규칙 검사를 통과한 후보 안에서만 고른다")
 extra, _ = _extra.parse_known_args()
-if "--config" not in sys.argv:  # flow를 불러오기 전에 정해야 결과 폴더가 out/flow_line이 된다
-    sys.argv += ["--config", "workcell_line.yaml"]
-if not extra.out and extra.perception != "gt":
-    _stem = Path(extra.config).stem.removeprefix("workcell_")
-    sys.argv += ["--out", str(Path(__file__).resolve().parent / "out" / f"flow_{_stem}_{extra.perception}")]
-
-import flow  # noqa: E402  (Isaac Sim을 띄운다)
-import cv2  # noqa: E402
-import numpy as np  # noqa: E402
-import perception as perc  # noqa: E402
-from lift_rgbd import check_lift, side_boxes  # noqa: E402
-from incline import input_area, resting_z  # noqa: E402
-from stage1_feedback import landed_on_belt, lifted_body  # noqa: E402
-from stage1_plan import Stage1Planning, Tracks, x_span, LINE_GAP, LINE_GAP_TIGHT, LINE_GAP_OK, YAW_OK, SLOT_MIN_X, PILE_MAX_TILT  # noqa: E402
-from arms import Unreachable, park_q  # noqa: E402
-from box_model import FACES, barcode_scale, ean13, matrix_to_wxyz  # noqa: E402
-from cell_logic import MAX_TILT, Box, Tray, _sep_axis_overlap, covered, face_frame, grasps, grip_depth, judge, moved, project, view_pose  # noqa: E402
-from config import load_config  # noqa: E402
-from flow import CLEAR_ABOVE, CLOSED, FIXED_GAP, MATCH_THRESHOLD, OPEN_GAP, decode, flatten_face, log, save  # noqa: E402
-from PIL import Image  # noqa: E402
-from so101 import GRIP_DEPTH, rot_z  # noqa: E402
-from surface_check import EDGE_PX, EDGE_PX_SIDE, MIN_AREA, damage_score  # noqa: E402
-
 args = flow.args
 BELT_CLEAR = 40.0  # 벨트 위 박스 위로 들고 지나갈 때의 여유. 15mm에서 턴테이블→스캔 지점 운반 중 벨트 위 박스를 건드리고 든 박스가 54도 돌았다
 EXIT_X = 185.0  # 판정이 끝난 박스가 여기를 지나면 벨트 끝에서 다음 공정으로 넘어간 것으로 본다
@@ -2135,7 +2139,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                             return "stuck"
                         continue
                     if not elevated:
-                        self.note_command(decision, boxes)
+                        self.note_command(decision, boxes, push=payload)
                     return "pushed"
                 if action == "stuck":
                     self.explain_stuck(boxes, todo)
@@ -2747,7 +2751,8 @@ class LineFlow(Stage1Planning, flow.Flow):
                 dx_mm={name: float(d[0]) for name, d in delta.items()},
                 dz_mm={name: float(d[2]) for name, d in delta.items()},
                 off_belt=sorted(set(names) - {b.id for b in self.cell.pile()}))
-        print(f"[시작] 벨트 위 더미 {len(self.cell.pile())}개", flush=True)
+        log("시작", f"벨트 위 더미 {len(self.cell.pile())}개, 준비 밀기 탐색 {self.push_lookahead}수",
+            push_lookahead=self.push_lookahead)
         if self.cfg.get("advance_for_room"):
             # 초기 안착이 끝난 물리 자세는 시험 확인용 기록으로만 남긴다.
             initial = {name: self.cell.box(name) for name in sorted(self.input_boxes)}

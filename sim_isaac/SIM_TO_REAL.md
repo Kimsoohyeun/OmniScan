@@ -56,7 +56,7 @@ python sim_isaac/sim2real.py basic --case pair --with-pusher --perception model 
 
 ### 상부 RGB-D 판단 재생
 
-SO-101의 URDF 경로를 `SO101_DIR`로 설정한다. `RUN`은 기본 구성의 `model` 실행 때 출력한 폴더다. 기본 구성은 오프라인 재생과 같은 밀기 규칙을 쓰도록 `--push-lookahead 0`으로 실행된다. 첫 재생 명령은 저장된 모델 마스크를 쓰며 Isaac과 GPU 없이 실행된다. 두 번째는 분할 모델을 다시 실행하므로 PyTorch와 학습 가중치가 필요하다.
+SO-101의 URDF 경로를 `SO101_DIR`로 설정한다. `RUN`은 기본 구성의 `model` 실행 때 출력한 폴더다. 기본 구성은 준비 밀기를 켠다. 재생은 `flow/log.jsonl`의 시작 이벤트에 기록된 `push_lookahead` 값을 사용하며, 값이 없는 예전 실행은 `0`으로 재생한다. 첫 재생 명령은 저장된 모델 마스크를 쓰며 Isaac과 GPU 없이 실행된다. 두 번째는 분할 모델을 다시 실행하므로 PyTorch와 학습 가중치가 필요하다.
 
 ```bash
 python sim_isaac/replay_rgbd.py "$RUN" --reverse --check
