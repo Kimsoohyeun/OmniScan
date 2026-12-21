@@ -65,7 +65,7 @@
 ## 다시 내는 방법
 
 ```bash
-python sim_isaac/trials.py run --seeds 100-119 --density mid --condition push --stage1-only
+python sim_isaac/trials.py run --seeds 100-119 --density mid --condition push --stage1-only --flow-arg=--push-lookahead --flow-arg=0
 python sim_isaac/trials.py report --seeds 100-119 --density mid --condition push --stage1-only
 python sim_isaac/trials.py run --seeds 100-119 --density mid --condition none
 ```

@@ -129,7 +129,7 @@ python sim_isaac/flow.py           # Stage 1~3 전체 흐름 (약 13분, 창 없
 python sim_isaac/flow_line.py      # 일렬 배치의 Stage 1~3 전체 흐름 (영상을 찍으면 약 30분, --no-movie면 약 20분, 창 없음). 결과는 sim_isaac/out/flow_line/, GIF는 gif/
 python sim_isaac/flow_line.py --only pile2 --no-movie   # 더미 없이 박스 하나를 스캔 지점에 놓고 Arm 2 동작만 (약 5~8분)
 python sim_isaac/surface_check.py  # 파손 검사 자체 시험 (numpy, OpenCV만 필요)
-python sim_isaac/trials.py run --seeds 0-19 --jobs 3   # 무작위 더미 20개 반복 (세 개씩 동시에 약 2시간 20분). 결과는 sim_isaac/out/trials/runs/<실행>/report.md
+python sim_isaac/trials.py run --seeds 0-19 --jobs 3 --flow-arg=--push-lookahead --flow-arg=0   # 무작위 더미 20개 반복 (세 개씩 동시에 약 2시간 20분). 결과는 sim_isaac/out/trials/runs/<실행>/report.md
 python sim_isaac/trials.py selftest-density            # KPI 실험용 밀집도 3단계 더미 생성 자체 시험 (numpy만 필요)
 python sim_isaac/trials.py run --density mid --condition direct --stage1-only --seeds 100-119 --jobs 2   # KPI 실험 (결과: out/kpi/mid_direct/runs/<실행>/)
 python sim_isaac/perception_data.py --samples 1500 --seed 1   # 분할 학습 데이터 (장면당 약 3초). 결과는 sim_isaac/out/perception/01/
@@ -144,6 +144,8 @@ python sim_isaac/box_motion_test.py --check --push --flip          # 약 9분
 python sim_isaac/portfolio.py candidates                           # out/ 안의 포트폴리오 저장 후보 목록 (Pillow, numpy만 필요)
 python sim_isaac/portfolio.py add <파일 또는 프레임 폴더> --name <이름> --caption "<설명>"   # 그림·GIF를 images/, gifs/에 저장하고 목록 갱신
 ```
+
+Arm 1은 바로 집기가 늘어나는 밀기가 없으면 기본값 `--push-lookahead 1`로 준비 밀기를 찾습니다. 이전 밀기 규칙은 `--push-lookahead 0`으로 선택합니다.
 
 Windows에서 `C:\isaacsim`에 설치한 경우 (레포 루트에서):
 
@@ -341,7 +343,7 @@ pile2는 받침을 옮기기 전에도 단독 시험에서는 넘어갔고 전�
 
 ### KPI 비교 실험 방법 (밀기의 효과와 개입 없음 기준선)
 
-밀집도 3단계와 조건 3가지를 조합해 `trials.py`와 `flow_line.py`로 시뮬레이션 KPI를 잴 수 있습니다. 옵션을 주지 않으면 기존 20배치와 같은 동작·폴더를 유지합니다.
+밀집도 3단계와 조건 3가지를 조합해 `trials.py`와 `flow_line.py`로 시뮬레이션 KPI를 잴 수 있습니다. `--density`를 생략하면 기존 무작위 더미 생성 규칙과 결과 폴더를 사용합니다.
 
 - **밀집도 (`--density low|mid|high`)**: 상품·바코드 면·파손·신상품 규칙은 기존 무작위 더미와 같고 박스 수와 놓는 자리만 바꿉니다(밀집도마다 별도 난수 시작값).
   - `low`: 1층 3개, 서로 30mm 넘게 떨어뜨림
@@ -350,7 +352,7 @@ pile2는 받침을 옮기기 전에도 단독 시험에서는 넘어갔고 전�
 - **조건 (`--condition none|direct|push`)**:
   - `none` (`flow_line.py --baseline`): Arm 1은 쉬고, Arm 2가 손목 카메라(5MP, 화각 66°)를 스캔 지점 위에 고정(닿지 않으면 같은 사양의 고정 카메라로 대체해 기록)한 채 벨트를 계속 돌리며 약 20mm 이동마다 촬영·디코딩합니다. "바코드 면 법선이 위로 30° 안 + 위에 다른 박스 없음" 비율도 함께 남깁니다.
   - `direct` (`flow_line.py --no-push --human-remove`): Stage 1에서 밀기와 푸셔 판 자리 확인을 끕니다. 집을 수 있는 박스가 없으면 이웃 박스를 무시한 집기 후보 중 이웃과 덜 겹치는 것부터 시도합니다.
-  - `push` (`flow_line.py --human-remove`): 기존 밀고 집기 흐름에 사람 개입 규칙을 켭니다.
+  - `push` (`flow_line.py --human-remove`): 밀고 집기 흐름에 사람 개입 규칙을 켭니다. 아래 예시는 기존 KPI의 밀기 조건을 맞추기 위해 준비 밀기를 끕니다.
 - **사람 개입 규칙 (`--human-remove`)**: 한 박스를 2번 집지 못했거나 Arm 1이 집지도 밀지도 못하면 멈추지 않고, 집기 실패가 가장 많은 박스(같으면 가장 상류 박스) 하나를 사람이 치운 것으로 처리(벨트 밖 이동, 떨어뜨림으로 세지 않음)하고 이어 갑니다.
 - **Stage 1만 실행 (`--stage1-only`)**: Stage 1이 끝나면 판정 단계로 가지 않고 끝냅니다(벨트 길이에 다 들어가지 않아 자리가 없을 때는 줄에 선 앞 박스를 하류 배출로 처리하고 계속 진행).
 - **결과 폴더와 지표**는 `sim_isaac/out/kpi/<density>_<condition>[_<perception>]/runs/<실행>/`에 보관합니다. `batch.json`이 있는 실행 폴더를 `python sim_isaac/trials.py report --batch 실행폴더`로 다시 집계합니다. 누락·손상된 seed를 제외하면 원인과 번호를 보고하고 종료 코드 1을 반환합니다. [실험 보관과 재생 절차](SIM_TO_REAL.md)를 참고하세요.
@@ -360,8 +362,8 @@ pile2는 받침을 옮기기 전에도 단독 시험에서는 넘어갔고 전�
 python sim_isaac/trials.py selftest-density
 python sim_isaac/trials.py run --density mid --condition none   --seeds 100-119 --jobs 2
 python sim_isaac/trials.py run --density mid --condition direct --stage1-only --seeds 100-119 --jobs 2
-python sim_isaac/trials.py run --density mid --condition push   --stage1-only --seeds 100-119 --jobs 2
-python sim_isaac/trials.py run --density mid --condition push   --seeds 100-119 --jobs 2
+python sim_isaac/trials.py run --density mid --condition push   --stage1-only --seeds 100-119 --jobs 2 --flow-arg=--push-lookahead --flow-arg=0
+python sim_isaac/trials.py run --density mid --condition push   --seeds 100-119 --jobs 2 --flow-arg=--push-lookahead --flow-arg=0
 ```
 
 ### 상부 RGB-D 인지: 박스 분할과 깊이 (`perception_data.py`, `seg_train.py`, `perception.py`)

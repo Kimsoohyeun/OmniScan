@@ -56,7 +56,7 @@ python sim_isaac/sim2real.py basic --case pair --with-pusher --perception model 
 
 ### 상부 RGB-D 판단 재생
 
-SO-101의 URDF 경로를 `SO101_DIR`로 설정한다. `RUN`은 기본 구성의 `model` 실행 때 출력한 폴더다. 첫 명령은 저장된 모델 마스크를 쓰며 Isaac과 GPU 없이 실행된다. 두 번째는 분할 모델을 다시 실행하므로 PyTorch와 학습 가중치가 필요하다.
+SO-101의 URDF 경로를 `SO101_DIR`로 설정한다. `RUN`은 기본 구성의 `model` 실행 때 출력한 폴더다. 기본 구성은 오프라인 재생과 같은 밀기 규칙을 쓰도록 `--push-lookahead 0`으로 실행된다. 첫 재생 명령은 저장된 모델 마스크를 쓰며 Isaac과 GPU 없이 실행된다. 두 번째는 분할 모델을 다시 실행하므로 PyTorch와 학습 가중치가 필요하다.
 
 ```bash
 python sim_isaac/replay_rgbd.py "$RUN" --reverse --check
@@ -70,11 +70,11 @@ python sim_isaac/replay_rgbd.py "$RUN" --weights sim_isaac/out/seg/model_v2.pt -
 ### 반복 실험 보관과 재집계
 
 ```bash
-python sim_isaac/trials.py run --density low --condition push --stage1-only --seeds 100 --jobs 1
+python sim_isaac/trials.py run --density low --condition push --stage1-only --seeds 100 --jobs 1 --flow-arg=--push-lookahead --flow-arg=0
 python sim_isaac/trials.py report --batch "$BATCH"
 ```
 
-첫 명령이 출력한 실험 폴더를 `BATCH`로 지정한다. 실행마다 `runs/` 아래에 새 폴더가 생긴다. `make`만 호출하면 `inputs/` 아래에 설정만 생성한다. `batch.json`에 seed와 설정 해시를 보관하며 각 실행의 종료 코드 및 산출물 해시를 `exit_XX.json`에 남긴다. 첫 보고서는 실행 폴더에, 재집계본은 `reports/` 아래에 쓴다. 기존 결과를 덮어쓰지 않는다.
+첫 명령은 기존 KPI의 밀기 조건을 맞춘다. 출력한 실험 폴더를 `BATCH`로 지정한다. 실행마다 `runs/` 아래에 새 폴더가 생긴다. `make`만 호출하면 `inputs/` 아래에 설정만 생성한다. `batch.json`에 seed와 설정 해시를 보관하며 각 실행의 종료 코드 및 산출물 해시를 `exit_XX.json`에 남긴다. 첫 보고서는 실행 폴더에, 재집계본은 `reports/` 아래에 쓴다. 기존 결과를 덮어쓰지 않는다.
 
 요청한 seed의 설정, 종료 상태, 요약, 로그와 조건을 대조한다. 누락되거나 일치하지 않는 실행은 사유를 표시하고 집계에서 제외하며 명령이 실패로 끝난다. 정상 실행 중 처리하지 못한 박스는 전체 처리율의 분모에 남긴다. 새 실행에서 벨트 밖으로 떨어진 박스는 놓기 완료에 세지 않는다. 과거 로그의 놓기 횟수는 당시 기록값이며 운반 도중의 낙하를 사후에 모두 분리할 수는 없다. 이전 폴더는 기존 `report --seeds ...`에 동일한 조건과 단계 옵션을 지정한다. 이전 실험에는 실행 당시의 해시와 종료 코드가 없다. Stage 1 전용 KPI의 자리 확보 배출은 하류 이동·대기 시간을 생략하므로 실물 처리량에 쓰지 않는다.
 
