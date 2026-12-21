@@ -11,15 +11,15 @@
 - 12-16에 **위 RGB-D 카메라로 박스를 찾아 Arm 1이 계획하게** 붙였습니다(#22). 같은 20개 더미에서 정답 분할 마스크 + 잡음 깊이는 **96/98**, 학습한 분할 모델 + 잡음 깊이는 **93/98** 입니다(같은 코드의 정답값은 96/98).
 - 턱 수정 뒤 트레이 배치(`flow.py`)가 박스 2개를 남기고 멈추던 문제를 찾아 고쳤습니다(#29). 벽에 붙은 박스를 벽 위로 밀어 꺼냅니다.
 
-![박스가 기대한 곳으로 간 비율](04_success_rate.png)
+![박스가 기대한 곳으로 간 비율](figures/04_success_rate.png)
 
 ## 셀 구성
 
-![셀 전체](01_cell_overview.png)
+![셀 전체](figures/01_cell_overview.png)
 
 노란 팔이 Arm 1(더미 쪽), 주황 팔이 Arm 2(스캔 쪽)입니다. 두 팔 사이의 회색 판이 턴테이블, 벨트 앞쪽의 흰 판이 12° 경사 뒤집기 받침, 오른쪽 아래의 은색 상자가 검사 카메라 받침입니다.
 
-![Arm 1이 한 줄로 늘어놓은 뒤 위에서 본 모습](02_lined_up_top.png)
+![Arm 1이 한 줄로 늘어놓은 뒤 위에서 본 모습](figures/02_lined_up_top.png)
 
 | 자리 | 하는 일 |
 | --- | --- |
@@ -29,7 +29,7 @@
 | 턴테이블 (두 팔 사이) | 신상품을 12방향으로 찍어 등록 사진과 학습 데이터를 만듦 |
 | 격리 트레이 3개 | 신상품, 물건 파손, 바코드 훼손·판단 보류 |
 
-카메라는 5대입니다. 위(RGB-D), 벨트 앞쪽 보조, Arm 2 손목, 턴테이블, 검사 카메라입니다. 자세한 위치와 해상도는 [sim_isaac/README.md](../../../../sim_isaac/README.md)의 "카메라 5대"에 있습니다.
+카메라는 5대입니다. 위(RGB-D), 벨트 앞쪽 보조, Arm 2 손목, 턴테이블, 검사 카메라입니다. 자세한 위치와 해상도는 [sim_isaac/README.md](../README.md)의 "카메라 5대"에 있습니다.
 
 ## 박스 하나가 지나는 길
 
@@ -51,7 +51,7 @@ flowchart LR
 
 파손 검사는 면을 펴서 같은 상품의 등록 사진과 자리별로 비교합니다. 아래는 검사 카메라로 본 끝면에서 얼룩을 찾은 예입니다. 빨간 곳이 등록 사진과 다른 자리입니다(이 면은 32.4%).
 
-![검사 카메라로 찾은 얼룩](03_damage_check.png)
+![검사 카메라로 찾은 얼룩](figures/03_damage_check.png)
 
 ## 지금까지 한 일
 
@@ -96,7 +96,7 @@ SO-101 URDF의 움직이는 턱은 메시가 링크 원점에서 18.9mm 옮겨�
 
 seed 10과 18에서 바코드 면에 있는 얼룩 파손을 찾지 못했습니다. 감지기 문제가 아니라 **시험 박스를 그리는 방식** 때문입니다. 지금은 얼룩을 먼저 그리고 그 위에 바코드 라벨을 붙입니다. 40×25mm처럼 작은 면은 라벨이 면 대부분을 덮어서 얼룩 대부분이 가려집니다. 카메라를 거치지 않고 원본 그림끼리 비교해도 바뀐 자리가 면의 0.4~0.5%라 파손 기준(1%)에 못 미칩니다.
 
-![작은 바코드 면에서 얼룩이 라벨에 가려지는 모습](05_wet_stain_hidden.png)
+![작은 바코드 면에서 얼룩이 라벨에 가려지는 모습](figures/05_wet_stain_hidden.png)
 
 2026-12-15에 A안으로 정했습니다. 시험 박스가 바뀌므로 얼룩 박스의 기대값 일부가 물건 파손에서 바코드 훼손으로 바뀔 수 있습니다.
 
@@ -115,7 +115,7 @@ seed 10과 18에서 바코드 면에 있는 얼룩 파손을 찾지 못했습니
 1. **분할**: 위 카메라 색 영상에서 박스마다 영역(마스크)을 나눕니다. Mask R-CNN(COCO 사전 학습, BSD 라이선스)을 렌더 영상 1,532장으로 "박스" 한 클래스로 미세 조정했습니다. YOLO 분할은 AGPL이라 쓰지 않았습니다.
 2. **깊이 계산**: 마스크 안의 깊이로 윗면의 가운데, 방향, 가로세로, 높이를 재고, 박스 종류 표와 맞춰 종류와 층(1층/2층)을 정합니다. 깊이에는 Astra S 비슷한 잡음을 얹었습니다.
 
-![위 RGB-D 인지: 2층 더미](07_rgbd_pile.jpg)
+![위 RGB-D 인지: 2층 더미](figures/07_rgbd_pile.jpg)
 
 색 칠한 곳이 모델이 나눈 박스, 사각형과 글자가 깊이로 잰 윗면·종류·층, 초록 선이 정답입니다.
 
@@ -130,7 +130,7 @@ seed 10과 18에서 바코드 면에 있는 얼룩 파손을 찾지 못했습니
 | Arm 1이 계획에 쓴 박스의 위치 오차 (중앙값 / 95%) | - | 1.1 / 1.6mm | 0.9 / 1.4mm |
 | 계획에 쓴 박스의 종류 / 층 맞음 | - | 100% / 97% | 96% / 94% |
 
-![세 모드 비교](06_rgbd_modes.png)
+![세 모드 비교](figures/06_rgbd_modes.png)
 
 - 이 20배치는 얼룩 A안(#28)을 합치기 전 코드라서, 세 가지 모두 seed 10, 18의 얼룩 박스 2개를 놓칩니다.
 - `model`에서 더 놓친 3개는 모두 seed 8입니다. 큰 인지 오차가 아니라 **작은 차이가 물리 결과를 거쳐 커진 경우**입니다. 같은 박스를 똑같이 20mm 밀었는데 시작 위치가 1mm쯤 달라 실제로 움직인 거리가 44mm와 38mm로 갈렸고, 그 때문에 다음 박스를 12mm 어긋나게 놓은 뒤 남은 두 박스를 집지도 밀지도 못해 사람을 불렀습니다. 밀고 나서 다시 찍어 계획을 고치는 단계가 없다는 뜻이고, 아직 고치지 않았습니다.
@@ -157,13 +157,13 @@ seed 10과 18에서 바코드 면에 있는 얼룩 파손을 찾지 못했습니
 
 | 높은 밀집도 2100, 시작 | 이송·재촬영 | 뒤 작업대 + 이송 |
 | --- | --- | --- |
-| 상부 카메라 | ![벨트에 박스 7개를 쌓은 시작 장면](feeding_experiment/high-2100-advance-start_top.png) | ![뒤 작업대에 박스 7개를 쌓은 시작 장면](feeding_experiment/high-2100-staging-start_top.png) |
+| 상부 카메라 | ![벨트에 박스 7개를 쌓은 시작 장면](experiments/feeding_experiment/high-2100-advance-start_top.png) | ![뒤 작업대에 박스 7개를 쌓은 시작 장면](experiments/feeding_experiment/high-2100-staging-start_top.png) |
 
 높은 밀집도 2100번은 바닥 5개 위에 2층 박스 2개를 올린 배치입니다. 사진에서 보이는 비스듬함은 위에서 본 회전입니다. 3층과 옆으로 기댄 초기 배치는 이 비교 범위에서 빠져 있습니다.
 
 | 중간 밀집도 2100, 종료 | 이송·재촬영 | 뒤 작업대 + 이송 |
 | --- | --- | --- |
-| 상부 카메라 | ![기본 팔 위치에서 다섯 상자를 정렬한 장면](feeding_experiment/mid-2100-advance-lined_up_top.png) | ![뒤 작업대에서 옮긴 다섯 상자를 정렬한 장면](feeding_experiment/mid-2100-staging-lined_up_top.png) |
+| 상부 카메라 | ![기본 팔 위치에서 다섯 상자를 정렬한 장면](experiments/feeding_experiment/mid-2100-advance-lined_up_top.png) | ![뒤 작업대에서 옮긴 다섯 상자를 정렬한 장면](experiments/feeding_experiment/mid-2100-staging-lined_up_top.png) |
 
 중간 밀집도는 두 안 모두 전부 정렬했습니다. 이송·재촬영은 벨트 이동 4회, 뒤 작업대는 9회였습니다. 높은 밀집도는 작업대에서 더 많이 정렬했으나, 두 안 모두 남은 상자의 집기·밀기 후보가 없어 멈췄습니다. 새 실행 6회 모두 낙하 0건이며 RGB-D 판단 재생이 일치했습니다.
 
@@ -175,9 +175,9 @@ seed 10과 18에서 바코드 면에 있는 얼룩 파손을 찾지 못했습니
 
 | 고정 배치의 시작 | 이송·재촬영 종료 | 뒤 작업대 + 이송 종료 |
 | --- | --- | --- |
-| **3단** ![3단 시작 옆모습](stack_experiment/stack-three-start.png) | **0/3** ![3단 이송 안 종료](stack_experiment/stack-three-advance-end.png) | **1/3** ![3단 작업대 안 종료](stack_experiment/stack-three-staging-end.png) |
-| **25° 기댄 2단** ![25도 기댄 상자의 시작 옆모습](stack_experiment/stack-leaning-start.png) | **2/2** ![기댄 2단 이송 안 종료](stack_experiment/stack-leaning-advance-end.png) | **2/2** ![기댄 2단 작업대 안 종료](stack_experiment/stack-leaning-staging-end.png) |
-| **작은 상자 위 큰 상자** ![작은 받침 위 큰 상자의 시작 옆모습](stack_experiment/stack-overhang-start.png) | **0/2** ![작은 받침 배치 이송 안 종료](stack_experiment/stack-overhang-advance-end.png) | **1/2** ![작은 받침 배치 작업대 안 종료](stack_experiment/stack-overhang-staging-end.png) |
+| **3단** ![3단 시작 옆모습](experiments/stack_experiment/stack-three-start.png) | **0/3** ![3단 이송 안 종료](experiments/stack_experiment/stack-three-advance-end.png) | **1/3** ![3단 작업대 안 종료](experiments/stack_experiment/stack-three-staging-end.png) |
+| **25° 기댄 2단** ![25도 기댄 상자의 시작 옆모습](experiments/stack_experiment/stack-leaning-start.png) | **2/2** ![기댄 2단 이송 안 종료](experiments/stack_experiment/stack-leaning-advance-end.png) | **2/2** ![기댄 2단 작업대 안 종료](experiments/stack_experiment/stack-leaning-staging-end.png) |
+| **작은 상자 위 큰 상자** ![작은 받침 위 큰 상자의 시작 옆모습](experiments/stack_experiment/stack-overhang-start.png) | **0/2** ![작은 받침 배치 이송 안 종료](experiments/stack_experiment/stack-overhang-advance-end.png) | **1/2** ![작은 받침 배치 작업대 안 종료](experiments/stack_experiment/stack-overhang-staging-end.png) |
 
 기댄 2단은 두 안에서 모두 정렬됐습니다. 작업대 안은 기울어진 윗상자를 직접 집었습니다. 3단에서는 팔 도달 한계와 이중 집기가, 작은 받침 배치에서는 가려진 하부 상자로 인한 완료 오판이 드러났습니다. 새 실행 6회 모두 낙하 0건, RGB-D 판단 재생 일치였습니다. [고정 입력·실패 로그·다음 수정안](결정_기록.md#2026-12-18-고정-적층-3종-시험)
 
@@ -195,13 +195,13 @@ seed 10과 18에서 바코드 면에 있는 얼룩 파손을 찾지 못했습니
 
 | 작은 받침을 확인한 측면 영상 | 이송 안 정렬 종료 | 작업대 안 정렬 종료 |
 | --- | --- | --- |
-| ![첫 측면 영상](stack_guard/overhang-side.png) | ![두 상자의 최종 정렬](stack_guard/overhang-end.png) | ![작업대에서 벨트로 옮긴 두 상자](stack_guard/overhang-staging-end.png) |
+| ![첫 측면 영상](experiments/stack_guard/overhang-side.png) | ![두 상자의 최종 정렬](experiments/stack_guard/overhang-end.png) | ![작업대에서 벨트로 옮긴 두 상자](experiments/stack_guard/overhang-staging-end.png) |
 
 측면 관측과 이중 들림 감지를 함께 켠 6회에 낙하가 없었고, RGB-D 재생 판단은 6회 모두 일치했습니다. 이중 들림 감지만 켠 별도 3단 작업대 시험에서는 대상 상자와 위 상자가 각각 29.27mm, 29.2mm 들렸습니다. 수평 운반 전에 제자리에 내려놓았고, 벨트에 옮긴 상자와 낙하는 모두 0건이었습니다. 이 감지는 시뮬레이션 상자의 실제 높이를 사용하므로 실물에서는 들림 상태를 측정할 방법이 필요합니다. [판정 근거와 재현 방법](결정_기록.md#2026-12-18-측면-rgb-d와-이중-들림-중단)
 
 | 두 상자가 같이 들린 모습 | 제자리에 내린 뒤 |
 | --- | --- |
-| ![수평 운반 전 두 상자가 같이 들림](stack_guard/double_lift_before.png) | ![하강과 그리퍼 해제 뒤 작업대](stack_guard/double_lift_after.png) |
+| ![수평 운반 전 두 상자가 같이 들림](experiments/stack_guard/double_lift_before.png) | ![하강과 그리퍼 해제 뒤 작업대](experiments/stack_guard/double_lift_after.png) |
 
 ### 3단 맨 위 상자 접근과 분할 합쳐짐
 
@@ -213,7 +213,7 @@ seed 10과 18에서 바코드 면에 있는 얼룩 파손을 찾지 못했습니
 
 3단 맨 위 상자를 옮긴 뒤, 상부 깊이에서 중간 상자의 위치를 추정해 Arm 1 푸셔로 밀어봤습니다. 진행 방향으로 85mm를 명령한 시험에서는 두 상자가 쌓인 채 함께 움직였습니다. 이후 로봇이 다시 촬영해 두 상자를 차례로 집어 **3/3 정렬·낙하 0건**으로 끝났습니다. 폭 방향으로 45mm를 명령한 시험에서는 윗상자가 벨트 밖으로 떨어졌습니다.
 
-![진행 방향 밀기 전·중·후와 다시 집어 세 상자를 정렬한 장면](stack_guard/three-tier-pusher-downstream.png)
+![진행 방향 밀기 전·중·후와 다시 집어 세 상자를 정렬한 장면](experiments/stack_guard/three-tier-pusher-downstream.png)
 
 푸셔 동작에서 바로 두 상자를 각각 벨트에 안착시킨 경우는 없었습니다. 시험은 별도 스크립트에서 수행했습니다. [폭 방향 낙하 사진과 조건별 결과](결정_기록.md#2026-12-18-남은-두-상자의-푸셔-시험)
 
@@ -221,7 +221,7 @@ seed 10과 18에서 바코드 면에 있는 얼룩 파손을 찾지 못했습니
 
 기본 model 구성에 `--stack-recovery`를 추가했습니다. 하류에 정렬된 상자가 있고 남은 적층의 윗상자에 안전하게 닿을 수 있는 경우, 한 번 밀고 다시 촬영해 집기를 판단합니다. 본코드 Isaac 시험에서 맨 위 상자 집기 → 하류 밀기 1회 → 남은 두 상자 개별 집기로 **3/3 정렬, 낙하·이중 들림 0건**을 확인했습니다. [설정과 재현 명령](결정_기록.md#2026-12-18-본코드-하류-밀기와-재촬영)
 
-![본코드로 실행한 밀기와 최종 정렬](stack_guard/three-tier-pusher-integrated.png)
+![본코드로 실행한 밀기와 최종 정렬](experiments/stack_guard/three-tier-pusher-integrated.png)
 
 ### main 기준 자리 부족 재시험
 
@@ -229,8 +229,8 @@ seed 10과 18에서 바코드 면에 있는 얼룩 파손을 찾지 못했습니
 
 ## 장비 제안 (시뮬레이션에 넣은 것)
 
-실물 제작에 필요한 보유 장비, 구매 확인 항목, 출력 부품은 [실물 장비 준비목록](실물_장비_준비목록.md)에 정리했습니다.
-상부 카메라만 쓰는 기준 배치와 측면 깊이 시험 설정은 [실측 설정 및 들림 검증](../../../../sim_isaac/SIM_TO_REAL.md#실물-기준-배치와-적층-시험-설정)에 있습니다.
+실물 제작에 필요한 보유 장비, 구매 확인 항목, 출력 부품은 [실물 장비 준비목록](실물/실물_장비_준비목록.md)에 정리했습니다.
+상부 카메라만 쓰는 기준 배치와 측면 깊이 시험 설정은 [실측 설정 및 들림 검증](../SIM_TO_REAL.md#실물-기준-배치와-적층-시험-설정)에 있습니다.
 
 | 부품 | 역할 |
 | --- | --- |
@@ -249,7 +249,7 @@ seed 10과 18에서 바코드 면에 있는 얼룩 파손을 찾지 못했습니
 
 ## 직접 돌려 보기
 
-Isaac Sim 6.2 환경에서 레포 루트 기준입니다. SO-101 모델 준비는 [sim_isaac/README.md](../../../../sim_isaac/README.md)의 "실행"을 보세요.
+Isaac Sim 6.2 환경에서 레포 루트 기준입니다. SO-101 모델 준비는 [sim_isaac/README.md](../README.md)의 "실행"을 보세요.
 
 ```bash
 python sim_isaac/flow_line.py --no-movie                 # 기본 더미 한 번 (약 20분)
@@ -261,9 +261,9 @@ python sim_isaac/trials.py run --seeds 0-19 --jobs 3 --perception model   # 위 
 
 ## 더 볼 문서
 
-- [sim_isaac/README.md](../../../../sim_isaac/README.md): 배치 치수, 카메라, 박스 종류, 실행 방법, 결과 전체
+- [sim_isaac/README.md](../README.md): 배치 치수, 카메라, 박스 종류, 실행 방법, 결과 전체
 - [KPI 실험 설계](KPI_실험_설계.md): 밀기의 효과와 개입 없음 기준선을 재는 계획
 - [KPI 실험 결과](KPI_실험_결과.md): 붙은 더미에서 밀고 집으면 집기 성공 36% → 100%, 개입 없음 1차 판독 약 24% (시뮬레이션, Stage 1)
-- [프로젝트 계획서](../../../프로젝트_계획서.md): 처리 분기와 지표
-- [수정 계획서 v2.1](../수정계획서_v2.md)
+- [프로젝트 계획서](../../docs/프로젝트_계획서.md): 처리 분기와 지표
+- [수정 계획서 v2.1](수정계획서_v2.md)
 - [향후 과제: 무작위 더미와 학습](향후_과제_무작위_더미와_학습.md): 밀착·다층 더미를 못 푸는 까닭과 흡착 도구, 학습한 집기 점수, 강화학습으로 이어 갈 방향

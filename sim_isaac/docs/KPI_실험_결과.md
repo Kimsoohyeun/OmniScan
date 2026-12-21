@@ -4,7 +4,7 @@
 
 **모두 Isaac Sim 시뮬레이션 결과입니다. 실제 장비 결과가 아닙니다.**
 
-![밀고 집기와 바로 집기 비교](08_kpi_push_vs_direct.png)
+![밀고 집기와 바로 집기 비교](figures/08_kpi_push_vs_direct.png)
 
 ## 실행 조건
 
