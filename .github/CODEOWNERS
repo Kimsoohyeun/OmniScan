@@ -1,10 +1,11 @@
 # 공용 파일을 바꾸는 PR이 열리면 아래 사람에게 리뷰 요청이 자동으로 갑니다.
 # (PR을 연 본인은 제외됩니다. 승인이 없어도 머지는 막히지 않습니다.)
 # 코드 폴더는 각자 정해서 쓰므로 여기에 적지 않습니다. 팀원이 늘면 아이디를 추가합니다.
+# 2026-12-21 레포 이전 뒤 한 사람이 이어 가므로 떠난 팀원 아이디는 뺐습니다.
 
-/CLAUDE.md                          @jangjunseo05 @Kimsoohyeun
-/CONTRIBUTING.md                    @jangjunseo05 @Kimsoohyeun
-/.github/                           @jangjunseo05 @Kimsoohyeun
-/.githooks/                         @jangjunseo05 @Kimsoohyeun
-/sim/omniscan_sim/interfaces.py     @jangjunseo05 @Kimsoohyeun
-/sim/configs/default.yaml           @jangjunseo05 @Kimsoohyeun
+/CLAUDE.md                          @Kimsoohyeun
+/CONTRIBUTING.md                    @Kimsoohyeun
+/.github/                           @Kimsoohyeun
+/.githooks/                         @Kimsoohyeun
+/sim/omniscan_sim/interfaces.py     @Kimsoohyeun
+/sim/configs/default.yaml           @Kimsoohyeun
