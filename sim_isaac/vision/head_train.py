@@ -15,8 +15,8 @@ import numpy as np
 from .dataset import DEFAULT_ROOT, TrialSplit, load_dataset, split_trials
 from .deploy import (INPUT_NAME, MAX_ABS_DIFF, ONNX_FILENAME, OUTPUT_NAME, PROBE_FILENAME,
                      sha256_file)
-from .extractors import (Embeddings, ResNet18HsvExtractor, embed, load_cache, sample_metadata,
-                         save_cache)
+from .extractors import (BACKBONE_NAMES, DEFAULT_BACKBONE, Embeddings, create_extractor,
+                         embed, get_extractor_class, load_cache, sample_metadata, save_cache)
 
 
 def _fit(torch, head, vectors, labels, classes, seed):
@@ -172,7 +172,8 @@ def train_and_export(split: TrialSplit, embeddings: Embeddings, output: Path, *,
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
-    parser.add_argument("--cache", type=Path, help="PR1 NPZ 경로. 파일이 없으면 생성")
+    parser.add_argument("--backbone", choices=BACKBONE_NAMES, default=DEFAULT_BACKBONE)
+    parser.add_argument("--cache", type=Path, help="선택한 백본의 NPZ 경로. 파일이 없으면 생성")
     parser.add_argument("--output", type=Path, required=True, help="v1·v2 묶음을 만들 새 경로")
     parser.add_argument("--new-label", action="append", help="추가할 code: 라벨. 생략하면 전부, 반복 지정 가능")
     parser.add_argument("--seed", type=int, default=42)
@@ -190,9 +191,9 @@ def main():
     try:
         split = split_trials(load_dataset(args.root), seed=args.seed, eval_fraction=args.eval_fraction)
         if args.cache and args.cache.is_file():
-            embeddings = load_cache(args.cache, ResNet18HsvExtractor)
+            embeddings = load_cache(args.cache, get_extractor_class(args.backbone))
         else:
-            embeddings = embed(split.train + split.evaluation, ResNet18HsvExtractor())
+            embeddings = embed(split.train + split.evaluation, create_extractor(args.backbone))
             if args.cache:
                 save_cache(args.cache, embeddings)
         manifests = train_and_export(split, embeddings, args.output, new_labels=args.new_label,

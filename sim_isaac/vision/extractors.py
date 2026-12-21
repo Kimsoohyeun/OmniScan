@@ -27,49 +27,160 @@ class FeatureExtractor(Protocol):
         ...
 
 
-class ResNet18HsvExtractor:
-    """flow.Features와 동일한 ResNet18 512차원 및 HSV 192차원."""
+DEFAULT_BACKBONE = "resnet18-hsv"
+_IMAGE_SIZE = 224
+_CROP_SPEC = (
+    "inclusive bbox;empty mask=full;background=128;RGB224x224 INTER_AREA;"
+    "mean=.485,.456,.406;std=.229,.224,.225"
+)
+_HSV_SPEC = (
+    "masked HSV on original crop 12x4x4 [0,180)x[0,256)x[0,256);sqrt L1;"
+    "L2 each;concat deep then HSV;scale 1/sqrt(2)"
+)
 
-    name = "resnet18-hsv"
-    dim = 512 + 192
-    _spec = (
-        "v1;ResNet18 IMAGENET1K_V1 resnet18-f37072fd.pth;inclusive bbox;empty mask=full;"
-        "background=128;RGB224x224 INTER_AREA;mean=.485,.456,.406;std=.229,.224,.225;"
-        "masked HSV on original crop 12x4x4 [0,180)x[0,256)x[0,256);sqrt L1;"
-        "L2 each;concat deep then HSV;scale 1/sqrt(2)"
-    )
-    spec_hash = hashlib.sha256(_spec.encode("ascii")).hexdigest()
 
+def _masked_crop(rgb: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    ys, xs = np.nonzero(mask)
+    if not len(xs):
+        mask = np.ones(rgb.shape[:2], bool)
+        ys, xs = np.nonzero(mask)
+    rows = slice(ys.min(), ys.max() + 1)
+    cols = slice(xs.min(), xs.max() + 1)
+    box = rgb[rows, cols].copy()
+    inside = mask[rows, cols]
+    box[~inside] = 128
+    return box, inside
+
+
+def _with_hsv(deep: np.ndarray, box: np.ndarray, inside: np.ndarray) -> np.ndarray:
+    hsv = cv2.cvtColor(box, cv2.COLOR_RGB2HSV)
+    color = cv2.calcHist([hsv], [0, 1, 2], inside.astype(np.uint8),
+                         [12, 4, 4], [0, 180, 0, 256, 0, 256]).ravel()
+    color = np.sqrt(color / max(1.0, color.sum()))
+    return np.concatenate([deep, color / max(1e-9, np.linalg.norm(color))]) / math.sqrt(2)
+
+
+class _ImageExtractor:
     def __init__(self) -> None:
         import torch
-        from torchvision.models import ResNet18_Weights, resnet18
 
         self.torch = torch
-        self.model = resnet18(weights=ResNet18_Weights.IMAGENET1K_V1).eval()
-        self.model.fc = torch.nn.Identity()
         self.mean = torch.tensor([0.485, 0.456, 0.406]).view(3, 1, 1)
         self.std = torch.tensor([0.229, 0.224, 0.225]).view(3, 1, 1)
 
+    def _tensor(self, box: np.ndarray):
+        im = cv2.resize(box, (_IMAGE_SIZE, _IMAGE_SIZE), interpolation=cv2.INTER_AREA)
+        return (self.torch.from_numpy(im).permute(2, 0, 1).float() / 255 - self.mean) / self.std
+
     def extract(self, rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
-        ys, xs = np.nonzero(mask)
-        if not len(xs):
-            mask = np.ones(rgb.shape[:2], bool)
-            ys, xs = np.nonzero(mask)
-        rows = slice(ys.min(), ys.max() + 1)
-        cols = slice(xs.min(), xs.max() + 1)
-        box = rgb[rows, cols].copy()
-        inside = mask[rows, cols]
-        box[~inside] = 128
-        im = cv2.resize(box, (224, 224), interpolation=cv2.INTER_AREA)
-        x = (self.torch.from_numpy(im).permute(2, 0, 1).float() / 255 - self.mean) / self.std
+        box, _ = _masked_crop(rgb, mask)
+        return self._deep(box)
+
+
+class _HsvMixin:
+    def extract(self, rgb: np.ndarray, mask: np.ndarray) -> np.ndarray:
+        box, inside = _masked_crop(rgb, mask)
+        return _with_hsv(self._deep(box), box, inside)
+
+
+class ResNet18Extractor(_ImageExtractor):
+    """ResNet18의 512차원 특징을 L2 정규화한다."""
+
+    name = "resnet18"
+    dim = 512
+    _weights_spec = "ResNet18 IMAGENET1K_V1 resnet18-f37072fd.pth"
+    _spec = f"v1;{_weights_spec};{_CROP_SPEC};L2"
+    spec_hash = hashlib.sha256(_spec.encode("ascii")).hexdigest()
+
+    def __init__(self) -> None:
+        from torchvision.models import ResNet18_Weights, resnet18
+
+        super().__init__()
+        self.model = resnet18(weights=ResNet18_Weights.IMAGENET1K_V1).eval()
+        self.model.fc = self.torch.nn.Identity()
+
+    def _deep(self, box: np.ndarray) -> np.ndarray:
         with self.torch.no_grad():
-            deep = self.model(x[None])[0].numpy()
-        hsv = cv2.cvtColor(box, cv2.COLOR_RGB2HSV)
-        color = cv2.calcHist([hsv], [0, 1, 2], inside.astype(np.uint8),
-                             [12, 4, 4], [0, 180, 0, 256, 0, 256]).ravel()
-        color = np.sqrt(color / max(1.0, color.sum()))
-        return np.concatenate([deep / np.linalg.norm(deep),
-                               color / max(1e-9, np.linalg.norm(color))]) / math.sqrt(2)
+            deep = self.model(self._tensor(box)[None])[0].numpy()
+        return deep / np.linalg.norm(deep)
+
+
+class ResNet18HsvExtractor(_HsvMixin, ResNet18Extractor):
+    """flow.Features와 동일한 ResNet18 512차원 및 HSV 192차원."""
+
+    name = DEFAULT_BACKBONE
+    dim = 512 + 192
+    # PR1·PR2 캐시와 배포 manifest의 해시를 유지한다.
+    _spec = f"v1;{ResNet18Extractor._weights_spec};{_CROP_SPEC};{_HSV_SPEC}"
+    spec_hash = hashlib.sha256(_spec.encode("ascii")).hexdigest()
+
+
+class DinoV2SmallExtractor(_ImageExtractor):
+    """DINOv2-small의 마지막 CLS 토큰을 L2 정규화한다."""
+
+    name = "dinov2-small"
+    dim = 384
+    model_id = "facebook/dinov2-small"
+    revision = "ed25f3a31f01632728cabb09d1542f84ab7b0056"
+    _spec = f"v1;{model_id}@{revision};{_CROP_SPEC};last_hidden_state CLS;L2"
+    spec_hash = hashlib.sha256(_spec.encode("ascii")).hexdigest()
+
+    def __init__(self, *, local_files_only: bool = False) -> None:
+        from transformers import AutoModel
+
+        super().__init__()
+        torch = self.torch
+        backbone = AutoModel.from_pretrained(
+            self.model_id, revision=self.revision, use_safetensors=True,
+            attn_implementation="eager", local_files_only=local_files_only,
+        ).eval()
+
+        class ClsFeatures(torch.nn.Module):
+            def __init__(self, model):
+                super().__init__()
+                self.backbone = model
+
+            def forward(self, pixel_values):
+                tokens = self.backbone(pixel_values=pixel_values).last_hidden_state
+                return torch.nn.functional.normalize(tokens[:, 0], dim=1)
+
+        self.model = ClsFeatures(backbone).eval()
+
+    def prepare(self, rgb: np.ndarray, mask: np.ndarray):
+        """ONNX 입력과 같은 정규화된 CHW 텐서를 만든다."""
+        box, _ = _masked_crop(rgb, mask)
+        return self._tensor(box)
+
+    def _deep(self, box: np.ndarray) -> np.ndarray:
+        with self.torch.no_grad():
+            return self.model(self._tensor(box)[None])[0].numpy()
+
+
+class DinoV2SmallHsvExtractor(_HsvMixin, DinoV2SmallExtractor):
+    """DINOv2 CLS 384차원에 HSV 192차원을 결합한다."""
+
+    name = "dinov2-small-hsv"
+    dim = 384 + 192
+    _spec = f"{DinoV2SmallExtractor._spec};{_HSV_SPEC}"
+    spec_hash = hashlib.sha256(_spec.encode("ascii")).hexdigest()
+
+
+_EXTRACTORS = {
+    cls.name: cls
+    for cls in (ResNet18HsvExtractor, ResNet18Extractor, DinoV2SmallExtractor, DinoV2SmallHsvExtractor)
+}
+BACKBONE_NAMES = tuple(_EXTRACTORS)
+
+
+def get_extractor_class(name: str) -> type[FeatureExtractor]:
+    try:
+        return _EXTRACTORS[name]
+    except KeyError:
+        raise ValueError(f"지원하지 않는 백본입니다. {name}") from None
+
+
+def create_extractor(name: str) -> FeatureExtractor:
+    return get_extractor_class(name)()
 
 
 @dataclass(frozen=True)
