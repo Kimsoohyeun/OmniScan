@@ -27,6 +27,7 @@ PUSH_FINGER_HALF_W = 10.0  # 푸셔 뒤쪽 손가락·턱 반폭 (실측 ±8.7mm
 PUSH_ROOT_BACK = (35.0, 63.0)  # 밀 때 움직이는 턱 뿌리가 차지하는 범위 (실측 36.6~62.3mm, z0+37.8mm 이상)
 PUSH_ROOT_HALF_W = 24.0  # 움직이는 턱 뿌리 반폭 (실측 ±23.2mm)
 SHALLOW_DEPTHS = (14.0, 12.0)  # 기본 깊이(22mm)로 이웃의 낮은 박스에 막힐 때 쓰는 얕은 잡기 깊이 (seed 15)
+DEFAULT_PUSH_LOOKAHEAD = 1  # 바로 집기가 늘지 않을 때 내다볼 밀기 수 (--push-lookahead)
 PREP_PUSH_MAX = 4  # 한 실행에서 준비 밀기(바로는 집기가 늘지 않지만 다음 밀기를 여는 밀기)를 허용하는 횟수. 같은 박스를 오가며 미는 것을 막는다
 
 
@@ -37,7 +38,7 @@ def x_span(b: Box) -> tuple[float, float]:
 
 class Stage1Planning:
     grasp_clear = None  # (고정 손가락 쪽, 움직이는 손가락 쪽) 비어 있어야 할 폭 mm. None이면 cell_logic 기본값 (--grasp-clear)
-    push_lookahead = 0  # 바로 집기가 늘지 않을 때 내다볼 밀기 수 (--push-lookahead)
+    push_lookahead = DEFAULT_PUSH_LOOKAHEAD
     _prep_pushes = 0  # 이번 실행에서 한 준비 밀기 수
     push_scorer = None  # 밀기 후보 점수 모델 (push_scorer.PushScorer, --push-model). None이면 규칙 순서
 
@@ -356,9 +357,11 @@ class Stage1Planning:
                         self.side_blocked.add(name)
         return found, boxes
 
-    def note_command(self, decision, boxes):
+    def note_command(self, decision, boxes, *, push: Push | None = None):
         """재시도 제한도 같은 관측·명령 이력만 쓴다. 같은 위치에서는 두 번까지 시도한다."""
         self.tracks.predict(decision, boxes)
+        if push is not None and push.gain < 1:
+            self._prep_pushes += 1
         if decision["action"] == "push" and "height" in decision:
             self._stack_push_used = True
         if decision["action"] == "pick":

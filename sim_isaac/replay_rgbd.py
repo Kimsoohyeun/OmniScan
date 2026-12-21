@@ -46,6 +46,7 @@ class Replay(Stage1Planning):
         self.tracks = Tracks()
         self.pick_fails = {}
         self._stage1_picks = {}
+        self._prep_pushes = 0
         self._retry_depth = False
         self._stack_push_used = False
 
@@ -76,14 +77,26 @@ class Replay(Stage1Planning):
         todo = [b for b in boxes if not state[b.id]]
         decision = {"action": "aligned" if boxes else "empty"}
         if todo:
-            decision, _ = next(self.basic_choices(boxes, todo))
+            decision, payload = next(self.basic_choices(boxes, todo))
             if decision["action"] in ("pick", "push"):
-                self.note_command(decision, boxes)
+                self.note_command(decision, boxes, push=payload if decision["action"] == "push" else None)
         return {"tracks": self.observations(boxes), "decision": decision}
+
+
+def recorded_push_lookahead(log: Path) -> int:
+    if log.is_file():
+        with log.open(encoding="utf-8") as events:
+            for line in events:
+                event = json.loads(line)
+                if event["kind"] == "시작" and "push_lookahead" in event:
+                    return event["push_lookahead"]
+    # 이 값을 기록하지 않은 예전 실행은 준비 밀기를 끈 규칙으로 재생한다.
+    return 0
 
 
 def replay(cfg, folder, *, reverse=False, predict=None, kin=None, independent=False):
     planner = Replay(cfg, kin)
+    planner.push_lookahead = recorded_push_lookahead(folder.parent / "log.jsonl")
     frames = sorted(folder.glob("step_*.npz"), key=lambda p: int(p.stem[5:]))
     if not frames:
         raise ValueError("step_*.npz 관측 파일이 없습니다.")

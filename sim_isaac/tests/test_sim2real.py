@@ -88,6 +88,7 @@ class ProfilesTest(unittest.TestCase):
             meta.append(json.loads((run / "manifest.json").read_text()))
             cmd = sim.command(run, cfg, "mask", None)
             self.assertEqual("--stage1-only" in cmd, profile == "basic")
+            self.assertNotIn("--push-lookahead", cmd)
             self.assertNotIn("--no-push", cmd)
             self.assertIn("--save-rgbd", cmd)
             self.assertEqual(Path(cmd[cmd.index("--out") + 1]), run / "flow")

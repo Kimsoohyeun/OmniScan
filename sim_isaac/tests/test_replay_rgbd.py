@@ -179,6 +179,40 @@ class ReplayTest(unittest.TestCase):
         self.assertEqual(independent[0]["decision"], independent[-1]["decision"])
         self.assertNotEqual(sequential[-1]["decision"], independent[-1]["decision"])
 
+    def test_replay_uses_recorded_push_lookahead(self):
+        folder = self.root / "perception"
+        folder.mkdir()
+        np.savez(folder / self.file.name, depth_mm=self.depth, masks=self.masks)
+        log = self.root / "log.jsonl"
+
+        def observe_lookahead(planner, *_):
+            return {"push_lookahead": planner.push_lookahead}
+
+        with patch.object(Replay, "step", observe_lookahead):
+            self.assertEqual(replay(self.cfg, folder, kin=Reachable())[0]["push_lookahead"], 0)
+            for value, expected in ((None, 0), (0, 0), (1, 1), (2, 2)):
+                with self.subTest(value=value):
+                    event = {"kind": "시작"}
+                    if value is not None:
+                        event["push_lookahead"] = value
+                    log.write_text(json.dumps(event) + "\n", encoding="utf-8")
+                    self.assertEqual(replay(self.cfg, folder, kin=Reachable())[0]["push_lookahead"], expected)
+
+    def test_replay_counts_and_resets_preparatory_pushes(self):
+        from cell_logic import Push
+
+        planner = Replay(self.cfg, Reachable())
+        self.assertEqual(planner.push_lookahead, 1)
+        direction = np.array([1., 0.])
+        decision = dict(action="push", track="track0", direction=direction.tolist(), distance=10.)
+        for gain, expected in ((1., 0), (0.5, 1)):
+            push = Push("track0", np.zeros(2), direction, 10., gain)
+            with patch.object(planner, "basic_choices", return_value=iter([(decision, push)])):
+                planner.step(self.depth, self.masks)
+            self.assertEqual(planner._prep_pushes, expected)
+        planner.reset_history()
+        self.assertEqual(planner._prep_pushes, 0)
+
     def test_stack_push_feedback_accepts_two_new_tracks_from_one_mask(self):
         rows = [
             dict(frame=1, tracks={"merged": [-120, 0, 40]},
