@@ -1,0 +1,231 @@
+"""축 2 분류 헤드의 교체 가드와 오프라인 학습 왕복 시험."""
+
+from importlib.util import find_spec
+import json
+from pathlib import Path
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import unittest
+from unittest.mock import patch
+
+from sim_isaac.vision.deploy import active_version, initialize, promote, rollback, sha256_file
+
+
+class PromotionTest(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.deploy = self.root / "deploy"
+        self.v1 = self.make_bundle("v1")
+        self.v2 = self.make_bundle("v2")
+        self.assertTrue(initialize(self.deploy, self.v1).accepted)
+
+    def make_bundle(self, version):
+        bundle = self.root / version
+        bundle.mkdir()
+        onnx = bundle / "head.onnx"
+        onnx.write_bytes(version.encode())
+        candidate = version == "v2"
+        manifest = {
+            "schema_version": 1,
+            "model_version": version,
+            "backbone": {"name": "test", "dim": 4, "spec_hash": "a" * 64},
+            "classes": ["product:0", "product:1"] + (["code:1"] if candidate else []),
+            "onnx_filename": "head.onnx",
+            "onnx_sha256": sha256_file(onnx),
+            "opset": 17,
+            "metrics": {
+                "old_accuracy": 0.98 if candidate else 1.0, "new_recall": 0.8 if candidate else 0.0,
+                "max_abs_diff": 1e-4, "top1_match": 1.0,
+            },
+            "train_trials": 3 if candidate else 2,
+            "eval_trials": 3,
+        }
+        if candidate:
+            manifest["base_version"] = "v1"
+            manifest["base_onnx_sha256"] = sha256_file(self.v1 / "head.onnx")
+        self.write_manifest(bundle, manifest)
+        return bundle
+
+    def write_manifest(self, bundle, manifest):
+        (bundle / "manifest.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+    def candidate_manifest(self):
+        return json.loads((self.v2 / "manifest.json").read_text(encoding="utf-8"))
+
+    def assert_rejected(self, reason):
+        decision = promote(self.deploy, self.v2)
+        self.assertFalse(decision.accepted)
+        self.assertIn(reason, " ".join(decision.reasons))
+        self.assertEqual(active_version(self.deploy), "v1")
+
+    def test_each_backbone_field_must_match(self):
+        original = self.candidate_manifest()
+        for field, value in (("name", "other"), ("dim", 8), ("spec_hash", "b" * 64)):
+            with self.subTest(field=field):
+                manifest = {**original, "backbone": {**original["backbone"], field: value}}
+                self.write_manifest(self.v2, manifest)
+                self.assert_rejected("백본")
+
+    def test_onnx_digest_and_existence_are_checked(self):
+        onnx = self.v2 / "head.onnx"
+        onnx.write_bytes(b"corrupt")
+        self.assert_rejected("SHA256")
+        onnx.unlink()
+        self.assert_rejected("head.onnx")
+
+    def test_quality_gate_rejects_below_threshold(self):
+        original = self.candidate_manifest()
+        for name, value, reason in (
+            ("new_recall", 0.79, "재현율"),
+            ("old_accuracy", 0.979, "정확도"),
+            ("max_abs_diff", 2e-4, "동등성"),
+            ("top1_match", 0.99, "동등성"),
+            ("max_abs_diff", float("nan"), "동등성"),
+        ):
+            with self.subTest(metric=name):
+                manifest = {**original, "metrics": {**original["metrics"], name: value}}
+                self.write_manifest(self.v2, manifest)
+                self.assert_rejected(reason)
+
+    def test_candidate_must_improve_new_recall(self):
+        baseline = json.loads((self.v1 / "manifest.json").read_text(encoding="utf-8"))
+        baseline["metrics"]["new_recall"] = 0.8
+        other_deploy = self.root / "other"
+        self.write_manifest(self.v1, baseline)
+        self.assertTrue(initialize(other_deploy, self.v1).accepted)
+        self.assertIn("향상", " ".join(promote(other_deploy, self.v2).reasons))
+        self.assertEqual(active_version(other_deploy), "v1")
+
+    def test_promotion_and_rollback_restore_active_version_and_history(self):
+        self.assertTrue(promote(self.deploy, self.v2).accepted)
+        self.assertEqual(active_version(self.deploy), "v2")
+        self.assertEqual((self.deploy / "versions/v2/head.onnx").read_bytes(), b"v2")
+        self.assertTrue(rollback(self.deploy).accepted)
+        self.assertEqual(active_version(self.deploy), "v1")
+        history = (self.deploy / "history.jsonl").read_text(encoding="utf-8").splitlines()
+        events = [json.loads(line) for line in history]
+        self.assertEqual([(event["action"], event["to"]) for event in events],
+                         [("initialize", "v1"), ("promote", "v2"), ("rollback", "v1")])
+
+    def test_rollback_checks_previous_version_integrity(self):
+        self.assertTrue(promote(self.deploy, self.v2).accepted)
+        (self.deploy / "versions/v1/head.onnx").write_bytes(b"corrupt")
+        self.assertFalse(rollback(self.deploy).accepted)
+        self.assertEqual(active_version(self.deploy), "v2")
+
+    def test_jetson_checks_reference_before_activating_engine(self):
+        import numpy as np
+
+        from sim_isaac.vision.jetson_trt import build_and_deploy
+
+        for bundle, width in ((self.v1, 2), (self.v2, 3)):
+            path = bundle / "manifest.json"
+            manifest = json.loads(path.read_text(encoding="utf-8"))
+            probe = bundle / "ref_probe.npz"
+            np.savez(probe, features=np.ones((2, 4), dtype=np.float32),
+                     logits=np.tile(np.arange(width), (2, 1)))
+            manifest["probe_sha256"] = sha256_file(probe)
+            self.write_manifest(bundle, manifest)
+
+        width, wrong = 2, False
+
+        def trtexec(command, **kwargs):
+            args = dict(arg[2:].split("=", 1) for arg in command[1:] if "=" in arg)
+            if "saveEngine" in args:
+                self.assertIn("--fp16", command)
+                self.assertEqual(args["maxShapes"], "features:1x4")
+                Path(args["saveEngine"]).write_bytes(b"engine")
+            else:
+                self.assertEqual(args["shapes"], "features:1x4")
+                input_path = Path(args["loadInputs"].split(":", 1)[1])
+                np.testing.assert_array_equal(np.fromfile(input_path, dtype="<f4"), [1, 1, 1, 1])
+                values = list(range(width))
+                if wrong:
+                    values.reverse()
+                Path(args["exportOutput"]).write_text(json.dumps([
+                    {"name": "logits", "dimensions": str((1, width)), "values": values},
+                ]), encoding="utf-8")
+
+        root = self.root / "jetson"
+        with patch("sim_isaac.vision.jetson_trt.subprocess.run", side_effect=trtexec):
+            self.assertTrue(build_and_deploy(self.v1, root, batch_size=1, initialize_baseline=True)["accepted"])
+            width, wrong = 3, True
+            with self.assertRaisesRegex(ValueError, "참조 검증 실패"):
+                build_and_deploy(self.v2, root, batch_size=1)
+            self.assertEqual(active_version(root), "v1")
+            wrong = False
+            result = build_and_deploy(self.v2, root, batch_size=1)
+            self.assertTrue(result["accepted"])
+            self.assertEqual(result["trt"]["top1_match"], 1.0)
+            self.assertEqual(active_version(root), "v2")
+            self.assertTrue((root / "versions/v2/head.engine").is_file())
+
+
+class DependencyTest(unittest.TestCase):
+    def test_deploy_and_jetson_import_without_learning_or_simulator(self):
+        subprocess.run([sys.executable, "-c", """
+import sys
+from importlib.abc import MetaPathFinder
+
+class Block(MetaPathFinder):
+    def find_spec(self, fullname, path=None, target=None):
+        if fullname.split(".")[0] in {"omni", "isaacsim", "flow", "torch", "onnx",
+                                     "onnxruntime", "numpy"} or fullname == "sim_isaac.flow":
+            raise AssertionError(fullname)
+sys.meta_path.insert(0, Block())
+import sim_isaac.vision.deploy
+import sim_isaac.vision.jetson_trt
+"""], check=True)
+
+
+@unittest.skipUnless(all(find_spec(name) is not None for name in ("torch", "onnx", "onnxruntime")),
+                     "torch·onnx·onnxruntime 설치 환경에서 실행")
+class TrainingTest(unittest.TestCase):
+    def test_incremental_train_export_promote_and_rollback(self):
+        import numpy as np
+        import onnx
+        import torch
+
+        from sim_isaac.vision.dataset import Trial, TrialSplit, View
+        from sim_isaac.vision.extractors import Embeddings, ExtractorSpec, sample_metadata
+        from sim_isaac.vision.head_train import train_and_export
+
+        def trials(side):
+            return tuple(
+                Trial(f"{side}-{index}", label, "", None, "", "",
+                      (View(0, Path(), Path(), 1, 1, None, f"{side}-{index}", "mask"),),
+                      None, (), (), frozenset({f"{side}-{index}"}))
+                for index, label in enumerate(("product:0", "product:1", "code:1"))
+            )
+
+        split = TrialSplit(trials("train"), trials("eval"))
+        vectors = np.tile(np.eye(3, dtype=np.float32), (2, 1))
+        embeddings = Embeddings(ExtractorSpec("test", 3, "a" * 64),
+                                sample_metadata(split.train + split.evaluation), vectors)
+
+        threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        self.addCleanup(torch.set_num_threads, threads)
+        with TemporaryDirectory() as temp:
+            outputs = Path(temp) / "models"
+            before, after = train_and_export(split, embeddings, outputs, new_labels=["code:1"])
+            self.assertEqual((before["train_trials"], after["train_trials"], after["eval_trials"]), (2, 3, 3))
+            self.assertEqual((before["metrics"]["new_recall"], after["metrics"]["new_recall"]), (0, 1))
+            for manifest in (before, after):
+                self.assertLessEqual(manifest["metrics"]["max_abs_diff"], 1e-4)
+                self.assertEqual(manifest["metrics"]["top1_match"], 1)
+                self.assertEqual(manifest["metrics"]["equivalence_views"], 3)
+            self.assertEqual(after["metrics"]["old_accuracy_delta_pp"], 0)
+            model = onnx.load(outputs / "v2" / "head.onnx")
+            self.assertEqual(model.opset_import[0].version, 17)
+            batch, features = model.graph.input[0].type.tensor_type.shape.dim
+            self.assertEqual((batch.dim_param, features.dim_value), ("batch", 3))
+            deployment = Path(temp) / "deploy"
+            self.assertTrue(initialize(deployment, outputs / "v1").accepted)
+            self.assertTrue(promote(deployment, outputs / "v2").accepted)
+            self.assertEqual(active_version(deployment), "v2")
+            self.assertTrue(rollback(deployment).accepted)
+            self.assertEqual(active_version(deployment), "v1")
