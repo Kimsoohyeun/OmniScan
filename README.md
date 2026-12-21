@@ -2,7 +2,9 @@
 
 > 겹치고 쌓여 들어오는 물건을 밀어서 드러내고, 집어서 바코드 면이 위로 가게 놓아 스캔까지 잇고, 처음 보는 물건은 스스로 학습하는 피지컬 AI 스캔 셀
 
-피지컬 AI Vision Edge 전문가 부트캠프 4인 팀 프로젝트입니다. 현재 **기획 단계**이며, 이 레포에는 계획 문서가 먼저 올라와 있습니다.
+피지컬 AI Vision Edge 전문가 부트캠프 4인 팀 프로젝트로 시작했습니다. 2026-12-21부터는 [Kimsoohyeun](https://github.com/Kimsoohyeun)이 혼자 이어 가며, 레포도 이 계정으로 옮겼습니다. 지금은 Isaac Sim 시뮬레이션을 마치고 실물 셀을 준비하고 있습니다.
+
+- Isaac Sim 작업: [진행 상황](sim_isaac/docs/README.md), [스캔 셀 구조](sim_isaac/docs/셀_구조.md), [결정 기록](sim_isaac/docs/결정_기록.md), 실행 방법은 [sim_isaac/README.md](sim_isaac/README.md)
 
 ![워크셀 콘셉트 렌더 (생성 이미지)](docs/assets/workcell_concept.jpg)
 
@@ -84,7 +86,7 @@ docs/
 ## 처음 받았을 때
 
 ```bash
-git clone https://github.com/jangjunseo05/OmniScan.git
+git clone https://github.com/Kimsoohyeun/OmniScan.git
 cd OmniScan
 git config core.hooksPath .githooks
 git config pull.ff only
@@ -97,6 +99,11 @@ git config fetch.prune true
 
 - 프로젝트 명칭, 일정, KPI 목표값은 확정 전입니다. 결정이 필요한 사항은 계획서 13장과 구현 과제 정리 6장에 있습니다.
 - 계획서에 인용한 외부 통계는 2차 인용이며 원자료 확인이 남아 있습니다.
+
+## 함께 만든 사람
+
+- [jangjunseo05](https://github.com/jangjunseo05): 레포 개설과 계획 문서 초안(#1~#5), MuJoCo 시뮬레이션(`sim/`, #6~#11, #23), 깃 규칙과 자동 테스트(#12~#14, #17), Isaac Sim 움직이는 벨트 라인(#25, #27, #30~#34, #40, #41)
+- [Kimsoohyeun](https://github.com/Kimsoohyeun): 계획 수정(#16, #19), Isaac Sim 일렬 배치 셀·RGB-D 인지·KPI 실험·실물 준비(#15, #18, #20~#22, #26, #28, #29, #35~#39, #43 이후)
 
 ## 라이선스
 
