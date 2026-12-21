@@ -11,3 +11,8 @@
 | [turntable_12view.gif](turntable_12view.gif) | 턴테이블 고정 카메라로 12방향 촬영하는 동안 두 팔은 다음 박스를 처리 (시뮬레이션) | trials seed 10 pile2, f5e2899 | f5e2899 | 2026-12-15 | 2.50MB |
 | [rgbd_perception_steps.gif](rgbd_perception_steps.gif) | 위 RGB-D 인지: Arm 1이 한 동작 할 때마다 다시 찍어 박스를 분할하고 종류·층(L0/L1)을 붙인 화면 5단계 (시뮬레이션, 학습한 분할 모델) | trials.py --perception model seed 10, 2d58402 | f5b244a+수정 | 2026-12-16 | 192KB |
 | [push_lookahead_seed105.gif](push_lookahead_seed105.gif) | 높음 밀집도 seed 105: 기존 규칙은 사람 개입 후 6/7, 여러 수 앞 밀기는 준비 밀기와 이어진 밀기 후 사람 개입 없이 7/7 정렬 (시뮬레이션, 핵심 구간 발췌·배속) | flow_line.py --stage1-only --human-remove, 정답 인지 gt, --push-lookahead 0\|1, Stage 1 영상 시점 | 9a9cff8 | 2026-12-20 | 4.89MB |
+| [flip_roll.gif](flip_roll.gif) | Arm 2가 뒤집기 받침에서 박스를 쥐고 자기 쪽으로 굴려 넘기자 바코드 면이 위로 올라옴 (시뮬레이션) | docs/포트폴리오/에서 이동 (PR #20) | 1b3a976 | 2026-12-14 | 2.30MB |
+| [overview.gif](overview.gif) | 작업 셀 전체가 더미 5개를 처리하는 모습 (시뮬레이션) | docs/포트폴리오/에서 이동 (PR #20) | 1b3a976 | 2026-12-14 | 2.81MB |
+| [stage1_line_up.gif](stage1_line_up.gif) | Arm 1이 쌓인 박스를 하나씩 집어 벨트에 한 줄로 놓는 모습 (시뮬레이션) | docs/포트폴리오/에서 이동 (PR #20) | 1b3a976 | 2026-12-14 | 2.62MB |
+| [turntable_scan.gif](turntable_scan.gif) | 손목 카메라로 턴테이블 위 박스를 12방향에서 찍는 모습 (시뮬레이션) | docs/포트폴리오/에서 이동 (PR #20) | 1b3a976 | 2026-12-14 | 2.52MB |
+| [wrist_search.gif](wrist_search.gif) | Arm 2 손목 카메라 시점: 윗면을 보고, 팔을 뻗어 먼 쪽 옆면을 돌아보고, 굴린 뒤 다시 봄 (시뮬레이션) | docs/포트폴리오/에서 이동 (PR #20) | 1b3a976 | 2026-12-14 | 2.18MB |
