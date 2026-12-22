@@ -3,20 +3,24 @@
 import importlib.util
 import sys
 import unittest
+from functools import cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import ModuleType, SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import cv2
 import numpy as np
 
 
+@cache
 def load_flow_line():
     sim_dir = Path(__file__).resolve().parents[1]
     flow = ModuleType("flow")
     for name in ("CLEAR_ABOVE", "CLOSED", "FIXED_GAP", "MATCH_THRESHOLD", "OPEN_GAP", "decode", "flatten_face", "save"):
         setattr(flow, name, None)
     flow.Cell = flow.Flow = object
+    flow.MATCH_THRESHOLD = 0.7
     flow.args = SimpleNamespace()
     flow.log = lambda *args, **kwargs: None
     arms = ModuleType("arms")
@@ -43,6 +47,60 @@ class FakeBody:
 
 
 class ReferencePhotoTests(unittest.TestCase):
+    def test_inspect_gallery_scores_best_cropped_face(self):
+        module = load_flow_line()
+        line = module.LineFlow.__new__(module.LineFlow)
+        line.cfg = {"cameras": {"inspect": {}}}
+        line.wrist_color_mode = "mono"
+        from sim_isaac.cell_logic import Gallery
+
+        line.gallery = Gallery()
+        size = (80, 40, 30)
+        flat = np.full((120, 120, 3), [0, 255, 0], np.uint8)
+        face = flat[48:-48, 48:-48]
+        face[:] = (80, 0, 20)
+        line.features = Mock(side_effect=lambda img, mask: img[mask].mean(axis=0))
+        entries = line.add_inspect_appearance(1, face, size)
+        self.assertEqual(len(entries), 5)
+        for call in line.features.call_args_list:
+            self.assertEqual(call.args[0].shape, face.shape)
+        result = module.resolve_color_appearance(
+            [("inspect", flat, None, "color"), ("inspect", face, None, "color")],
+            line.gallery, size, feature_fn=line.features, wrist_color_mode="mono",
+        )
+        self.assertEqual(result.source, "inspect")
+        self.assertEqual(result.appearance[0], 1)
+        self.assertGreaterEqual(result.appearance[1], 0.99)
+
+    def test_appearance_source_controls_verdict_threshold(self):
+        module = load_flow_line()
+        for source, score, nearest, threshold, expected in (
+            ("inspect", 0.75, 1, 0.8, "item_damage"),
+            ("inspect", 0.8, 1, 0.8, "normal"),
+            ("inspect", 0.99, 2, 0.8, "item_damage"),
+            ("top", 0.75, 1, 0.7, "normal"),
+            ("wrist", 0.75, 1, 0.7, "normal"),
+        ):
+            with self.subTest(source=source, score=score, nearest=nearest):
+                line = SimpleNamespace(
+                    cell=SimpleNamespace(meta={"box": {"product": 1, "barcode": "top", "size": (80, 40, 30)}}),
+                    cfg={"cameras": {}}, seen_flats=None, db={"read": 1},
+                    wrist_color_mode="color" if source == "wrist" else "mono",
+                    gallery=None, features=None, top_guesser=None, _box_top_feature=None,
+                    final_barcode_reads={}, first_pass_reads={}, reinducted={},
+                    handling_cards_enabled=False, harvester=None,
+                )
+                with patch.object(module, "resolve_color_appearance", return_value=SimpleNamespace(
+                    appearance=(nearest, score), source=source, unavailable=False,
+                )) as resolve, patch.object(module, "log") as log:
+                    appearance = (nearest, score) if source == "wrist" else (None, None)
+                    verdict, _ = module.LineFlow._evaluate_and_record(line, "box", "read", appearance, [], "")
+                self.assertEqual(verdict["result"], expected)
+                self.assertEqual(log.call_args.kwargs["appearance_source"], source)
+                self.assertEqual(log.call_args.kwargs["appearance_threshold"], threshold)
+                if source == "wrist":
+                    resolve.assert_not_called()
+
     def test_cold_capture_restores_stacked_boxes_and_warm_cache_does_not_move_them(self):
         module = load_flow_line()
 

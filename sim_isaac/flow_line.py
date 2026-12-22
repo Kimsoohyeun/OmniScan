@@ -82,6 +82,7 @@ from PIL import Image  # noqa: E402
 from prescan import PrescanROI, run_prescan  # noqa: E402
 from so101 import GRIP_DEPTH, rot_z  # noqa: E402
 from stage2_logic import (  # noqa: E402
+    INSPECT_MATCH_THRESHOLD,
     TopCameraGuesser,
     barcode_read_face,
     exit_place_x,
@@ -158,7 +159,7 @@ GIF_STYLE = {  # 이름 앞부분 -> (가로 픽셀, 한 장 시간 ms, 최대 �
     "overview": (480, 80, 160, False), "line": (480, 100, 120, False), "flip": (480, 66, 80, True), "wrist": (400, 100, 80, True),
     "table": (400, 100, 80, True),
 }
-DB_CACHE_VERSION = 7  # setup_db에서 찍는 자세나 편 영상 만드는 법을 바꾸면 올린다 (앞 실행의 등록 사진 캐시를 버린다)
+DB_CACHE_VERSION = 8  # setup_db에서 찍는 자세나 편 영상 만드는 법을 바꾸면 올린다 (앞 실행의 등록 사진 캐시를 버린다)
 
 
 def view_kind(which: str) -> str:
@@ -1583,6 +1584,23 @@ class LineFlow(Stage1Planning, flow.Flow):
         log("DB", f"정상 사진 등록: 상품 {list(self.known)}, 파손 검사용 {shots}장 (손목 카메라 + 검사 카메라)",
             products=list(self.known))
 
+    def add_inspect_appearance(self, product: int, cropped: np.ndarray, size: tuple) -> list:
+        """흑백 손목 구성에서 여백을 잘라 낸 검사 카메라 면을 밝기별로 외관 목록에 등록한다."""
+        if self.wrist_color_mode != "mono" or self.features is None:
+            return []
+        mode = normalize_camera_mode(self.cfg["cameras"]["inspect"].get("color_mode", "color")) or "color"
+        if is_monochrome(cropped, camera_mode=mode):
+            return []
+        mask = np.ones(cropped.shape[:2], bool)
+        pixels = cropped.astype(np.float32)
+        entries = []
+        for brightness in (0.7, 0.85, 1.0, 1.2, 1.4):
+            rgb = np.clip(pixels * brightness, 0, 255).astype(np.uint8)
+            feature = self.features(rgb, mask)
+            self.gallery.add(feature, product, size)
+            entries.append((feature, product, size))
+        return entries
+
     def capture_reference_photos(self) -> tuple[int, list]:
         sx, sy = self.scan_xy
         shots, entries = 0, []
@@ -1635,12 +1653,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                     flat = flatten_face(rgb, cam, b.rot @ c + b.center, b.rot @ u, b.rot @ v, size_uv)
                     cropped = flat[FLAT_MARGIN:-FLAT_MARGIN, FLAT_MARGIN:-FLAT_MARGIN].copy()
                     self.ref_flats.setdefault((p, "inspect", cropped.shape[:2], face == self.cell.meta[name]["barcode"]), []).append(cropped)
-                    if self.wrist_color_mode == "mono" and self.features is not None:
-                        ins_mode = normalize_camera_mode(self.cfg["cameras"]["inspect"].get("color_mode", "color")) or "color"
-                        if not is_monochrome(flat, camera_mode=ins_mode):
-                            ins_feat = self.features(flat, np.ones(flat.shape[:2], bool))
-                            self.gallery.add(ins_feat, p, size)
-                            entries.append((ins_feat, p, size))
+                    entries.extend(self.add_inspect_appearance(p, cropped, size))
                     shots += 1
                     self.cell.teleport(name, self.cell.parking(self.cell.park_slot[name]), math.radians(self.cell.parking_yaw))
         self.cell.wait(0.3)
@@ -2655,7 +2668,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         damage, faces_checked, damage_face = 0.0, [], None
         seen_for_table = list(self.seen_flats[1]) if self.seen_flats is not None and self.seen_flats[0] == name else []
         appearance_unavailable = appearance[1] is None
-        appearance_source = None
+        appearance_source = "wrist" if not appearance_unavailable else None
         if appearance_unavailable and self.wrist_color_mode == "mono":
             ins_mode = normalize_camera_mode((self.cfg.get("cameras") or {}).get("inspect", {}).get("color_mode", "color")) or "color"
             color_candidates = [
@@ -2693,11 +2706,12 @@ class LineFlow(Stage1Planning, flow.Flow):
             self.final_barcode_reads[name] = True
         else:
             self.final_barcode_reads.setdefault(name, False)
+        appearance_threshold = INSPECT_MATCH_THRESHOLD if appearance_source == "inspect" else MATCH_THRESHOLD
         verdict = judge(
             code,
             self.db,
             appearance,
-            MATCH_THRESHOLD,
+            appearance_threshold,
             damage > MIN_AREA,
             appearance_unavailable=appearance_unavailable,
         )
@@ -2705,9 +2719,11 @@ class LineFlow(Stage1Planning, flow.Flow):
         app_txt = f"{appearance[0]} ({appearance[1]:.3f})" if appearance[1] is not None else "판정 불가"
         extra_log = {"appearance_unavailable": True} if appearance_unavailable else {}
         log("판정", f"{name}(상품 {m['product']}, 바코드 {m['barcode']}, {hurt}): "
-                   f"{[s['face'] + ' ' + s['result'] for s in shown]}, 외관 {app_txt}, "
+                   f"{[s['face'] + ' ' + s['result'] for s in shown]}, 외관 {app_txt} "
+                   f"(카메라 {appearance_source or '없음'}, 기준 {appearance_threshold:.2f}), "
                    f"바뀐 자리 {damage:.1%} → {verdict['result']}" + (f" ({note.strip()})" if note else ""),
             box=name, verdict=verdict, shown=shown, appearance=appearance,
+            appearance_source=appearance_source, appearance_threshold=appearance_threshold,
             damage=damage, damage_face=damage_face,
             faces_checked=faces_checked, again=self.reinducted.get(name, 0),
             first_pass_read=self.first_pass_reads.get(name, False),

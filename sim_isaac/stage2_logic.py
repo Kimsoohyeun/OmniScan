@@ -35,6 +35,7 @@ from sim_isaac.vision.extractors import is_monochrome, normalize_camera_mode  # 
 from sim_isaac.vision.unknown import UNAVAILABLE_MONOCHROME, AppearanceMatcher, calibrate  # noqa: E402
 
 SIDE_VIEWS = ("far", "near", "plus_x", "minus_x")
+INSPECT_MATCH_THRESHOLD = 0.8  # 시뮬레이션 저장 사진 35장 × 밝기 3단계: 같은 상품 최저 0.883, 크기가 맞는 다른 상품 최고 0.726. 실물 사진으로 다시 정한다
 _INSPECT_SKIP_RESULTS = ("집게가 닿아 가려짐", "그리퍼 쪽이라 보여 줄 수 없음", "보여 줄 자세 없음", "떨어뜨림")
 
 
@@ -174,11 +175,12 @@ def resolve_color_appearance(
 ) -> AppearanceResolution:
     """컬러 영상(검사·턴테이블·손목 컬러·top)으로 외관을 비교한다. 흑백 영상은 쓰지 않는다.
 
-    color_candidates: [(camera_name, image, mask, camera_mode), ...] 우선순위 순.
-    wrist_color_mode='color'이면 갤러리가 손목 사진 기준이므로 손목 컬러 영상만 쓰고
+    color_candidates: [(camera_name, image, mask, camera_mode), ...]. 최고 유사도에 동점이면 앞 후보를 쓴다.
+    wrist_color_mode='color'이면 갤러리가 손목 사진 기준이므로 기존처럼 첫 손목 컬러 영상만 쓰고
     검사 카메라·top 대체 특징은 섞지 않는다. 검사 카메라 특징은 흑백 손목일 때만 쓴다.
     """
     wrist_mode = normalize_camera_mode(wrist_color_mode)
+    best = None
     if gallery is not None and getattr(gallery, "features", None) and feature_fn is not None:
         for cam, image, mask, mode in color_candidates:
             if wrist_mode == "color" and cam != "wrist":
@@ -190,7 +192,13 @@ def resolve_color_appearance(
             m = mask if mask is not None else np.ones(image.shape[:2], dtype=bool)
             feat = feature_fn(image, m)
             nearest, score = gallery.nearest(feat, size_mm)
-            return AppearanceResolution((nearest, score), unavailable=False, source=cam)
+            result = AppearanceResolution((nearest, score), unavailable=False, source=cam)
+            if wrist_mode == "color":
+                return result
+            if best is None or score > best.appearance[1]:
+                best = result
+    if best is not None:
+        return best
     if wrist_mode != "color" and top_guesser is not None and top_feature is not None:
         guess = top_guesser.guess(top_feature, size_mm, camera="top", camera_mode=top_camera_mode)
         if guess.accepted and guess.score is not None:
