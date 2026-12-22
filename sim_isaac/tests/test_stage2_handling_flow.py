@@ -707,6 +707,48 @@ class TestMonoWristCamera(unittest.TestCase):
         self.assertEqual(res_top.source, "top")
         self.assertEqual(res_top.appearance[0], 0)
 
+        # 컬러 손목 설정에서는 검사 카메라·top 특징을 섞지 않고 손목 컬러 영상만 사용한다
+        res_color_no_wrist = resolve_color_appearance(
+            [("inspect", color_img, None, "color")],
+            gal,
+            (80, 40, 40),
+            feature_fn=fake_feat,
+            top_guesser=top_g,
+            top_feature=top_vec,
+            wrist_color_mode="color",
+        )
+        self.assertTrue(res_color_no_wrist.unavailable)
+        self.assertIsNone(res_color_no_wrist.source)
+
+        res_color_wrist = resolve_color_appearance(
+            [("inspect", color_img, None, "color"), ("wrist", color_img, None, "color")],
+            gal,
+            (80, 40, 40),
+            feature_fn=fake_feat,
+            wrist_color_mode="color",
+        )
+        self.assertFalse(res_color_wrist.unavailable)
+        self.assertEqual(res_color_wrist.source, "wrist")
+
+        # 끝면 힌트에서 컬러 손목은 손목 윗면 특징만 반환하고, 흑백 손목은 None을 반환해 검사 카메라 대체로 넘긴다
+        ops_color = FakeHandlingStage2Ops(barcode_face="front", mono_wrist=False)
+        plan_front = plan_handling(
+            record_barcode(new_card("product:0"), "front", read_ok=True),
+            BoxPose.from_rot(ops_color.box("pile0").rot),
+            appearance_accepted=True,
+        )
+        c_col, f_col, _, _ = run_find_barcode(ops_color, "pile0", handling_plan=plan_front)
+        self.assertEqual(c_col, ops_color.code)
+        self.assertIsNotNone(f_col)
+        self.assertEqual(ops_color.scan_calls, 1)
+
+        ops_mono = FakeHandlingStage2Ops(barcode_face="front", mono_wrist=True)
+        c_mon, f_mon, _, _ = run_find_barcode(ops_mono, "pile0", handling_plan=plan_front)
+        self.assertEqual(c_mon, ops_mono.code)
+        self.assertIsNone(f_mon)
+        self.assertEqual(ops_mono.scan_calls, 1)
+        self.assertEqual(ops_mono.inspect_calls, 1)
+
     def test_judge_handles_appearance_unavailable_without_silent_normal_or_damage(self) -> None:
         db = {"2000000000008": 0}
         # 등록 바코드 + 파손 없음 + 외관 판정 불가 → normal이나 item_damage가 아닌 hold

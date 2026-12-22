@@ -170,13 +170,19 @@ def resolve_color_appearance(
     top_guesser: TopCameraGuesser | None = None,
     top_feature: np.ndarray | None = None,
     top_camera_mode: str = "color",
+    wrist_color_mode: str | None = None,
 ) -> AppearanceResolution:
     """컬러 영상(검사·턴테이블·손목 컬러·top)으로 외관을 비교한다. 흑백 영상은 쓰지 않는다.
 
     color_candidates: [(camera_name, image, mask, camera_mode), ...] 우선순위 순.
+    wrist_color_mode='color'이면 갤러리가 손목 사진 기준이므로 손목 컬러 영상만 쓰고
+    검사 카메라·top 대체 특징은 섞지 않는다. 검사 카메라 특징은 흑백 손목일 때만 쓴다.
     """
+    wrist_mode = normalize_camera_mode(wrist_color_mode)
     if gallery is not None and getattr(gallery, "features", None) and feature_fn is not None:
         for cam, image, mask, mode in color_candidates:
+            if wrist_mode == "color" and cam != "wrist":
+                continue
             if image is None:
                 continue
             if is_monochrome(image, camera_mode=mode):
@@ -185,7 +191,7 @@ def resolve_color_appearance(
             feat = feature_fn(image, m)
             nearest, score = gallery.nearest(feat, size_mm)
             return AppearanceResolution((nearest, score), unavailable=False, source=cam)
-    if top_guesser is not None and top_feature is not None:
+    if wrist_mode != "color" and top_guesser is not None and top_feature is not None:
         guess = top_guesser.guess(top_feature, size_mm, camera="top", camera_mode=top_camera_mode)
         if guess.accepted and guess.score is not None:
             pid = _parse_product_int(guess.product)

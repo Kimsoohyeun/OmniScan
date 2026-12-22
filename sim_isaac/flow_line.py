@@ -2633,7 +2633,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         seen_for_table = list(self.seen_flats[1]) if self.seen_flats is not None and self.seen_flats[0] == name else []
         appearance_unavailable = appearance[1] is None
         appearance_source = None
-        if appearance_unavailable:
+        if appearance_unavailable and self.wrist_color_mode == "mono":
             ins_mode = normalize_camera_mode((self.cfg.get("cameras") or {}).get("inspect", {}).get("color_mode", "color")) or "color"
             color_candidates = [
                 ("inspect", fl, None, ins_mode)
@@ -2649,6 +2649,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                 top_guesser=self.top_guesser,
                 top_feature=self._box_top_feature,
                 top_camera_mode=top_mode,
+                wrist_color_mode=self.wrist_color_mode,
             )
             appearance = resolved.appearance
             appearance_unavailable = resolved.unavailable
@@ -2887,7 +2888,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                 pre_damage, _, _ = self.check_flats_damage(name, pid, seen_now, save_imgs=False)
                 has_ins_refs = any(k[0] == pid and k[1] == "inspect" for k in self.ref_flats)
                 has_ins_flat = any(v == "inspect" for _, v, _, _ in seen_now)
-                if appearance[1] is None:
+                if appearance[1] is None and self.wrist_color_mode == "mono":
                     # 흑백 손목으로 아직 컬러 외관이 없으면 파손이 확정되지 않은 한 검사 카메라 컬러 촬영을 시도한다.
                     # 끝면 힌트로 이미 검사 카메라 촬영을 마쳤고 검사 등록 사진도 없으면 다시 집지 않는다.
                     need_inspect = (not (pre_damage > MIN_AREA)) and ("inspect" in self.cfg["cameras"]) and (has_ins_refs or not has_ins_flat)
