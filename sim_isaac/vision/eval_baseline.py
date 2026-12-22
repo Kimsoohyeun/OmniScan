@@ -19,7 +19,7 @@ from ..cell_logic import SIZE_TOL, Gallery
 from ..config import load_config
 from .dataset import DEFAULT_ROOT, TrialSplit, load_dataset, split_trials
 from .extractors import (BACKBONE_NAMES, DEFAULT_BACKBONE, Embeddings, create_extractor,
-                         embed, get_extractor_class, load_cache, sample_metadata, save_cache)
+                         embed, embed_grayscale, get_extractor_class, load_cache, sample_metadata, save_cache)
 
 
 def nominal_sizes() -> dict[str, tuple[float, ...]]:
@@ -110,6 +110,8 @@ def main():
     parser.add_argument("--eval-fraction", type=float, default=0.25)
     parser.add_argument("--backbone", choices=BACKBONE_NAMES, default=DEFAULT_BACKBONE)
     parser.add_argument("--cache", type=Path, help="특징 캐시 경로. 기존 파일이 없으면 생성")
+    parser.add_argument("--query-grayscale", action="store_true",
+                        help="컬러로 등록하고 평가(질의) 영상만 흑백으로 바꿔 재현한다")
     parser.add_argument("--threads", type=int, default=4, help="CPU 추론 스레드 수")
     args = parser.parse_args()
     if args.threads < 1:
@@ -121,7 +123,26 @@ def main():
     trials = split.train + split.evaluation
     if not split.train or not split.evaluation:
         parser.error("평가하려면 학습·평가에 배정 가능한 trial이 모두 필요합니다.")
-    if args.cache and args.cache.is_file():
+    if args.query_grayscale:
+        import torch
+
+        torch.set_num_threads(args.threads)
+        extractor = create_extractor(args.backbone)
+        if args.cache and args.cache.is_file():
+            cached = load_cache(args.cache, get_extractor_class(args.backbone))
+            index = {sample: i for i, sample in enumerate(cached.samples)}
+            train_samples = sample_metadata(split.train)
+            train_vectors = cached.vectors[[index[s] for s in train_samples]]
+            train_embeddings = Embeddings(cached.spec, train_samples, train_vectors)
+        else:
+            train_embeddings = embed(split.train, extractor)
+        eval_embeddings = embed_grayscale(split.evaluation, extractor)
+        embeddings = Embeddings(
+            train_embeddings.spec,
+            train_embeddings.samples + eval_embeddings.samples,
+            np.concatenate([train_embeddings.vectors, eval_embeddings.vectors]),
+        )
+    elif args.cache and args.cache.is_file():
         embeddings = load_cache(args.cache, get_extractor_class(args.backbone))
     else:
         import torch
@@ -159,6 +180,7 @@ def main():
         "wrist_flat_trials": sum(any(p.name.endswith("_flat.png") for p in t.wrist) for t in mapped),
         "backbone": {"name": embeddings.spec.name, "hash": embeddings.spec.spec_hash,
                      "dim": embeddings.spec.dim},
+        "query_grayscale": bool(args.query_grayscale),
         **evaluate(split, embeddings, nominal_sizes()),
     }
     print(json.dumps(report, ensure_ascii=False, indent=2))

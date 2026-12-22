@@ -79,7 +79,9 @@ from cell_logic import MAX_TILT, Box, Tray, _sep_axis_overlap, covered, face_fra
 from config import load_config  # noqa: E402
 from flow import CLEAR_ABOVE, CLOSED, FIXED_GAP, MATCH_THRESHOLD, OPEN_GAP, decode, flatten_face, log, save  # noqa: E402
 from PIL import Image  # noqa: E402
+from prescan import PrescanROI, run_prescan  # noqa: E402
 from so101 import GRIP_DEPTH, rot_z  # noqa: E402
+from stage2_logic import exit_place_x, run_find_barcode, run_one_grip_flow  # noqa: E402
 from surface_check import EDGE_PX, EDGE_PX_SIDE, MIN_AREA, damage_score  # noqa: E402
 
 _extra = argparse.ArgumentParser()
@@ -409,7 +411,16 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.registered: dict[int, int] = {}  # 상품 번호 -> 등록한 DB 번호
         self.gallery_start = None
         self.stats |= {"table_jobs": 0, "table_wait_s": 0.0, "reinducted": 0, "damage_checked": 0, "damage_faces": 0,
-                       "inspect_boxes": 0, "inspect_shots": 0, "inspect_s": 0.0}
+                       "inspect_boxes": 0, "inspect_shots": 0, "inspect_s": 0.0,
+                       "one_grip_to_table": 0, "one_grip_to_tray": 0, "one_grip_to_exit": 0,
+                       "prescan_calls": 0, "prescan_hits": 0}
+        stage2_cfg = cfg.get("stage2") or {}
+        self.one_grip = bool(stage2_cfg.get("one_grip", False))
+        self.prescan_enabled = bool(stage2_cfg.get("prescan", False))
+        self.prescan_min_px = float(stage2_cfg.get("prescan_min_px_per_bar", 2.0))
+        self.prescan_cam_name = str(stage2_cfg.get("prescan_camera", "prescan"))
+        self.prescan_mirror_cam_name = stage2_cfg.get("prescan_mirror_camera", "prescan_mirror")
+        self.prescan_mirror_flip_x = bool(stage2_cfg.get("prescan_mirror_flip_x", True))
         self.perception = extra.perception
         self.sensor_plan = self.basic and self.perception == "model"
         self._rgbd_lift_guard = cfg.get("lift_guard_source") == "rgbd"
@@ -1385,20 +1396,38 @@ class LineFlow(Stage1Planning, flow.Flow):
                 damage, damage_face = score, face
         return damage, faces_checked, damage_face
 
+    def _place_held_at_scan(self, name: str, box_in_grip: np.ndarray, yaw0: float, turns: tuple[float, ...],
+                            phase: str = "검사 카메라 후") -> None:
+        """검사 카메라 촬영 뒤 들고 있는 박스를 스캔 지점 가운데에 내려놓는다."""
+        arm = self.cell.arms["arm2"]
+        self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
+        self.place(arm, name, box_in_grip, tuple(self.scan_xy), yaw0, self.z0, turns=turns)
+        try:
+            self.check_placed(name, f"{phase} 스캔 지점에 놓기")
+        except RuntimeError as error:
+            now = self.cell.box(name)
+            if now.tilt > MAX_TILT or np.linalg.norm(now.center[:2] - self.scan_xy) > 80:
+                raise
+            log("검사 카메라", f"{name}: {error}. 반듯이 누웠으니 한 번 더 집어 스캔 지점 가운데에 놓는다", box=name)
+            self.stats["replaced"] += 1
+            self.recenter(name, phase, yaw=yaw0, retry=False)
+
     def show_at_inspect(self, name: str, known_code: str | None = None,
-                        appearance: tuple[int | None, float] | None = None) -> tuple[str | None, str | None, list[dict], bool]:
-        """손목 카메라로 아직 보지 못한 바닥면·끝면이 있으면 Arm 2가 고정 검사 카메라(inspect) 위에 들고 보여 준 뒤 스캔 지점에 다시 놓는다.
-        이미 판정이 바뀌지 않는 상태(신상품 확인, 외관 불일치, 파손 확인)가 되면 남은 면은 건너뛰고 멈춘다.
-        반환: (읽은 바코드, 바코드가 읽힌 면, 본 면 목록, 떨어뜨렸는가)."""
+                        appearance: tuple[int | None, float] | None = None,
+                        keep_held: bool = False):
+        """손목 카메라로 아직 보지 못한 바닥면·끝면이 있으면 Arm 2가 고정 검사 카메라(inspect) 위에 들고 보여 준다.
+        keep_held=False(기본): 스캔 지점에 다시 놓고 (읽은 바코드, 바코드 면, 본 면 목록, 떨어뜨렸는가)를 반환한다.
+        keep_held=True(one-grip): 든 채로 (읽은 바코드, 바코드 면, 본 면 목록, 떨어뜨렸는가, (box_in_grip, yaw0, turns) 또는 None)를 반환한다.
+        이미 판정이 바뀌지 않는 상태(신상품 확인, 외관 불일치, 파손 확인)가 되면 남은 면은 건너뛰고 멈춘다."""
         if "inspect" not in self.cfg["cameras"]:
-            return None, None, [], False
+            return (None, None, [], False, None) if keep_held else (None, None, [], False)
         b = self.cell.box(name)
         seen = {f for f, _, _, _ in self.seen_flats[1]} if self.seen_flats and self.seen_flats[0] == name else set()
         bot = face_toward(b, (0, 0, -1))
         ends = [f for f in FACES if f not in rollable_faces(b)]
         unseen = [f for f in (bot, *ends) if f not in seen]
         if not unseen:
-            return None, None, [], False
+            return (None, None, [], False, None) if keep_held else (None, None, [], False)
         t0 = self.cell.ticks
         arm = self.cell.arms["arm2"]
         yaw0 = b.yaw
@@ -1410,7 +1439,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         box_in_grip = self.grasp_box(arm, name, options, record=False)
         if box_in_grip is None:
             log("검사 카메라", f"Arm 2가 {name}을 검사 카메라에 보이려고 집지 못했다. 건너뛴다", box=name)
-            return None, None, [], False
+            return (None, None, [], False, None) if keep_held else (None, None, [], False)
         found_ref = [known_code]
 
         def should_stop(face: str, read_code: str | None, flat: np.ndarray) -> bool:
@@ -1447,24 +1476,18 @@ class LineFlow(Stage1Planning, flow.Flow):
         code_face = self.last_show_code_face
         if lost:
             self.dropped(name, "검사 카메라에 면 보여 주기")
-            return None, None, shown, True
-        self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
-        self.place(arm, name, box_in_grip, tuple(self.scan_xy), yaw0, self.z0, turns=turns)
-        try:
-            self.check_placed(name, "검사 카메라 후 스캔 지점에 놓기")
-        except RuntimeError as error:
-            now = self.cell.box(name)
-            if now.tilt > MAX_TILT or np.linalg.norm(now.center[:2] - self.scan_xy) > 80:
-                raise
-            log("검사 카메라", f"{name}: {error}. 반듯이 누웠으니 한 번 더 집어 스캔 지점 가운데에 놓는다", box=name)
-            self.stats["replaced"] += 1
-            self.recenter(name, "검사 카메라 후", yaw=yaw0, retry=False)
+            return (None, None, shown, True, None) if keep_held else (None, None, shown, True)
+        if not keep_held:
+            self._place_held_at_scan(name, box_in_grip, yaw0, turns)
         dt = (self.cell.ticks - t0) / 60
         self.stats["inspect_boxes"] += 1
         self.stats["inspect_s"] = round(self.stats["inspect_s"] + dt, 1)
-        log("검사 카메라", f"{name}: 보지 못한 면 {unseen}을 검사 카메라에 보이고 스캔 지점에 다시 놓음 ({dt:.1f}초, "
+        tail = "든 채로 판정" if keep_held else "스캔 지점에 다시 놓음"
+        log("검사 카메라", f"{name}: 보지 못한 면 {unseen}을 검사 카메라에 보이고 {tail} ({dt:.1f}초, "
                         f"{'바코드 ' + code + '(' + str(code_face) + ')' if code else '바코드 없음'})",
             box=name, faces=unseen, code=code, code_face=code_face, inspect_s=round(dt, 1))
+        if keep_held:
+            return code, code_face, shown, False, (box_in_grip, yaw0, turns)
         return code, code_face, shown, False
 
     def scan(self, name: str) -> tuple[str | None, np.ndarray]:
@@ -2413,175 +2436,117 @@ class LineFlow(Stage1Planning, flow.Flow):
         sx = self.scan_xy[0]
         self.run_belt(lambda: self.cell.box(name).center[0] >= sx - 0.5, f"{name}을 스캔 지점으로 옮김", name)
 
+    def prescan_at_scan(self, name: str) -> dict:
+        """Arm 2가 움직이기 전에 고정 카메라(+거울 가상 카메라)로 스캔 지점의 윗면과 가까운 옆면(+y)을 먼저 읽는다.
+        거울 가상 카메라 영상은 실물 45도 거울처럼 좌우를 뒤집어 저장해 prescan.py의 같은 좌우 뒤집기 경로를 탄다."""
+        if not self.prescan_enabled or self.prescan_cam_name not in self.cfg["cameras"]:
+            return {}
+        self.stats["prescan_calls"] += 1
+        k = self.stats["prescan_calls"]
+        b = self.cell.box(name)
+        top_rgb = self.cell.shoot(self.prescan_cam_name, subframes=24)["rgb"]
+        top_cam = self.cell.camera_model(self.prescan_cam_name)
+        save(f"prescan/{k:02d}_{name}_top.jpg", cv2.resize(top_rgb, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA))
+        top_roi = PrescanROI(flip_x=False, cam=top_cam)
+        mirror_roi = None
+        if self.prescan_mirror_cam_name and self.prescan_mirror_cam_name in self.cfg["cameras"]:
+            raw_mirror = self.cell.shoot(self.prescan_mirror_cam_name, subframes=24)["rgb"]
+            mirror_cam = self.cell.camera_model(self.prescan_mirror_cam_name)
+            # 시뮬레이션 가상 카메라는 정상 상을 찍으므로, 실물 거울처럼 좌우를 뒤집어 저장하고 같은 판독 경로에 넣는다.
+            mirror_rgb = np.ascontiguousarray(raw_mirror[:, ::-1]) if self.prescan_mirror_flip_x else raw_mirror
+            save(f"prescan/{k:02d}_{name}_mirror.jpg", cv2.resize(mirror_rgb, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA))
+            mirror_roi = PrescanROI(flip_x=self.prescan_mirror_flip_x, cam=mirror_cam, image=mirror_rgb)
+        results = run_prescan(top_rgb, b, top_roi, mirror_roi, min_px_per_bar=self.prescan_min_px)
+        hits = {f: r.code for f, r in results.items() if r.code is not None}
+        if hits:
+            self.stats["prescan_hits"] += 1
+        summary_parts = [
+            f"{f}/{r.source}:{'읽음 ' + r.code if r.code else ('없음' if r.reliable else '화질미달')}({r.px_per_bar:.1f}px)"
+            for f, r in results.items()
+        ]
+        log("사전 스캔", f"{name}: {', '.join(summary_parts)}", box=name,
+            results={f: {"code": r.code, "reliable": r.reliable, "px_per_bar": round(r.px_per_bar, 2), "source": r.source}
+                     for f, r in results.items()})
+        return results
+
     def find_barcode(self, name: str) -> tuple[str | None, np.ndarray, list[dict]]:
         """손목 카메라로 윗면을 보고, 못 읽으면 다른 면을 보고, 바코드 면이 위로 올 때까지 굴린다. 반환: (바코드, 윗면 외관 특징, 본 면 목록)
 
-        옆면은 먼 쪽, Arm 2 쪽, 벨트 방향 두 끝면 순서로 볼 자세가 있는 면만 본다. 5축은 팔 평면 밖으로 그리퍼를 돌리지 못해
-        대개 먼 쪽 면만 보인다. 윗면과 먼 쪽에 바코드가 없으면 굴리기 전에 제자리에서 180도 돌려 Arm 2 쪽 면을 먼 쪽에서 본다.
-        늘 먼 쪽 면을 올린다. 바코드가 먼 쪽이면 1번, Arm 2 쪽이면 돌린 뒤 1번, 바닥면이면 돌린 뒤 2번 굴린다.
-        끝면은 굴려 올릴 수 없어 읽은 값으로 판정한다.
-        self.code_on_top: 바코드를 지금 윗면에서 읽었는가.
-        self.seen_flats: 이 박스에서 손목 카메라로 본 면들 (파손 검사에 쓴다).
+        stage2.prescan이 켜져 있으면 Arm 2가 움직이기 전에 고정 카메라(+거울)로 윗면·가까운 옆면을 먼저 읽고,
+        화질 기준을 통과한 면만 seen에 넣어 불필요한 탐색과 확인용 180도 돌리기를 줄인다.
+        외관 특징(gallery)과 파손 검사(ref_flats)에 필요한 손목 윗면 사진은 계속 찍는다.
         """
-        self.seen_flats = (name, [])
-        seen: dict[str, str | None] = {}
-        shown, known, known_face, feature, turned, faced, quartered = [], None, None, None, False, False, False
-        self.code_on_top = False
-        rescan = True  # 제자리에서 돌리기만 했으면 윗면은 그대로라 다시 찍지 않는다
-        rolled = 0
-        for _ in range(9):
-            b = self.cell.box(name)
-            up = face_toward(b, (0, 0, 1))
-            if rescan or up not in seen:
-                is_first_shot = len(shown) == 0
-                code, feature = self.scan(name)
-                if is_first_shot and name not in self.first_pass_reads:
-                    want_code = ean13(self.cell.meta[name]["product"])[0]
-                    self.first_pass_reads[name] = (code == want_code)
-                seen[up] = code
-                shown.append({"face": up, "rolls": rolled, "result": code or "못 읽음"})
-            else:
-                code = seen[up]
-            rescan = True
-            if code:
-                self.code_on_top = True
-                self.inspect_far(name, code)
-                return code, feature, shown
-            if name in self.tracked and not known:
-                # 턴테이블에서 읽어 붙여 둔 바코드가 있다 (끝면 바코드처럼 굴려도 올라오지 않는 박스가 많다). 다시 찾으며 굴리지 않는다
-                log("Stage 2", f"{name}: 턴테이블에서 읽어 붙여 둔 바코드 {self.tracked[name]}가 있어 다른 면은 찾지 않는다", box=name)
-                return None, feature, shown
-            if known and known_face == up:
-                return known, feature, shown  # 올렸는데 윗면에서 못 읽었으면 그래도 읽어 둔 값을 쓴다
-            if not known:
-                for which in SIDE_VIEWS:
-                    face = face_toward(b, LOOK[which])
-                    if face in seen:
-                        continue
-                    got, flat, _ = self.wrist_read(name, which)
-                    if flat is None:
-                        continue
-                    seen[face] = got
-                    shown.append({"face": face, "rolls": rolled, "result": got or "못 읽음", "view": which})
-                    if got:
-                        known, known_face = got, face
-                        break
-            far, near = face_toward(b, (0, -1, 0)), face_toward(b, (0, 1, 0))
-            if known and known_face not in rollable_faces(b):
-                self.stats["end_reads"] += 1
-                log("Stage 2", f"{name}: {FACE_KO[known_face]}({known_face})에서 바코드 {known}를 읽음. 끝면은 굴려 올릴 수 없어 읽은 값으로 판정한다",
-                    box=name, face=known_face)
-                return known, feature, shown
-            if known and known_face == near and not faced:
-                log("Stage 2", f"{name}: 바코드가 Arm 2 쪽 {FACE_KO[near]}({near})에 있다. 제자리에서 180도 돌려 먼 쪽으로 보낸다", box=name)
-                faced = True
-                if self.turn_around(name):
-                    continue
-                # 돌리지 못하면 먼 쪽 면을 거듭 올려 Arm 2 쪽 면이 위로 오게 한다 (세 번 굴림)
-            left = [face for face in rollable_faces(b) if face not in seen]
-            ends = [face for face in FACES if face not in seen and face not in left and face not in rollable_faces(b)]
-            if not known and not left and ends and abs(float(b.dims[0] - b.dims[1])) < 3 and not quartered:
-                # 정육면체에 가까운 박스는 벨트 방향 끝으로 간 면도 90도 돌리면 굴려 올릴 수 있는 면이 된다 (손목 카메라는 끝 쪽을 거의 못 본다)
-                log("Stage 2", f"{name}: 굴려 올릴 수 있는 면에 바코드가 없다. 길이와 폭이 같은 박스라 제자리에서 90도 돌려 "
-                               f"벨트 방향 끝의 면 {ends}을 먼 쪽과 Arm 2 쪽으로 보낸다", box=name, unseen=ends)
-                quartered = True
-                if self.turn_quarter(name):
-                    rescan, faced, turned = False, False, False
-                    continue
-            if not known and not left:
-                break
-            if not known and near in left and not faced:
-                # Arm 2 쪽 면은 5축 손목 카메라로 보지 못한다. 굴려서 찾으면 그 면이 위로 오기까지 세 번 굴려야 하지만, 제자리에서
-                # 180도 돌리면 먼 쪽에서 보고 한 번만 굴리면 된다 (못 굴리는 박스도 읽은 값으로 판정할 수 있다)
-                log("Stage 2", f"{name}: 윗면과 먼 쪽 면에 바코드가 없다. 굴리기 전에 제자리에서 180도 돌려 Arm 2 쪽 "
-                               f"{FACE_KO[near]}({near})을 먼 쪽에서 본다", box=name, face=near)
-                faced = True
-                if self.turn_around(name):
-                    rescan = False
-                    continue
-            h, w = float(b.dims[2]), float(b.dims[1])
-            need, limit = math.degrees(math.atan2(w, h)) + ROLL_MARGIN, self.roll_limit(h, w)
-            if limit < need:
-                self.stats["unrollable"] += 1
-                log("Stage 2", f"{name}: 폭 {w:.0f}, 높이 {h:.0f}mm로 누운 박스는 {need - ROLL_MARGIN:.0f}도를 넘겨야 넘어가는데 {limit:.0f}도까지만 "
-                               f"굴릴 수 있다. 굴리지 않고 " + ("읽어 둔 바코드로 판정한다" if known else f"판정한다 (못 본 긴 면 {left})"),
-                    box=name, need=need, limit=limit, unseen=left)
-                break
-            log("Stage 2", f"{name}: " + (f"바코드가 먼 쪽 {FACE_KO[far]}({far})에 있다. 그 면이 위로 오게 굴린다" if known else
-                                         f"윗면과 본 옆면에 바코드가 없다. 아직 못 본 긴 면 {left}. 먼 쪽 {FACE_KO[far]}({far})을 위로 올린다"),
-                box=name, target=far)
-            rolled += 1
-            if not self.roll_up(name, far):
-                if known:
-                    # 바코드는 읽어 두었다. 올리지 못했어도 그 값으로 판정한다. 윗면이 바뀌었으면 외관은 새 윗면으로 비교한다
-                    # (seed 1: 굴리기 전에 찍은 옆면 사진으로 외관을 비교하고 신상품 등록 사진으로도 남겼다)
-                    now_up = face_toward(self.cell.box(name), (0, 0, 1))
-                    if now_up != up:
-                        code, feature = self.scan(name)
-                        shown.append({"face": now_up, "rolls": rolled, "result": code or "못 읽음"})
-                        if code:
-                            self.code_on_top = True
-                            return code, feature, shown
-                    return known, feature, shown
-                if face_toward(self.cell.box(name), (0, 0, 1)) == up:
-                    if turned:
-                        now = self.cell.box(name)
-                        ends = [face for face in FACES if face not in seen and face not in rollable_faces(now)]
-                        if ends and abs(float(now.dims[0] - now.dims[1])) < 3 and not quartered:
-                            # 정육면체는 90도 돌리면 벨트 방향 끝의 면을 먼 쪽에서 보고 읽을 수 있다 (seed 1: 옆면 바코드를 못 보고 판정)
-                            log("Stage 2", f"{name}: 반대로도 넘어가지 않았다. 길이와 폭이 같은 박스라 제자리에서 90도 돌려 벨트 방향 끝의 면 "
-                                           f"{ends}을 먼 쪽과 Arm 2 쪽으로 보낸다", box=name, unseen=ends)
-                            quartered = True
-                            if self.turn_quarter(name):
-                                rescan, faced, turned = False, False, False
-                                continue
-                        log("Stage 2", f"{name}: 반대로도 넘어가지 않았다. 못 본 긴 면 {left}을 남기고 판정한다", box=name, unseen=left)
-                        break
-                    # 속 물건이 Arm 2 쪽 반대편으로 쏠리면 넘어가는 각이 커진다. 180도 돌려 놓으면 쏠림이 Arm 2 쪽으로 와서 작아진다
-                    log("Stage 2", f"{name}: 굴렸지만 넘어가지 않았다. 스캔 지점에서 180도 돌려 반대쪽 면부터 굴린다", box=name)
-                    turned = True
-                    if not self.turn_around(name):
-                        break
-        return known, feature, shown
+        class _FindBarcodeOps:
+            def reset_seen_flats(inner, n: str) -> None:
+                self.seen_flats = (n, [])
 
-    def judge_at_scan(self, name: str) -> None:
-        """스캔 지점의 박스: 바코드를 찾아 위로 맞추고, 결과가 바뀔 수 있는 경우만 검사 카메라에 못 본 면을 보인 뒤 판정한다."""
-        self.stats["scanned"] += 1
-        with self.film(f"wrist_{name}", "wrist", 6, (480, 360)):
-            code, feature, shown = self.find_barcode(name)
+            def box(inner, n: str) -> Box:
+                return self.cell.box(n)
+
+            def prescan(inner, n: str) -> dict:
+                return self.prescan_at_scan(n)
+
+            def scan(inner, n: str):
+                return self.scan(n)
+
+            def record_first_pass(inner, n: str, read_code: str | None) -> None:
+                if n not in self.first_pass_reads:
+                    want_code = ean13(self.cell.meta[n]["product"])[0]
+                    self.first_pass_reads[n] = (read_code == want_code)
+
+            def inspect_far(inner, n: str, c: str) -> None:
+                self.inspect_far(n, c)
+
+            def is_tracked(inner, n: str) -> bool:
+                return n in self.tracked
+
+            def tracked_code(inner, n: str) -> str:
+                return self.tracked[n]
+
+            def wrist_read(inner, n: str, which: str):
+                return self.wrist_read(n, which)
+
+            def inc_stat(inner, key: str) -> None:
+                self.stats[key] += 1
+
+            def log_stage2(inner, n: str, text: str, **kw) -> None:
+                log("Stage 2", text, box=n, **kw)
+
+            def turn_around(inner, n: str) -> bool:
+                return self.turn_around(n)
+
+            def turn_quarter(inner, n: str) -> bool:
+                return self.turn_quarter(n)
+
+            def roll_limit(inner, h: float, w: float) -> float:
+                return self.roll_limit(h, w)
+
+            def roll_up(inner, n: str, far: str) -> bool:
+                return self.roll_up(n, far)
+
+        code, feature, shown, code_on_top = run_find_barcode(
+            _FindBarcodeOps(), name, prescan_enabled=self.prescan_enabled, roll_margin=ROLL_MARGIN
+        )
+        self.code_on_top = code_on_top
+        return code, feature, shown
+
+    def _record_inspect_barcode(self, name: str, ins_code: str, ins_face: str | None) -> bool:
+        """검사 카메라에서 처음 바코드를 읽었을 때 기록하고, 굴려 올릴 수 없는 면인지 반환한다."""
+        b_now = self.cell.box(name)
+        unrollable = bool(ins_face and ins_face not in rollable_faces(b_now))
+        if unrollable:
+            self.stats["end_reads"] += 1
+            log("Stage 2", f"{name}: 검사 카메라에서 {FACE_KO[ins_face]}({ins_face}) 바코드 {ins_code}를 읽음. "
+                           f"끝면은 굴려 올릴 수 없어 읽은 값으로 판정한다", box=name, face=ins_face)
+        else:
+            log("Stage 2", f"{name}: 검사 카메라에서 {FACE_KO.get(ins_face, ins_face)}({ins_face}) 바코드 {ins_code}를 읽음. "
+                           f"읽은 값으로 판정한다", box=name, face=ins_face)
+        return unrollable
+
+    def _evaluate_and_record(self, name: str, code: str | None, appearance: tuple[int | None, float],
+                             shown: list[dict], note: str) -> tuple[dict, list]:
+        """최종 파손 검사, 판정, 통계·판정 로그 기록을 수행한다 (기존 경로와 one-grip 경로 공용)."""
         m = self.cell.meta[name]
-        appearance = self.gallery.nearest(feature, m["size"])  # 위 카메라로 잰 크기가 맞는 상품끼리 (크기는 정답값)
-        note = ""
-        if code is None and name in self.tracked:
-            code, note = self.tracked[name], f"바코드는 턴테이블에서 읽어 붙여 둔 {self.tracked[name]}"
-        seen_now = list(self.seen_flats[1]) if self.seen_flats is not None and self.seen_flats[0] == name else []
-        need_inspect = True
-        if code is not None:
-            if code not in self.db:
-                need_inspect = False  # 신상품은 어차피 턴테이블로 가서 12방향을 찍는다
-            else:
-                pid = self.db[code]
-                pre_damage, _, _ = self.check_flats_damage(name, pid, seen_now, save_imgs=False)
-                pre_verdict = judge(code, self.db, appearance, MATCH_THRESHOLD, pre_damage > MIN_AREA)
-                has_ins_refs = any(k[0] == pid and k[1] == "inspect" for k in self.ref_flats)
-                need_inspect = pre_verdict["result"] == "normal" and has_ins_refs
-        if need_inspect:
-            ins_code, ins_face, ins_shown, dropped = self.show_at_inspect(name, known_code=code, appearance=appearance)
-            if dropped:
-                self.seen_flats = None
-                return
-            shown = shown + ins_shown
-            if code is None and ins_code is not None:
-                code = ins_code
-                b_now = self.cell.box(name)
-                if ins_face and ins_face not in rollable_faces(b_now):
-                    self.stats["end_reads"] += 1
-                    log("Stage 2", f"{name}: 검사 카메라에서 {FACE_KO[ins_face]}({ins_face}) 바코드 {code}를 읽음. "
-                                   f"끝면은 굴려 올릴 수 없어 읽은 값으로 판정한다", box=name, face=ins_face)
-                else:
-                    log("Stage 2", f"{name}: 검사 카메라에서 {FACE_KO.get(ins_face, ins_face)}({ins_face}) 바코드 {code}를 읽음. "
-                                   f"읽은 값으로 판정한다", box=name, face=ins_face)
-        self.cell.arms["arm2"].park()
         damage, faces_checked, damage_face = 0.0, [], None
         seen_for_table = list(self.seen_flats[1]) if self.seen_flats is not None and self.seen_flats[0] == name else []
         if code in self.db and seen_for_table:
@@ -2605,11 +2570,207 @@ class LineFlow(Stage1Planning, flow.Flow):
             faces_checked=faces_checked, again=self.reinducted.get(name, 0),
             first_pass_read=self.first_pass_reads.get(name, False),
             final_read=self.final_barcode_reads.get(name, False))
+        return verdict, seen_for_table
+
+    def _finish_normal_on_belt(self, name: str) -> None:
+        m = self.cell.meta[name]
+        self.discharge(name)
+        up = face_toward(self.cell.box(name), (0, 0, 1))
+        again = " 다시 올린 뒤" if self.reinducted.get(name) else ""
+        self.outcome(name, "normal", f"{again} 벨트 끝으로 내보냄 (위를 보는 면 {up}, 바코드 면 {m['barcode']})".strip())
+
+    def _exit_spot_for_held(self, name: str, box_in_grip: np.ndarray, yaw0: float,
+                            turns: tuple[float, ...]) -> tuple[float, float] | None:
+        """들고 있는 정상 상자를 바로 내려놓을 벨트 하류 배출 자리. 닿지 않거나 막혀 있으면 None."""
+        belt_end = self.cfg["belt"]["center_x"] + self.cfg["belt"]["length"] / 2
+        b = self.cell.box(name)
+        ex = exit_place_x(self.scan_xy[0], belt_end, EXIT_X, b.dims[0])
+        if ex is None:
+            return None
+        ey = float(self.scan_xy[1])
+        for o in self.belt_boxes():
+            if o.id == name:
+                continue
+            if abs(o.center[0] - ex) < (b.dims[0] + o.dims[0]) / 2 + 10.0 and abs(o.center[1] - ey) < (b.dims[1] + o.dims[1]) / 2 + 10.0:
+                return None
+        arm = self.cell.arms["arm2"]
+        tcp = self.tcp_of(name)
+        axis = b.lying[0]
+        held = math.atan2(box_in_grip[1, axis], box_in_grip[0, axis])
+        goal = np.array([ex, ey, self.z0 + b.dims[2] / 2 + 1.0])
+        for turn in turns:
+            fy = math.remainder(yaw0 - held + turn, 2 * math.pi)
+            point = goal - rot_z(fy) @ box_in_grip[:3, 3]
+            if arm.kin.solve_down(point, fy, tcp) is not None and self.release_tcp(arm, point, fy, self.held_dims(name)[0]) is not None:
+                return (ex, ey)
+        return None
+
+    def _place_held_to_exit(self, name: str, box_in_grip: np.ndarray, yaw0: float, turns: tuple[float, ...]) -> None:
+        arm = self.cell.arms["arm2"]
+        xy = self._exit_spot_for_held(name, box_in_grip, yaw0, turns)
+        if xy is None:
+            self._place_held_at_scan(name, box_in_grip, yaw0, turns)
+            self._finish_normal_on_belt(name)
+            return
+        self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
+        if self.check_hold(arm, name, box_in_grip, "한 번 집기 하류 배출 이동 직전") > 40:
+            self.dropped(name, "한 번 집기 하류 배출 이동")
+            return
+        try:
+            self.place(arm, name, box_in_grip, xy, yaw0, self.z0, turns=turns)
+        except Unreachable as error:  # 놓기 전에 경로가 막히면 상자를 아직 들고 있으므로 스캔 지점에 놓는다
+            log("Stage 2", f"{name}: 하류 배출 자리로 가는 경로가 풀리지 않음 ({error}). 스캔 지점에 놓는다", box=name)
+            self._place_held_at_scan(name, box_in_grip, yaw0, turns)
+            self._finish_normal_on_belt(name)
+            return
+        now = self.cell.box(name)
+        off = float(np.linalg.norm(now.center[:2] - np.array(xy)))
+        if off > 20 or now.tilt > MAX_TILT:
+            if now.tilt > MAX_TILT or off > 80:
+                raise RuntimeError(f"한 번 집기 하류 배출 놓기: {name}이 목표에서 {off:.0f}mm, {math.degrees(now.tilt):.0f}도 기운 채 놓임")
+            log("Stage 2", f"{name}: 하류 배출 자리에 어긋나게 놓임({off:.0f}mm). 스캔 지점에 다시 놓는다", box=name)
+            self.stats["replaced"] += 1
+            self.recenter(name, "한 번 집기 배출 후", yaw=yaw0, retry=False)
+        else:
+            self.stats["one_grip_to_exit"] += 1
+            log("Stage 2", f"{name}: 한 번 집기로 하류 배출 자리 x {xy[0]:.0f}에 바로 놓음 (오차 {off:.1f}mm)", box=name, exit_xy=list(xy))
+        self._finish_normal_on_belt(name)
+
+    def _place_held_to_turntable(self, name: str, box_in_grip: np.ndarray, verdict: dict,
+                                 feature: np.ndarray, seen_for_table: list) -> None:
+        arm = self.cell.arms["arm2"]
+        if not self.backgrounds:
+            self.empty_turntable()
+        with self.aside("arm1"):
+            self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
+            if self.check_hold(arm, name, box_in_grip, "한 번 집기 턴테이블 이동 직전") > 40:
+                self.dropped(name, "한 번 집기 턴테이블 이동")
+                return
+            self.place(arm, name, box_in_grip, self.cfg["turntable"]["center_xy"], 0.0, self.z0)
+        b = self.cell.box(name)
+        off = float(np.linalg.norm(b.center[:2] - self.cfg["turntable"]["center_xy"]))
+        if off > 20 or b.tilt > MAX_TILT:
+            raise RuntimeError(f"{name}을 턴테이블에 놓지 못했다 (가운데에서 {off:.0f}mm, {math.degrees(b.tilt):.0f}도 기움)")
+        self.stats["one_grip_to_table"] += 1
+        log("Stage 3", f"Arm 2가 한 번 집기로 {name}을 턴테이블로 바로 옮김: 가운데에서 {off:.1f}mm", box=name)
+        self.start_table_job(name, verdict, feature, seen_for_table)
+
+    def _place_held_to_tray(self, name: str, box_in_grip: np.ndarray, kind: str, verdict: dict) -> None:
+        tray = next(t for t in self.cfg["isolation"]["trays"] if t["name"] == flow.TRAYS[kind])
+        arm = self.cell.arms["arm2"]
+        with self.aside("arm1"):
+            self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
+            if self.check_hold(arm, name, box_in_grip, "한 번 집기 격리 트레이 이동 직전") > 40:
+                self.dropped(name, "한 번 집기 격리 트레이 이동")
+                return
+            self.place(arm, name, box_in_grip, tray["xy"], 0.0, self.z0)
+        self.finished.add(name)
+        self.stats["one_grip_to_tray"] += 1
+        log("격리", f"Arm 2가 한 번 집기로 {name}을 {tray['name']} 트레이로 바로 옮김", box=name, tray=tray["name"])
+        self.outcome(name, verdict["result"], f"다시 올린 뒤에도 예외. {tray['name']} 트레이로 바로 격리")
+
+    def judge_at_scan(self, name: str) -> None:
+        """스캔 지점의 박스: 바코드를 찾아 위로 맞추고, 결과가 바뀔 수 있는 경우만 검사 카메라에 못 본 면을 보인 뒤 판정한다."""
+        self.stats["scanned"] += 1
+        with self.film(f"wrist_{name}", "wrist", 6, (480, 360)):
+            code, feature, shown = self.find_barcode(name)
+        m = self.cell.meta[name]
+        appearance = self.gallery.nearest(feature, m["size"])  # 위 카메라로 잰 크기가 맞는 상품끼리 (크기는 정답값)
+        note = ""
+        if code is None and name in self.tracked:
+            code, note = self.tracked[name], f"바코드는 턴테이블에서 읽어 붙여 둔 {self.tracked[name]}"
+        seen_now = list(self.seen_flats[1]) if self.seen_flats is not None and self.seen_flats[0] == name else []
+        need_inspect = True
+        if code is not None:
+            if code not in self.db:
+                need_inspect = False  # 신상품은 어차피 턴테이블로 가서 12방향을 찍는다
+            else:
+                pid = self.db[code]
+                pre_damage, _, _ = self.check_flats_damage(name, pid, seen_now, save_imgs=False)
+                pre_verdict = judge(code, self.db, appearance, MATCH_THRESHOLD, pre_damage > MIN_AREA)
+                has_ins_refs = any(k[0] == pid and k[1] == "inspect" for k in self.ref_flats)
+                need_inspect = pre_verdict["result"] == "normal" and has_ins_refs
+        if need_inspect and self.one_grip:
+            b_pre = self.cell.box(name)
+            gap = abs(self.cfg["turntable"]["center_xy"][0] - self.riser[0][0]) - 56
+
+            class _OneGripOps:
+                def show_at_inspect(inner, n, **kw):
+                    return self.show_at_inspect(n, **kw)
+
+                def clear_seen_flats(inner):
+                    self.seen_flats = None
+
+                def record_inspect_barcode(inner, n, ic, iface):
+                    return self._record_inspect_barcode(n, ic, iface)
+
+                def check_held_dropped(inner, n, bg, phase):
+                    return self.check_hold(self.cell.arms["arm2"], n, bg, phase) > 40
+
+                def dropped(inner, n, phase):
+                    self.dropped(n, phase)
+
+                def evaluate_and_record(inner, n, c, app, sh, nt):
+                    verdict, seen_for_table = self._evaluate_and_record(n, c, app, sh, nt)
+                    return verdict, feature, seen_for_table
+
+                def park_arm2(inner):
+                    self.cell.arms["arm2"].park()
+
+                def finish_unheld(inner, n, verdict, feat, flats):
+                    if verdict["result"] == "normal":
+                        self._finish_normal_on_belt(n)
+                    else:
+                        self.stage3(n, verdict, feat, flats)
+
+                def is_table_busy(inner):
+                    return self.table_job is not None
+
+                def place_held_to_turntable(inner, n, bg, verdict, feat, flats):
+                    self._place_held_to_turntable(n, bg, verdict, feat, flats)
+
+                def place_held_to_tray(inner, n, bg, kind, verdict):
+                    self._place_held_to_tray(n, bg, kind, verdict)
+
+                def place_held_to_exit(inner, n, bg, y0, tr):
+                    self._place_held_to_exit(n, bg, y0, tr)
+
+                def place_held_to_scan(inner, n, bg, y0, tr):
+                    self._place_held_at_scan(n, bg, y0, tr)
+
+                def finish_normal_on_belt(inner, n):
+                    self._finish_normal_on_belt(n)
+
+                def stage3(inner, n, verdict, feat, flats):
+                    self.stage3(n, verdict, feat, flats)
+
+            run_one_grip_flow(
+                _OneGripOps(),
+                name,
+                code=code,
+                appearance=appearance,
+                shown=shown,
+                note=note,
+                code_on_top=self.code_on_top,
+                dims=b_pre.dims,
+                turntable_gap=gap,
+                reinducted=bool(self.reinducted.get(name)),
+                can_place_exit_fn=lambda n, bg, y0, tr: self._exit_spot_for_held(n, bg, y0, tr) is not None,
+            )
+            return
+        if need_inspect:
+            ins_code, ins_face, ins_shown, dropped = self.show_at_inspect(name, known_code=code, appearance=appearance)
+            if dropped:
+                self.seen_flats = None
+                return
+            shown = shown + ins_shown
+            if code is None and ins_code is not None:
+                code = ins_code
+                self._record_inspect_barcode(name, ins_code, ins_face)
+        self.cell.arms["arm2"].park()
+        verdict, seen_for_table = self._evaluate_and_record(name, code, appearance, shown, note)
         if verdict["result"] == "normal":
-            self.discharge(name)
-            up = face_toward(self.cell.box(name), (0, 0, 1))
-            again = " 다시 올린 뒤" if self.reinducted.get(name) else ""
-            self.outcome(name, "normal", f"{again} 벨트 끝으로 내보냄 (위를 보는 면 {up}, 바코드 면 {m['barcode']})".strip())
+            self._finish_normal_on_belt(name)
         else:
             self.stage3(name, verdict, feature, seen_for_table)
 

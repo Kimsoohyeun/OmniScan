@@ -318,7 +318,8 @@ class Scene:
         mat.CreateSurfaceOutput().ConnectToSource(surf.CreateOutput("surface", Sdf.ValueTypeNames.Token))
         return mat
 
-    def camera(self, name: str, eye_mm, target_mm, hfov: float, res, up=(0, 0, 1), parent: str = "/World/Cameras") -> str:
+    def camera(self, name: str, eye_mm, target_mm, hfov: float, res, up=(0, 0, 1), parent: str = "/World/Cameras",
+               clip_near: float = 0.01) -> str:
         """eye와 target은 parent 좌표 (mm). parent가 팔의 링크면 카메라가 그 링크를 따라 움직인다."""
         path = f"{parent}/{name}"
         cam = UsdGeom.Camera.Define(self.stage, path)
@@ -326,7 +327,7 @@ class Scene:
         cam.CreateHorizontalApertureAttr(aperture)
         cam.CreateVerticalApertureAttr(aperture * res[1] / res[0])
         cam.CreateFocalLengthAttr(aperture / (2 * math.tan(math.radians(hfov / 2))))
-        cam.CreateClippingRangeAttr(Gf.Vec2f(0.01, 20))
+        cam.CreateClippingRangeAttr(Gf.Vec2f(float(clip_near), 20))
         view = Gf.Matrix4d().SetLookAt(Gf.Vec3d(*mm(*eye_mm)), Gf.Vec3d(*mm(*target_mm)), Gf.Vec3d(*up))
         UsdGeom.Xformable(cam).AddTransformOp().Set(view.GetInverse())
         return path
@@ -507,7 +508,13 @@ def line_cameras(s: Scene, cfg: dict, links: dict) -> dict[str, tuple[str, list]
             continue
         eye = np.array(c["eye"], float) + [0, 0, z0]
         target = np.array(c["target"], float) + [0, 0, z0]
-        cams[name] = (s.camera(name, eye, target, c["hfov"], c["resolution"], tuple(c.get("up", (0, 0, 1)))), c["resolution"])
+        cams[name] = (
+            s.camera(
+                name, eye, target, c["hfov"], c["resolution"], tuple(c.get("up", (0, 0, 1))),
+                clip_near=float(c.get("clip_near", 0.01)),
+            ),
+            c["resolution"],
+        )
         if "mount_xy" in c:
             camera_mount(s, name, eye, (target - eye) / np.linalg.norm(target - eye), c["mount_xy"])
         elif "plate_size" in c:
