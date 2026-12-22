@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 import math
 import sys
 import unittest
@@ -41,6 +43,7 @@ from stage2_logic import (  # noqa: E402
     update_handling_cards,
 )
 from surface_check import MIN_AREA, damage_score  # noqa: E402
+import trials  # noqa: E402
 
 
 def _rot_x(deg: float) -> np.ndarray:
@@ -630,6 +633,45 @@ class TestHarvestStage2Integration(unittest.TestCase):
         fast_cfg = load_config("workcell_stage2_fast.yaml")
         self.assertIsNone((base_cfg.get("stage2") or {}).get("harvest_dir"))
         self.assertEqual(fast_cfg["stage2"]["harvest_dir"], "harvest")
+
+
+class TestTrialsFixedProductFace(unittest.TestCase):
+    # 변경 전 trials.make_pile(seed, cfg, density) 출력의 정확한 SHA-256 스냅샷
+    BASELINE_HASHES = {
+        (0, None): "30dbcd35af4cbf8a3a425436b5abcb51e7a60fa451c4bc8e3d387bdd5f805272",
+        (1, None): "3837529d4fa028d707c9b9d18e35fff657a08df6f4b2ba46c0852bc40db8d33e",
+        (7, None): "575ed5b3b72ee423bc123c9a9792f0d24f14eb98429c6a3c59369b7aa02b0f51",
+        (100, "low"): "9445d9b41e510ea9ef434a1160c8697d7478b6d5ef51ef597188fdf4cbf5047f",
+        (100, "mid"): "e5b1c9891610b1c50c68df3f9505c874b5000f32244ff92ce0284467b1f748e9",
+        (100, "high"): "d63e52536cef7e443bf477e02b21038b9bfa440a0cb28db082cb82af9da5a5c2",
+    }
+
+    def test_default_mode_produces_exact_same_pile_as_before(self) -> None:
+        cfg = load_config("workcell_line.yaml")
+        for (seed, density), want_hash in self.BASELINE_HASHES.items():
+            with self.subTest(seed=seed, density=density):
+                pile_default = trials.make_pile(seed, cfg, density=density)
+                pile_explicit = trials.make_pile(seed, cfg, density=density, fixed_product_face=False)
+                self.assertEqual(pile_default, pile_explicit)
+                got_hash = hashlib.sha256(json.dumps(pile_default, sort_keys=True).encode()).hexdigest()
+                self.assertEqual(got_hash, want_hash)
+
+    def test_fixed_product_face_keeps_same_face_within_and_across_seeds(self) -> None:
+        cfg = load_config("workcell_line.yaml")
+        seen_by_product: dict[int, set[str]] = {}
+        for density in (None, "low", "mid", "high"):
+            for seed in range(5):
+                pile = trials.make_pile(seed, cfg, density=density, fixed_product_face=True)
+                for entry in pile:
+                    if entry["barcode"] == "none":
+                        continue
+                    p = entry["product"]
+                    want = trials.product_barcode_face(p, cfg)
+                    self.assertEqual(entry["barcode"], want)
+                    seen_by_product.setdefault(p, set()).add(entry["barcode"])
+        self.assertGreaterEqual(len(seen_by_product), 5)
+        for p, faces in seen_by_product.items():
+            self.assertEqual(len(faces), 1, f"상품 {p}에 서로 다른 바코드 면이 섞임: {faces}")
 
 
 if __name__ == "__main__":
