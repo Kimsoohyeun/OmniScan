@@ -103,7 +103,7 @@ _extra.add_argument("--push-model", default="",
                     help="Arm 1 밀기 후보에 순위를 매길 학습 모델 (push_learn.py train 결과). 규칙 검사를 통과한 후보 안에서만 고른다")
 extra, _ = _extra.parse_known_args()
 args = flow.args
-BELT_CLEAR = 40.0  # 벨트 위 박스 위로 들고 지나갈 때의 여유. 15mm에서 턴테이블→스캔 지점 운반 중 벨트 위 박스를 건드리고 든 박스가 54도 돌았다
+from place_path import BELT_CLEAR  # noqa: E402
 EXIT_X = 185.0  # 판정이 끝난 박스가 여기를 지나면 벨트 끝에서 다음 공정으로 넘어간 것으로 본다
 ASIDE_PAN = {"arm1": 45.0, "arm2": -20.0}  # 턴테이블을 다른 팔이 쓸 때 비켜 두는 어깨 각. 옮기는 팔의 관절과 박스가 다른 팔의 링크 축
 # (손가락 끝까지)에서 37mm → 83~85mm. 처음에 고른 Arm 1 -45는 손가락 끝을 경로 쪽으로 내밀어 10mm였고, 실제로 옮기던 박스를 떨어뜨렸다
@@ -2033,7 +2033,9 @@ class LineFlow(Stage1Planning, flow.Flow):
         self._log_planned("집기", b.id)
         grasp_fn = self.arm1_grasps_direct if direct_fallback else self.arm1_grasps
         if self.perception == "gt":
-            refresh = lambda n=b.id: grasp_fn(self.cell.box(n), self.cell.pile(), max_tilt=max_tilt)  # noqa: E731
+            def refresh(n=b.id):
+                new_b, new_boxes = self.cell.box(n), self.cell.pile()
+                return self.placement_grasps(new_b, grasp_fn(new_b, new_boxes, max_tilt=max_tilt), new_boxes, slot)
         else:
             def refresh(n=b.id):
                 arm.park()
@@ -2045,7 +2047,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                     log("집기", f"{n} 재집기 인지에서 보이지 않아 중단한다", box=n)
                     return []
                 self._log_planned("재집기", n)
-                return grasp_fn(new_b, new_boxes, max_tilt=max_tilt)
+                return self.placement_grasps(new_b, grasp_fn(new_b, new_boxes, max_tilt=max_tilt), new_boxes, slot)
         with self.using_perceived(boxes, b):
             box_in_grip = self.grasp_box(arm, b.id, options, record=True, refresh=refresh)
             if self._lift_aborted:

@@ -9,6 +9,7 @@ import numpy as np
 import perception as perc
 from cell_logic import (FINGER_SPAN, FIXED_CLEAR, MAX_TILT, MOVING_CLEAR, PUSH_GAP, Box, Push, Tray,
                         _blocked, _sep_axis_overlap, covered, grasps, grip_depth, moved, pushes, rect)
+from place_path import BELT_CLEAR, CLEAR_ABOVE, high_place_candidates, release_offset
 from so101 import FIXED_GAP, GRIP_DEPTH, pusher_tcp, rot_z
 
 LINE_GAP = 20.0  # 늘어놓을 때 앞뒤 박스 사이 (벨트 방향)
@@ -101,7 +102,7 @@ class Stage1Planning:
         """반 길이가 half인 박스를 놓을 수 있는 가장 상류 자리. 긴 박스는 벨트 시작 밖으로 나가지 않게 더 하류에 놓는다."""
         return max(SLOT_MIN_X, self.belt_start + half + BELT_END_CLEAR)
 
-    def free_slot(self, boxes: list[Box], moving: str, max_x: float | None = None, check_depth: bool = False, *, off_belt: Box | None = None) -> float | None:
+    def free_slot(self, boxes: list[Box], moving: str, max_x: float | None = None, check_depth: bool = False, *, off_belt: Box | None = None, available=None) -> float | None:
         """moving을 놓을 빈자리. 다른 박스와 벨트 방향 구간이 LINE_GAP 이상 떨어진 곳 중 가장 하류. 없으면 간격을 좁혀 다시 찾는다.
         check_depth가 참(인지 모드)이면 같은 인지 호출의 잡음 깊이로 발자국 안에 미검출 박스가 없는지 한 번 더 확인한다."""
         spans = [x_span(o) for o in boxes if o.id != moving]
@@ -134,7 +135,8 @@ class Stage1Planning:
                                         f"{n_high}/{n_valid}개가 있어 빈자리가 아닌 것으로 보고 건너뜀",
                                 mode=self.perception, box=moving, slot=x, high_pts=n_high, valid_pts=n_valid)
                             continue
-                    return x
+                    if available is None or available(x, gap):
+                        return x
         return None
 
     def _reachable_at(self, arm: str, b: Box, boxes: list[Box], depth: float, max_tilt: float) -> list:
@@ -305,18 +307,51 @@ class Stage1Planning:
         count, at = self.pick_fails.get(b.id, (0, b.center))
         return count if np.linalg.norm(b.center - at) < 5 else 0
 
+    def placement_grasps(self, b, options, boxes, slot):
+        """집은 점을 박스와 함께 돌려 놓기·손 빼기 경로가 풀리는 후보를 남긴다."""
+        kin = self.kinematics["arm1"]
+        turns = tuple(k * math.pi / 2 for k in range(4)) if b.dims[0] - b.dims[1] < 1 else (0.0, math.pi)
+        valid = []
+        for g in options:
+            tcp = self.grip_offset(b.dims[1])
+            to_grip = rot_z(-g.finger_yaw)
+            offset = to_grip @ (b.center - g.point)
+            held = b.yaw - g.finger_yaw
+            extra_z = max(0.0, b.center[2] - b.bottom - b.dims[2] / 2) if b.tilt > MAX_TILT else 0.0
+            surface = self.z0 + extra_z
+            goal = np.array([slot, 0.0, surface + b.dims[2] / 2 + 1])
+            grip_height = g.point[2] - b.bottom
+            tops = [o.top + BELT_CLEAR for o in boxes if o.id != b.id]
+            want = max(surface + CLEAR_ABOVE, self.z0 + CLEAR_ABOVE, *tops) + grip_height
+            lift_goal = max(want, self.z0 + 40 + CLEAR_ABOVE + grip_height, g.point[2] + 30)
+            start = g.point + [0, 0, 30]
+            while lift_goal > start[2] and kin.solve_down([*start[:2], lift_goal], g.finger_yaw, tcp) is None:
+                lift_goal -= 5
+            start[2] = max(start[2], lift_goal)
+            release = lambda p, fy: release_offset(kin, self.grip_offset, p, fy, b.dims[1])  # noqa: E731
+            if high_place_candidates(kin, tcp, release, start, g.finger_yaw, goal, 0.0, held, offset, turns, want):
+                valid.append(g)
+        return valid
+
     def choose_slot(self, boxes, pickable, presorted=False):
         if not presorted:
             pickable.sort(key=lambda x: (-round(x[0].top), abs(x[1][0].shift)))
         margin = self.cfg.get("recovery_slot_margin_mm", 0) if self.perception == "model" else 0
-        for b, g in pickable:
+        for b, grasps_at_box in pickable:
+            options = grasps_at_box
+
+            def available(slot, _gap):
+                nonlocal options
+                options = self.placement_grasps(b, grasps_at_box, boxes, slot)
+                return bool(options)
+
             if margin:
-                slot = self.free_slot(boxes, b.id, max_x=max(self.slot_xs) - margin, check_depth=True)
+                slot = self.free_slot(boxes, b.id, max_x=max(self.slot_xs) - margin, check_depth=True, available=available)
                 if slot is not None:
-                    return b, g, slot
-            slot = self.free_slot(boxes, b.id, check_depth=self.perception != "gt")
+                    return b, options, slot
+            slot = self.free_slot(boxes, b.id, check_depth=self.perception != "gt", available=available)
             if slot is not None:
-                return b, g, slot
+                return b, options, slot
         return None
 
     def observe(self, depth, masks, side_depth=None):
