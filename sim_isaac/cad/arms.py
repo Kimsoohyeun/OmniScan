@@ -1,6 +1,6 @@
-"""푸셔, 비교 게이지, 팔 받침과 작은 손목 부품."""
+"""비교 게이지, 팔 받침과 작은 손목 부품."""
 
-from build123d import Axis, fillet
+from build123d import Axis
 from math import atan2, degrees
 
 from .geometry import Hole, Model, box, cylinder, double_d, prism, slot
@@ -37,26 +37,6 @@ def hole_gauge(_):
     for x, size in zip((-17, -6, 6, 17), CLEARANCE):
         model.bore(size, (x, 0, 0), "z", 4)
     model.wall("게이지 판", (0.4, -1.1, 0), (0.4, -1.1, 4))
-    return model
-
-
-def pusher(thickness):
-    # 삽입은 +Y에서 시작한다. 턱은 양쪽 끝의 마지막 3 mm만 덮는다.
-    shape = box(40, 6, 24, y=-11) + box(32, 23, 17, y=2.5, z=4)
-    junction = [edge for edge in shape.edges().filter_by(Axis.X)
-                if abs(edge.center().Y + 8) < 0.01 and 3 < edge.center().Z < 5]
-    shape = fillet(junction, radius=3)
-    slot_floor = 8
-    shape -= prism([(-11.75, -8, slot_floor), (11.75, -8, slot_floor),
-                    (16.5, 14.1, slot_floor), (-16.5, 14.1, slot_floor)],
-                   thickness, (0, 0, 1))
-    shape -= box(27, 24, 8, y=3, z=slot_floor + thickness - 1.5)
-    shape -= box(17, 18, 0.5, y=3, z=slot_floor - 0.5)
-    for y in (-3, 6):
-        shape -= box(40.2, 4, 1.55, y=y, z=3.95)
-    model = Model(shape)
-    model.wall("푸셔 판", (0, -14, 16), (0, -8, 16))
-    model.wall("폼테이프 아래", (0, 2, 4), (0, 2, 7.5))
     return model
 
 
