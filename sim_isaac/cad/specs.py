@@ -5,8 +5,17 @@ from math import radians, tan
 
 BELT_Z = 75.0
 BELT_WIDTH = 85.0
-FRAME_WIDTH = 100.6
+FRAME_WIDTH = 100.0
+FRAME_FLANGE_REACH = 4.5
+FRAME_FLANGE_THICKNESS = 1.5
+FRAME_FLANGE_BOTTOM_Z = BELT_Z - 24
+FRAME_FLANGE_TOP_Z = FRAME_FLANGE_BOTTOM_Z + FRAME_FLANGE_THICKNESS
+FRAME_RAIL_Z = BELT_Z - 2.5
 CRADLE_LIFT = (17, 40)
+CRADLE_DEPTH = (25, 38)
+CRADLE_INNER_WIDTH = 112
+CRADLE_WALL = 7
+CRADLE_RIM = 12
 SHIMS = (0.5, 1.0, 2.0, 3.0)
 ARM_Z = BELT_Z + 50
 ARM_AXES_X = (-125, 125)
@@ -25,9 +34,15 @@ MAST_TOP_Z = 177
 MAST_HINGE_Z = 193
 TRAY_HINGE = (-13, 7)
 TRAY_BOARD_Y = 14
-GUIDE_CLAMP_X = (-40, 40)
-CLAMP_BACK_Y = 13.5
-CLAMP_M3_Z = 13
+GUIDE_LENGTH = 110
+GUIDE_THICKNESS = 4
+GUIDE_RISE = 8
+GUIDE_RISE_TOLERANCE = 1.5
+GUIDE_HEIGHT = BELT_Z - FRAME_FLANGE_TOP_Z + GUIDE_RISE
+GUIDE_RAMP_LENGTH = 20
+GUIDE_BOTTOM_CHAMFER = 1.5
+GUIDE_TAPE = (100, 1, 19)  # 길이, 두께, 폭
+GUIDE_TAPE_BOTTOM = 1.5
 TABLE_Z = BELT_Z + 20
 TABLE_HEIGHT = 20
 TABLE_BOTTOM = TABLE_Z - TABLE_HEIGHT
@@ -73,16 +88,17 @@ FLIP_RUNOUT = 25
 FLIP_ANGLE = 12
 FLIP_FAR_Z = BELT_Z + FLIP_LENGTH * tan(radians(FLIP_ANGLE))
 LIPS = (-2, 0, 2)
-PUSHER_SLOTS = (7.8, 8.2, 8.6, 9.0)
 FINGER_GAUGE = tuple((74 + i * 2) / 10 for i in range(11))
 CLEARANCE = {"M3": 3.4, "M4": 4.5, "M5": 5.5, "M6": 6.6}
 # 실제 장비와 조립되는 방향은 별도로 표시한다. 숫자는 출력 시 X축 회전각이다.
 FLAT, SIDE, INVERTED, BACK = "바닥면", "옆면", "뒤집어윗면", "뒷면"
 PRINT_ANGLES = {FLAT: 0, SIDE: 90, INVERTED: 180, BACK: -90}
 OMITTED = {
+    "02": "푸셔 4종 제외. 손가락을 세우면 미는 판이 바닥을 향하고 집는 쪽으로 약 8 mm 돌출. 흰색 팔의 두 손가락을 벌려 포크처럼 밀기.",
     "05a": "높이 비교용 선택품. 125 mm 기준 적용",
     "06": "실측에서 기존 32 mm 손목 카메라와 거치대 장착 확인. 장착 인터페이스 확인 전 예비품 생략",
     "07–09": "실측표와 출력 요청 목록에 배정된 부품 없음",
+    "19": "날개 돌출 4~5 mm에 비해 클램프 M4 축이 입구에서 8.5 mm 안쪽이라 물리지 않음. 18번은 옆벽에 테이프로 부착.",
 }
 
 
@@ -113,14 +129,11 @@ class Part:
 
 
 PARTS = (
-    Part("01", "finger_gauge", "그리퍼_두께게이지", (66, 16, 9.4), material="PLA"),
+    Part("01", "finger_gauge", "그리퍼_두께게이지", (66, 16, 9.4), material="PLA",
+         notes="추후 흰색 팔에 패드를 붙일 때 집게 판 두께를 비교하는 계단형 게이지."),
     Part("01", "bearing_gauge", "베어링_공차게이지", (92, 32, 7), material="PLA"),
     Part("01", "motor_gauge", "D컷_공차게이지", (38, 15, 9), material="PLA"),
     Part("01", "hole_gauge", "볼트_홀게이지", (48, 14, 4), material="PLA"),
-    *(Part("02", "pusher", f"푸셔_슬롯{slot:.1f}", (40, 28, 24), fill=55,
-           orientation=SIDE, value=slot, supports=True,
-           notes="슬롯 4종 중 장착되는 것을 선택. 4 mm 케이블타이 2개와 0.5 mm 폼테이프 사용.")
-      for slot in PUSHER_SLOTS),
     Part("04", "pad", "짧은손가락_패드28도", (13, 18, 8), qty=6,
          material="TPU 95A", fill=100, small=True, value=28),
     Part("04", "pad", "공식손가락_패드20도", (13, 18, 8), qty=4,
@@ -177,13 +190,15 @@ PARTS = (
       for rise in LIPS),
     Part("17", "tray", "격리_트레이", (108, 68, 20), qty=3, material="PLA",
          notes="내부 100×60 mm. 3가지 색을 각각 한 개씩."),
-    Part("18", "guide", "벨트_가장자리가이드", (110, 16, 22), qty=2, material="PLA",
-         notes="19번의 측면에 M3로 체결. 가이드마다 클램프 2개로 고정."),
-    Part("19", "clamp", "프레임_클램프", (28, 27, 24), qty=4, orientation=SIDE,
-         supports=True, notes="0.5–3 mm 판 대응. M4 너트와 패드형 조임볼트. 가이드 홀(x=±40 mm)마다 중앙 M3 1개. 육각너트 맞변을 C턱 위아래에 두고 삽입."),
-    *(Part("20", "cradle", f"벨트_{side}_크래들", (114.6, depth, lift + 12), value=lift,
-           notes="받침 위 심으로 벨트 윗면을 75 mm에 맞춤. M4 고정홀 2개.")
-      for side, depth, lift in zip(("높은쪽", "낮은쪽"), (25, 38), CRADLE_LIFT)),
+    Part("18", "guide", "벨트_가장자리가이드", (GUIDE_LENGTH, GUIDE_THICKNESS, GUIDE_HEIGHT),
+         qty=2, material="PLA", orientation=BACK,
+         notes="홈 없는 바깥면을 출력 바닥에 놓음. 19 mm 폭 × 약 1 mm 두께 아크릴 양면 폼테이프를 "
+               "100 mm 길이로 잘라 홈에 부착. 바닥은 날개 윗면에 얹고 벨트 위 +8±1.5 mm 확인. 뒤집기 받침 구간 제외."),
+    *(Part("20", "cradle", f"벨트_{side}_크래들",
+           (CRADLE_INNER_WIDTH + 2 * CRADLE_WALL, depth, lift + CRADLE_RIM), value=lift,
+           notes="안쪽 폭 112 mm. 턱마다 약 6 mm 폼 스트립을 나사·날개가 없는 위치에 붙여 유격 제거. "
+                 "받침 위 심으로 벨트 윗면을 75 mm에 맞춤. M4 고정홀 2개.")
+      for side, depth, lift in zip(("높은쪽", "낮은쪽"), CRADLE_DEPTH, CRADLE_LIFT)),
     *(Part("20", "shim", f"벨트_심{height:.1f}", (100, 23, height), qty=2,
            value=height, notes="각 끝단에서 조합해 사용. 0.5 mm를 0.2 mm 첫층으로 고정하지 말고 총 두께 보정.")
       for height in SHIMS),

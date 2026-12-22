@@ -6,7 +6,7 @@ from math import hypot, sqrt
 from build123d import Axis
 
 from . import arms, cameras, conveyor, specs, turntable
-from .geometry import axial_cylinder, box, cylinder, double_d, hex_prism
+from .geometry import axial_cylinder, box, cylinder, double_d, hex_prism, prism
 
 
 def verify_assembly():
@@ -45,11 +45,6 @@ def verify_assembly():
     height("턴테이블 상판", platter.bounding_box().max.Z, specs.TABLE_Z)
     height("하우징과 상판 사이 틈 확보", min(specs.TABLE_HOUSING_LIMIT, housing.bounding_box().max.Z),
            housing.bounding_box().max.Z)
-    for original, lift in zip((58, 35), specs.CRADLE_LIFT):
-        cradle = conveyor.cradle(lift).shape
-        frame = box(100, 24, 8, z=lift)
-        clearance(f"{lift} mm 크래들과 벨트 프레임", cradle, frame)
-        height(f"{lift} mm 크래들 설치 시 벨트 윗면", original + lift, specs.BELT_Z)
     for label, white, x in zip(("Arm 1", "Arm 2"), (True, False), specs.ARM_AXES_X):
         y = specs.ARM_AXES_Y - specs.TABLE_CENTER_Y
         stand = arms.arm(white).shape.translate((x, y, 0))
@@ -69,6 +64,7 @@ def verify_assembly():
     _check_bearings(clearance, height, minimum, housing, platter, lower_ring, upper_ring)
     _check_home_sensor(clearance, height, minimum, housing, platter)
     _check_guide(clearance, height, minimum)
+    _check_cradles(clearance, height, minimum)
     return results
 
 
@@ -224,18 +220,84 @@ def _check_home_sensor(clearance, height, minimum, housing, platter):
                                                gate.bounding_box().max.Z), 2)
 
 
+def guide_mount_components():
+    """X가 벨트 진행 방향인 +Y 쪽 명목 단면. 반대쪽은 Z축 180° 회전이다."""
+    side = specs.FRAME_WIDTH / 2
+    flange_z = specs.FRAME_FLANGE_TOP_Z
+    length = specs.GUIDE_LENGTH + 10
+    # 판재 두께와 굽힘 외곽은 사진으로 확정할 수 없어 1.5 mm 판과 1.25 mm 포락체로 근사한다.
+    steel = specs.FRAME_FLANGE_THICKNESS
+    wall = box(length, steel, specs.FRAME_RAIL_Z - flange_z, y=side - steel / 2, z=flange_z)
+    rail_width = (specs.FRAME_WIDTH - specs.BELT_WIDTH) / 2
+    rail = box(length, rail_width, steel, y=side - rail_width / 2, z=specs.FRAME_RAIL_Z - steel)
+    reach = specs.FRAME_FLANGE_REACH
+    flange = box(length, reach + steel, steel,
+                 y=side + (reach - steel) / 2, z=specs.FRAME_FLANGE_BOTTOM_Z)
+    bend = 1.25
+    flange += prism([(-length / 2, side, flange_z), (-length / 2, side + bend, flange_z),
+                     (-length / 2, side, flange_z + bend)], length, (1, 0, 0))
+    # 사진의 아래 날개 슬롯을 포함한다. 폭 4 mm를 대표값으로 사용한다.
+    flange -= box(4, reach + 2, steel + bend + 0.2, y=side + reach / 2,
+                  z=specs.FRAME_FLANGE_BOTTOM_Z - 0.1)
+    tape_length, tape_depth, tape_width = specs.GUIDE_TAPE
+    tape = box(tape_length, tape_depth, tape_width, y=side + tape_depth / 2,
+               z=flange_z + specs.GUIDE_TAPE_BOTTOM)
+    belt = box(length, specs.BELT_WIDTH, 2, z=specs.BELT_Z - 2)
+    guide = conveyor.guide(0).shape.translate((0, side, flange_z))
+    return guide, tape, wall + rail, flange, belt
+
+
 def _check_guide(clearance, height, minimum):
-    clamp = conveyor.clamp(0).shape
-    guide = conveyor.guide(0).shape.translate((0, specs.CLAMP_BACK_Y + 8, 0))
-    z = specs.CLAMP_M3_Z
-    # 삽입 시작점부터 포켓 끝까지 움직이는 M3 너트의 포락체와 체결 축.
-    nut_path = hex_prism(5.5, 20.6).rotate(Axis.Z, 30).rotate(Axis.X, -90).translate((0, -14, z))
-    clearance("M3 육각너트와 6 mm C턱 삽입 경로", clamp, nut_path)
-    minimum("C턱 높이와 M3 너트 맞변 차이", 6 - nut_path.bounding_box().size.Z, 0.5)
-    for x in specs.GUIDE_CLAMP_X:
-        placed = clamp.translate((x, 0, 0))
-        clearance(f"가이드와 프레임 클램프 x={x}", guide, placed)
-        screw = axial_cylinder(3, 15.5, x, 4, z, "y")
-        clearance(f"가이드 M3 볼트 x={x}와 클램프", screw, placed)
-        clearance(f"가이드 M3 볼트 x={x}와 가이드", screw, guide)
-    height("가이드와 두 클램프 체결 피치", specs.GUIDE_CLAMP_X[1] - specs.GUIDE_CLAMP_X[0], 80)
+    guide, tape, frame, flange, belt = guide_mount_components()
+    guide_bounds = guide.bounding_box()
+    rise = guide_bounds.max.Z - belt.bounding_box().max.Z
+    height("가이드 정상부와 벨트 높이 차", rise, 8)
+    height("가이드 아랫면과 날개 윗면", guide_bounds.min.Z, specs.FRAME_FLANGE_TOP_Z)
+    for label, obstacle in (("옆벽·상단 강재 턱", frame), ("아래 날개·굽힘부", flange),
+                            ("벨트", belt), ("테이프", tape)):
+        clearance(f"가이드와 {label}", guide, obstacle)
+    clearance("테이프와 강재 굽힘부", tape, flange)
+    # 슬롯 양쪽에 평평하게 남는 날개 받침의 가로 폭이다.
+    minimum("날개에 얹히는 가이드 발 폭",
+            min(specs.GUIDE_THICKNESS, specs.FRAME_FLANGE_REACH) - specs.GUIDE_BOTTOM_CHAMFER, 2)
+    for x in (-30, 30):
+        y, z = specs.FRAME_WIDTH / 2 + 2, specs.FRAME_FLANGE_TOP_Z
+        contact = flange.is_inside((x, y, z - 0.01)) and guide.is_inside((x, y, z + 0.01))
+        minimum(f"슬롯 양쪽 날개 받침 x={x}", int(contact), 1)
+    minimum("강재 턱 바깥에 남는 벨트 폭 방향 손끝 공간",
+            guide_bounds.min.Y - belt.bounding_box().max.Y, 7.5)
+    # 22 mm 깊이와 바닥 위 5 mm 제한, 얕은 집기 14/12 mm는 Stage 1과 같다.
+    max_rise = rise + specs.GUIDE_RISE_TOLERANCE
+    for box_height, depth in ((25, 14), (25, 12), (30, 14), (40, 22)):
+        tip_z = max(5, box_height - depth)
+        minimum(f"{box_height} mm 상자 깊이 {depth} mm 집기 손끝 여유", tip_z - max_rise, 1.5)
+    # 같은 쪽에 나란히 설치할 때 16번 받침의 190 mm 구간을 비운다.
+    flip = conveyor.flip(0).shape
+    end_gap = 5
+    offset = flip.bounding_box().max.X + specs.GUIDE_LENGTH / 2 + end_gap
+    flip = flip.translate((offset, specs.FRAME_WIDTH / 2 + specs.FLIP_RUNOUT, 0))
+    clearance("가이드와 뒤집기 받침 (길이 방향 5 mm 간격)", guide, flip)
+
+
+def _check_cradles(clearance, height, minimum):
+    edge = specs.FRAME_WIDTH / 2
+    for original, lift, depth, screw_y, screw_z in zip(
+            (58, 35), specs.CRADLE_LIFT, specs.CRADLE_DEPTH, (13, 18), (6.5, 8)):
+        cradle = conveyor.cradle(lift).shape
+        frame = box(specs.FRAME_WIDTH, depth, specs.CRADLE_RIM, z=lift)
+        clearance(f"{lift} mm 크래들과 벨트 프레임", cradle, frame)
+        height(f"{lift} mm 크래들 설치 시 벨트 윗면", original + lift, specs.BELT_Z)
+        # 사진 속 위치와 별도로 나사의 가로 돌출량은 4 mm 포락체로 가정한다.
+        head_reach = 4
+        head = box(2 * (edge + head_reach), 8, 8, y=screw_y - depth / 2, z=lift + screw_z - 4)
+        clearance(f"{lift} mm 크래들과 측면 나사 머리", cradle, head)
+        minimum(f"{lift} mm 크래들 나사 바깥쪽 여유",
+                specs.CRADLE_INNER_WIDTH / 2 - edge - head_reach, 1)
+    # 낮은 쪽 날개가 끝에서 34 mm부터 나온다는 보수적 가정으로 38 mm 받침과 겹쳐 본다.
+    depth, lift = specs.CRADLE_DEPTH[1], specs.CRADLE_LIFT[1]
+    start = 34
+    flange = box(2 * (edge + specs.FRAME_FLANGE_REACH), depth - start, 4,
+                 y=start / 2, z=lift)
+    clearance("낮은 쪽 크래들과 아래 날개", conveyor.cradle(lift).shape, flange)
+    minimum("낮은 쪽 크래들 날개 바깥쪽 여유",
+            specs.CRADLE_INNER_WIDTH / 2 - edge - specs.FRAME_FLANGE_REACH, 1)

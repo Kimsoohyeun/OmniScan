@@ -31,7 +31,6 @@ class CadSpecsTests(unittest.TestCase):
         self.assertEqual(-50 - specs.FLIP_RUNOUT - specs.FLIP_LENGTH / 2, config["flip_plate"]["center_xy"][1])
 
     def test_hardware_fit_variants(self):
-        self.assertEqual(specs.PUSHER_SLOTS, (7.8, 8.2, 8.6, 9.0))
         self.assertEqual((len(specs.FINGER_GAUGE), specs.FINGER_GAUGE[0], specs.FINGER_GAUGE[-1]), (11, 7.4, 9.4))
         self.assertEqual(specs.CLEARANCE, {"M3": 3.4, "M4": 4.5, "M5": 5.5, "M6": 6.6})
         self.assertEqual(specs.MOTOR_FLATS, (3.0, 3.2, 3.4))
@@ -55,7 +54,8 @@ class CadSpecsTests(unittest.TestCase):
 
     def test_order_metadata_and_zip(self):
         files = [name for part in specs.PARTS for name in part.files]
-        self.assertEqual((len(specs.PARTS), sum(part.qty for part in specs.PARTS)), (49, 81))
+        self.assertEqual((len(specs.PARTS), sum(part.qty for part in specs.PARTS)), (44, 73))
+        self.assertFalse({"02", "19"} & {part.number for part in specs.PARTS})
         self.assertEqual(len(files), len(set(files)))
         for part in specs.PARTS:
             self.assertGreater(part.qty, 0)
@@ -64,6 +64,9 @@ class CadSpecsTests(unittest.TestCase):
                 self.assertTrue(name.startswith(f"{part.number}_"))
                 self.assertIn(f"_{part.qty}ea_{part.orientation}.", name)
         table = order_table(specs.PARTS, "세트 발주 보류")
+        self.assertIn("발주 44종, 총 73개 (STL 44개, STEP 44개).", table)
+        self.assertIn("02번 푸셔 4종 제외", table)
+        self.assertIn("19번 날개 돌출 4~5 mm", table)
         self.assertIn("M6×12 이하 볼트 사용, 나사 깊이 7.2 mm 주의", table)
         self.assertIn("TPU 95A", table)
         self.assertIn("0.2 mm", table)
@@ -107,10 +110,27 @@ class CadGeometryTests(unittest.TestCase):
             "커플러 상단부터 상판까지 누적 높이",
             "감지편 날 한 바퀴와 ONE022 센서 다리",
             "감지편 좌우 중 작은 슬롯 여유",
-            "M3 육각너트와 6 mm C턱 삽입 경로",
-            "가이드와 프레임 클램프 x=-40", "가이드와 프레임 클램프 x=40",
+            "가이드 정상부와 벨트 높이 차", "가이드 아랫면과 날개 윗면",
+            "가이드와 옆벽·상단 강재 턱", "가이드와 아래 날개·굽힘부",
+            "25 mm 상자 깊이 14 mm 집기 손끝 여유",
+            "가이드와 뒤집기 받침 (길이 방향 5 mm 간격)",
+            "17 mm 크래들과 측면 나사 머리", "40 mm 크래들과 측면 나사 머리",
+            "낮은 쪽 크래들과 아래 날개",
         }.issubset(names))
         self.assertEqual([check for check in checks if not check["passed"]], [])
+
+    def test_guide_ramps_tape_recess_and_chamfer(self):
+        from sim_isaac.cad.conveyor import guide
+
+        plate = guide(0).shape
+        for end in (-54, 54):
+            self.assertFalse(plate.is_inside((end, 2, 24)))
+            self.assertTrue(plate.is_inside((end, 2, 22)))
+        self.assertTrue(plate.is_inside((0, 2, 30.4)))
+        self.assertFalse(plate.is_inside((0, 0.9, 11)))
+        self.assertTrue(plate.is_inside((0, 1.1, 11)))
+        self.assertFalse(plate.is_inside((0, 0.5, 0.5)))
+        self.assertTrue(plate.is_inside((0, 2.0, 0.01)))
 
     def test_black_arm_rear_wall_closes_all_rib_bays(self):
         from sim_isaac.cad.arms import arm

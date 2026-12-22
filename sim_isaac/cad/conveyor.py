@@ -1,10 +1,8 @@
 """벨트 정렬, 뒤집기와 프레임 부품."""
 
-from build123d import Axis
-
+from . import specs
 from .geometry import Hole, Model, box, cylinder, hex_prism, prism
-from .specs import (BELT_Z, CLAMP_BACK_Y, CLAMP_M3_Z, CRADLE_LIFT, FLIP_FAR_Z,
-                    FLIP_LENGTH, FLIP_RUNOUT, FRAME_WIDTH, GUIDE_CLAMP_X)
+from .specs import BELT_Z, FLIP_FAR_Z, FLIP_LENGTH, FLIP_RUNOUT
 
 
 def flip(_):
@@ -53,40 +51,38 @@ def tray(_):
 
 
 def guide(_):
-    shape = box(110, 6, 22, y=-5) + box(98, 12, 4, y=2)
+    # X는 벨트 길이 방향, Y=0은 옆벽, Z=0은 날개 윗면이다.
+    half = specs.GUIDE_LENGTH / 2
+    thickness, height = specs.GUIDE_THICKNESS, specs.GUIDE_HEIGHT
+    ramp_start = half - specs.GUIDE_RAMP_LENGTH
+    end_height = height - specs.GUIDE_RISE
+    shape = prism([(-half, 0, 0), (half, 0, 0), (half, 0, end_height),
+                   (ramp_start, 0, height), (-ramp_start, 0, height),
+                   (-half, 0, end_height)], thickness, (0, 1, 0))
+    chamfer = specs.GUIDE_BOTTOM_CHAMFER
+    shape -= prism([(-half, 0, 0), (-half, chamfer, 0), (-half, 0, chamfer)],
+                   specs.GUIDE_LENGTH, (1, 0, 0))
+    tape_length, tape_depth, tape_width = specs.GUIDE_TAPE
+    shape -= box(tape_length, tape_depth + 1, tape_width,
+                 y=(tape_depth - 1) / 2, z=specs.GUIDE_TAPE_BOTTOM)
     model = Model(shape)
-    for x in GUIDE_CLAMP_X:
-        model.bore("M3", (x, -8, CLAMP_M3_Z), "y", 6)
-    model.wall("가이드 직립부", (0, -8, 13), (0, -2, 13))
-    return model
-
-
-def clamp(_):
-    # 열린 C턱을 판 끝에서 밀어 넣는다. 하부 M4 볼트와 너트로 조인다.
-    shape = box(28, 27, 24) - box(28.2, 18, 6, y=-5, z=10)
-    model = Model(shape)
-    model.bore("M4", (0, -5, 0), "z", 6)
-    model.shape -= hex_prism(7.2, 4.1, 6).translate((0, -5, 0))
-    model.bore("M3", (0, 6.7, CLAMP_M3_Z), "y", CLAMP_BACK_Y - 6.7)
-    # C턱의 6 mm 높이에 육각너트 맞변이 오도록 회전한다.
-    nut = hex_prism(5.7, 2.8).rotate(Axis.Z, 30).rotate(Axis.X, -90)
-    model.shape -= nut.translate((0, 3.95, CLAMP_M3_Z))
-    model.wall("클램프 턱 등판", (8, 4, 13), (8, CLAMP_BACK_Y, 13))
+    tape_middle = specs.GUIDE_TAPE_BOTTOM + tape_width / 2
+    model.wall("테이프 홈 바닥", (0, tape_depth, tape_middle), (0, thickness, tape_middle))
     return model
 
 
 def cradle(lift):
-    depth = 25 if lift == CRADLE_LIFT[0] else 38
-    width = FRAME_WIDTH + 14
-    shape = box(width, depth, lift)
-    for x in (-FRAME_WIDTH / 2 - 3.5, FRAME_WIDTH / 2 + 3.5):
-        shape += box(7, depth, 12.1, x=x, z=lift-0.1)
+    depth = specs.CRADLE_DEPTH[specs.CRADLE_LIFT.index(lift)]
+    half_opening, wall = specs.CRADLE_INNER_WIDTH / 2, specs.CRADLE_WALL
+    shape = box(2 * (half_opening + wall), depth, lift)
+    for x in (-half_opening - wall / 2, half_opening + wall / 2):
+        shape += box(wall, depth, specs.CRADLE_RIM + 0.1, x=x, z=lift-0.1)
     model = Model(shape)
     for x in (-40, 40):
         model.bore("M4", (x, 0, 0), "z", lift - 4)
         model.shape -= cylinder(8.5, 4.1, x, 0, lift - 4)
-    model.wall("크래들 이탈방지 턱", (FRAME_WIDTH/2, 0, lift+6),
-               (FRAME_WIDTH/2+7, 0, lift+6))
+    model.wall("크래들 이탈방지 턱", (half_opening, 0, lift+6),
+               (half_opening + wall, 0, lift+6))
     return model
 
 
