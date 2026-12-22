@@ -1512,8 +1512,8 @@ class LineFlow(Stage1Planning, flow.Flow):
         return sorted(candidates, key=lambda box: np.linalg.norm(box.center - eye))
 
     def _inspect_view_clear(self) -> bool:
-        if not self._inspect_dirty:
-            return not self._inspect_blocked
+        if not (self._inspect_dirty or self._inspect_blocked):
+            return True
 
         start = self.cell.ticks
 
@@ -1523,11 +1523,15 @@ class LineFlow(Stage1Planning, flow.Flow):
 
         changed = compare()
         if changed >= BLOCKED_AREA:
-            self.stats["inspect_blocked"] += 1
+            self.stats["inspect_blocked"] += not self._inspect_blocked  # 이어지는 가림은 한 번으로 센다
             log("검사 카메라", f"빈 화면과 비교해 가려짐 ({changed:.1%})", changed=changed, reason="inspect_blocked")
             if self.human_remove:
                 for victim in self._inspect_removal_candidates():
-                    self.human_remove_one([victim], "검사 카메라 시야 가림")
+                    # 이미 판정이 끝난 상자라 결과(outcome)와 더미에서 치운 수(human_removed)는 바꾸지 않는다
+                    self.cell.put_away(victim.id)
+                    self.cell.wait(0.3)  # 기대어 있던 박스가 가라앉게
+                    self.stats["inspect_cleared_boxes"] = [*self.stats.get("inspect_cleared_boxes", []), victim.id]
+                    log("사람 개입", f"사람이 검사 카메라 앞의 격리 상자 {victim.id}을 치움", box=victim.id, reason="inspect_blocked")
                     changed = compare()
                     if changed < BLOCKED_AREA:
                         self.stats["inspect_cleared"] += 1

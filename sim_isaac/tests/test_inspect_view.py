@@ -194,7 +194,10 @@ class InspectViewFlowTests(unittest.TestCase):
         resolve.assert_not_called()
         self.show()
         self.assertEqual(self.line.stats["inspect_blocked"], 1)
-        self.assertEqual(self.line.stats["inspect_checks"], 1)
+        self.assertEqual(self.line.stats["inspect_checks"], 2)
+        self.current = self.bg  # 옵션과 관계없이 누가 치웠으면 다음 상자부터 다시 쓴다
+        self.show()
+        self.line.show_faces.assert_called_once()
 
     def test_human_removes_only_completed_box_then_inspection_resumes(self):
         self.isolate()
@@ -206,7 +209,9 @@ class InspectViewFlowTests(unittest.TestCase):
         self.assertEqual(self.line.stats["inspect_checks"], 2)
         self.assertEqual(self.line.stats["inspect_blocked"], 1)
         self.assertEqual(self.line.stats["inspect_cleared"], 1)
-        self.assertEqual(self.line.stats["human_removed_boxes"], [self.victim.id])
+        self.assertEqual(self.line.stats["inspect_cleared_boxes"], [self.victim.id])
+        self.line.outcome.assert_not_called()  # 앞서 내린 item_damage 판정을 덮지 않는다
+        self.assertEqual(self.line.human_removed_boxes, [])
         self.assertEqual(self.line.stats["inspect_check_s"], 0.3)
 
     def test_still_blocked_after_removal_skips_inspection(self):
