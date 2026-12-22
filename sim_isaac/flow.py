@@ -471,13 +471,19 @@ class Flow:
         tried: set = set()
         options = list(options)
         for attempt in range(attempts):
-            width = self.held_dims(name)[0]  # 지금 놓인 자세에서 수평으로 짧은 쪽 (박스의 폭 축이 아닐 수 있다)
-            tcp_open, tcp_hold = self.grip_offset(width + 2 * FIXED_GAP), self.grip_offset(width)
             options = [o for o in options if (o.shift, round(o.finger_yaw, 1)) not in tried]
-            g = next((o for o in options if all(arm.kin.solve_down(p, o.finger_yaw, tcp) is not None for p, tcp in (
-                (o.point + [0, 0, 60], tcp_open), (o.point, tcp_open), (o.point + [0, 0, 30], tcp_hold)))), None)
+            g = None
+            for option in options:
+                width = option.end_width or self.held_dims(name)[0]
+                tcp_open, tcp_hold = self.grip_offset(width + 2 * FIXED_GAP), self.grip_offset(width)
+                if all(arm.kin.solve_down(p, option.finger_yaw, tcp) is not None for p, tcp in (
+                        (option.point + [0, 0, 60], tcp_open), (option.point, tcp_open),
+                        (option.point + [0, 0, 30], tcp_hold))):
+                    g = option
+                    break
             if g is None:
                 break
+            open_width = width + 2 * FIXED_GAP if g.end_width is not None else self.open_gap(width)
             tried.add((g.shift, round(g.finger_yaw, 1)))
             f = np.array([math.cos(g.finger_yaw), math.sin(g.finger_yaw), 0])
             above, at = g.point + [0, 0, 60], g.point.copy()
@@ -488,7 +494,7 @@ class Flow:
                 self.cell.recorder = recorder
             before = self.cell.box(name)
             z_before, bottom_before = before.center[2], before.bottom
-            arm.gripper(self.jaw_angle(self.open_gap(width)), 0.4)
+            arm.gripper(self.jaw_angle(open_width), 0.4)
             arm.move(arm.kin.solve_down(above, g.finger_yaw, tcp_open))
             arm.line(lambda p: arm.kin.solve_down(p, g.finger_yaw, tcp_open), above, at, 60)
             reached = arm.kin.grip(arm.joints()[:-1], tcp_open)[:3, 3]
@@ -536,7 +542,7 @@ class Flow:
                          f"박스가 기운 각 {math.degrees(math.acos(np.clip(box_in_grip[2, 2], -1, 1))):.1f}도", box=name)
                 return box_in_grip
             self.stats["pick_retries"] += 1
-            arm.gripper(self.jaw_angle(self.open_gap(width)), 0.4)
+            arm.gripper(self.jaw_angle(open_width), 0.4)
             now = arm.kin.grip(arm.target[:-1], tcp_open)[:3, 3]
             arm.line(lambda p: arm.kin.solve_down(p, g.finger_yaw, tcp_open), now, above, 60)
             self.cell.wait(0.5)
@@ -601,7 +607,7 @@ class Flow:
         return release_offset(arm.kin, self.grip_offset, np.asarray(point, float), finger_yaw, width)
 
     def place(self, arm: ArmDriver, name: str, box_in_grip: np.ndarray, center_xy, yaw: float, surface: float,
-              turns=None, prefer_high: bool = False) -> None:
+              turns=None, prefer_high: bool = False, release_gap: float = OPEN_GAP) -> None:
         """든 박스를 center_xy에 길이 방향 yaw로 내려놓고 팔을 뺀다. turns: 받아들이는 추가 회전 (기본은 180도, 끝면으로 선 박스는 90도마다).
         prefer_high: True면 호 경로 전체가 풀리며 운반 높이가 가장 높은 손가락 방향을 먼저 고른다 (Stage 1 벨트 위 2층 더미 넘기기)."""
         tcp = self.tcp_of(name)
@@ -658,7 +664,7 @@ class Flow:
                 log("경로", f"{arm.name} {error}. 다른 손가락 방향으로 다시 계산", box=name)
                 continue
             self.release_attach(name)
-            arm.gripper(self.jaw_angle(OPEN_GAP), 0.4)
+            arm.gripper(self.jaw_angle(release_gap), 0.4)
             release = lambda p, tcp_r=release_tcp: arm.kin.solve_down(p, finger_yaw, tcp_r)  # noqa: E731
             # 손가락이 박스 윗면 위로 빠져나오면 된다. 먼 자리에 키 큰 박스를 놓으면 50mm가 닿지 않아 닿는 만큼만 뺀다
             rise = next((up for up in range(50, 24, -5) if release(point + [0, 0, up]) is not None), 25)

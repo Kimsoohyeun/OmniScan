@@ -101,7 +101,8 @@ class Grasp:
     box_id: str
     point: np.ndarray  # 잡는 점: 박스 폭의 가운데, 윗면에서 깊이만큼 아래가 아니라 잡는 높이
     finger_yaw: float  # 고정 손가락 -> 움직이는 손가락 방향
-    shift: float  # 박스 길이 방향으로 가운데에서 벗어난 거리
+    shift: float  # 잡는 면을 따라 가운데에서 벗어난 거리
+    end_width: float | None = None  # 끝면 집기에서 두 손가락 사이로 들어오는 박스 길이
 
 
 @dataclass(frozen=True)
@@ -162,7 +163,8 @@ def grip_depth(box: Box, depth: float) -> float:
 
 
 def grasps(box: Box, boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, max_tilt: float = MAX_TILT,
-           clear: tuple[float, float] | None = None) -> list[Grasp]:
+           clear: tuple[float, float] | None = None, *, end_max: float = 0.0,
+           end_clear: float = 20.0, finger_span: float = FINGER_SPAN) -> list[Grasp]:
     """이 박스를 위에서 집을 수 있는 방법. 좋은 것부터. 집을 수 없으면 빈 목록.
     잡는 점은 윗면에서 grip_depth만큼 내려간 손끝보다 tip_to_grip(so101.GRIP_DEPTH) 위다.
     clear: 박스 면에서 (고정 손가락 쪽, 움직이는 손가락 쪽)으로 비어 있어야 하는 폭 (mm). None이면 FIXED_CLEAR, MOVING_CLEAR."""
@@ -173,21 +175,24 @@ def grasps(box: Box, boxes: list[Box], tray: Tray, depth: float, tip_to_grip: fl
     length, width, _ = box.dims
     low = box.top - grip_depth(box, depth)
     out = []
-    frames = [(along, across)]
+    frames = [(along, across, length, width, fixed_clear, moving_clear, None)]
     if length - width < 1:  # 끝면으로 선 박스는 위에서 보면 정사각형이라 어느 두 면을 잡아도 같다
-        frames.append((across, along))
-    for (along, across), shift, sign in itertools.product(frames, GRASP_SHIFTS, (1, -1)):  # sign: 고정 손가락이 어느 쪽에 오는가
-        if abs(shift) + FINGER_SPAN / 2 > length / 2:
+        frames.append((across, along, length, width, fixed_clear, moving_clear, None))
+    elif length <= end_max:
+        frames.append((across, along, width, length, end_clear, end_clear, length))
+    for frame, shift, sign in itertools.product(frames, GRASP_SHIFTS, (1, -1)):
+        along, across, face_len, opening, fixed_clear, moving_clear, end_width = frame
+        if abs(shift) + finger_span / 2 > face_len / 2:
             continue
         mid = box.center[:2] + along * shift
-        fixed = mid - sign * across * (width / 2 + fixed_clear / 2)
-        moving = mid + sign * across * (width / 2 + moving_clear / 2)
-        if _blocked(rect(fixed, along, across, FINGER_SPAN / 2, fixed_clear / 2), low, boxes, box.id, tray):
+        fixed = mid - sign * across * (opening / 2 + fixed_clear / 2)
+        moving = mid + sign * across * (opening / 2 + moving_clear / 2)
+        if _blocked(rect(fixed, along, across, finger_span / 2, fixed_clear / 2), low, boxes, box.id, tray):
             continue
-        if _blocked(rect(moving, along, across, FINGER_SPAN / 2, moving_clear / 2), low, boxes, box.id, tray):
+        if _blocked(rect(moving, along, across, finger_span / 2, moving_clear / 2), low, boxes, box.id, tray):
             continue
         yaw = math.atan2(sign * across[1], sign * across[0])
-        out.append(Grasp(box.id, np.array([*mid, low + tip_to_grip]), yaw, shift))
+        out.append(Grasp(box.id, np.array([*mid, low + tip_to_grip]), yaw, shift, end_width))
     return out
 
 

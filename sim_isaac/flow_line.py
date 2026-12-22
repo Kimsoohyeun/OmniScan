@@ -2030,12 +2030,16 @@ class LineFlow(Stage1Planning, flow.Flow):
         if choice is None:
             return "no_room"
         b, options, slot = choice
+        end_grasp = options[0].end_width is not None
         self._log_planned("집기", b.id)
         grasp_fn = self.arm1_grasps_direct if direct_fallback else self.arm1_grasps
+        def refreshed_grasps(new_b, new_boxes):
+            return [g for g in grasp_fn(new_b, new_boxes, max_tilt=max_tilt) if (g.end_width is not None) == end_grasp]
+
         if self.perception == "gt":
             def refresh(n=b.id):
                 new_b, new_boxes = self.cell.box(n), self.cell.pile()
-                return self.placement_grasps(new_b, grasp_fn(new_b, new_boxes, max_tilt=max_tilt), new_boxes, slot)
+                return self.placement_grasps(new_b, refreshed_grasps(new_b, new_boxes), new_boxes, slot)
         else:
             def refresh(n=b.id):
                 arm.park()
@@ -2047,7 +2051,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                     log("집기", f"{n} 재집기 인지에서 보이지 않아 중단한다", box=n)
                     return []
                 self._log_planned("재집기", n)
-                return self.placement_grasps(new_b, grasp_fn(new_b, new_boxes, max_tilt=max_tilt), new_boxes, slot)
+                return self.placement_grasps(new_b, refreshed_grasps(new_b, new_boxes), new_boxes, slot)
         with self.using_perceived(boxes, b):
             box_in_grip = self.grasp_box(arm, b.id, options, record=True, refresh=refresh)
             if self._lift_aborted:
@@ -2072,7 +2076,9 @@ class LineFlow(Stage1Planning, flow.Flow):
                 if self._lift_aborted:
                     return "double_lift_stop"
                 extra_z = max(0.0, float(np.abs(box_in_grip[2, :3]) @ (np.asarray(b_use.size) / 2)) - b_use.dims[2] / 2) if b_use.tilt > MAX_TILT else 0.0
-                self.place(arm, b_use.id, box_in_grip, (slot, 0.0), 0.0, self.z0 + extra_z, prefer_high=True)
+                release_gap = self.held_dims(b_use.id)[0] + 2 * FIXED_GAP if end_grasp else OPEN_GAP
+                self.place(arm, b_use.id, box_in_grip, (slot, 0.0), 0.0, self.z0 + extra_z,
+                           prefer_high=True, release_gap=release_gap)
             except Unreachable as error:
                 info = self._perc_info.get(b_use.id) if self.perception != "gt" else None
                 note = f" (인지 종류 {info['est_type']} vs 정답 {info['gt_type']}, 위치 오차 {info['pos_mm']}mm)" if info else ""
@@ -2260,7 +2266,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         pick_ok = lambda b: self.fails(b) < 2 and (self.perception == "gt" or self._stage1_picks.get(b.id, 0) < 3)  # noqa: E731
         front_x = max(b.center[0] for b in todo)
         for max_tilt in (MAX_TILT, PILE_MAX_TILT):
-            cands = [(b, g) for b in todo if pick_ok(b) and b.tilt <= max_tilt and (g := self.arm1_grasps(b, boxes, max_tilt=max_tilt))]
+            cands = [(b, g) for b in todo if pick_ok(b) and b.tilt <= max_tilt and (g := [g for g in self.arm1_grasps(b, boxes, max_tilt=max_tilt) if g.end_width is None])]
             cands.sort(key=lambda x: (-round(x[0].top), -x[0].center[0]))
             for b, options in cands:
                 spot = self._free_spot_2d(boxes, b, check_depth=self.perception != "gt")

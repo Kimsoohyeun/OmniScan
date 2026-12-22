@@ -49,6 +49,10 @@ class Stage1Planning:
             return self._perc_layer[b.id] == 0
         return b.bottom < self.z0 + 5
 
+    def center_limit(self, b: Box) -> float:
+        half_width = float(np.max(np.abs(b.footprint()[:, 1] - b.center[1])))
+        return min(Y_OK, self.cfg["belt"]["width"] / 2 - half_width)
+
     def lined_up(self, boxes: list[Box], use_gt: bool = False) -> dict[str, bool]:
         """한 층이고, 길이 방향이 벨트 방향이고, 벨트 가운데 근처이고, 벨트 방향 구간이 다른 박스와 겹치지 않는가."""
         spans = {b.id: x_span(b) for b in boxes}
@@ -62,7 +66,7 @@ class Stage1Planning:
             alone = all(o == b.id or h + LINE_GAP_OK <= lo or hi + LINE_GAP_OK <= l for o, (l, h) in spans.items())
             on_belt = not self.cfg.get("feed_stage_mm") or lo >= self.belt_start
             visible_clear = use_gt or b.id not in getattr(self, "side_blocked", set())
-            ok[b.id] = on_belt and flat and aligned and abs(b.center[1]) <= Y_OK and alone and visible_clear
+            ok[b.id] = on_belt and flat and aligned and abs(b.center[1]) <= self.center_limit(b) and alone and visible_clear
         return ok
 
     def slot_band(self) -> list[float]:
@@ -110,6 +114,8 @@ class Stage1Planning:
         ref_box = target if target is not None else off_belt
         if ref_box is None:
             raise ValueError(f"놓을 박스가 관측되지 않았습니다. {moving}")
+        if ref_box.dims[1] > self.cfg["belt"]["width"]:
+            return None
         half = ref_box.dims[0] / 2
         size_xy = (float(ref_box.dims[0]), float(ref_box.dims[1]))
         use_depth = check_depth and self.perception != "gt" and self._perc_depth is not None and self._perc_cam is not None
@@ -139,11 +145,25 @@ class Stage1Planning:
                         return x
         return None
 
+    def grasp_geometry(self, b, boxes, depth, max_tilt=MAX_TILT):
+        settings = self.cfg.get("stage1", {})
+        return grasps(b, boxes, self.tray, depth, GRIP_DEPTH, max_tilt, self.grasp_clear,
+                      end_max=settings.get("end_grasp_max_mm", 0.0),
+                      end_clear=settings.get("end_grasp_clear_mm", 20.0),
+                      finger_span=settings.get("finger_span_mm", FINGER_SPAN))
+
     def _reachable_at(self, arm: str, b: Box, boxes: list[Box], depth: float, max_tilt: float) -> list:
-        kin, width = self.kinematics[arm], b.dims[1]
-        tcp_open, tcp_hold = self.grip_offset(width + 2 * FIXED_GAP), self.grip_offset(width)
-        return [g for g in grasps(b, boxes, self.tray, depth, GRIP_DEPTH, max_tilt, self.grasp_clear)
-                if all(kin.solve_down(g.point + [0, 0, up], g.finger_yaw, tcp) is not None for up, tcp in ((60, tcp_open), (0, tcp_open), (30, tcp_hold)))]
+        kin = self.kinematics[arm]
+        candidates = (self.grasp_geometry(b, boxes, depth, max_tilt) if arm == "arm1"
+                      else grasps(b, boxes, self.tray, depth, GRIP_DEPTH, max_tilt, self.grasp_clear))
+        out = []
+        for g in candidates:
+            width = g.end_width or b.dims[1]
+            tcp_open, tcp_hold = self.grip_offset(width + 2 * FIXED_GAP), self.grip_offset(width)
+            if all(kin.solve_down(g.point + [0, 0, up], g.finger_yaw, tcp) is not None
+                   for up, tcp in ((60, tcp_open), (0, tcp_open), (30, tcp_hold))):
+                out.append(g)
+        return out
 
     def _grasp_depths(self, b: Box) -> list[float]:
         """기본 깊이와, 이웃의 낮은 박스 위로 집을 때 쓸 얕은 깊이 후보."""
@@ -163,7 +183,7 @@ class Stage1Planning:
         if self.blade is None:
             return True
         f = np.array([math.cos(g.finger_yaw), math.sin(g.finger_yaw)])  # 고정 손가락 → 움직이는 손가락
-        face = g.point[:2] - f * b.dims[1] / 2
+        face = g.point[:2] - f * (g.end_width or b.dims[1]) / 2
         mid = face - f * sum(PUSHER_FROM_FACE) / 2
         plate = rect(mid, np.array([-f[1], f[0]]), f, self.blade[0] / 2, (PUSHER_FROM_FACE[1] - PUSHER_FROM_FACE[0]) / 2)
         return not _blocked(plate, float(g.point[2] - GRIP_DEPTH), boxes, b.id, self.tray)
@@ -203,14 +223,19 @@ class Stage1Planning:
 
     def arm1_grasps(self, b: Box, boxes: list[Box], max_tilt: float = MAX_TILT) -> list:
         """Arm 1이 닿고 푸셔 판 자리까지 빈 집기. 기본 깊이로 막히면 얕은 깊이로 다시 찾는다. --no-push면 푸셔 판 자리 확인을 끈다."""
-        span_limit = self.open_gap(b.dims[1]) - 6.0 if max_tilt > MAX_TILT else None
+        side, end = [], []
         for d in self._grasp_depths(b):
             out = [g for g in self._reachable_at("arm1", b, boxes, d, max_tilt)
                    if (self.no_push or self.plate_free(g, b, boxes))
-                   and (span_limit is None or self._span_along(b, g.finger_yaw) <= span_limit)]
-            if out:
-                return out
-        return []
+                   and (max_tilt <= MAX_TILT or self._span_along(b, g.finger_yaw)
+                        <= (g.end_width or self.open_gap(b.dims[1]) - 6.0))]
+            if not side:
+                side = [g for g in out if g.end_width is None]
+            if not end:
+                end = [g for g in out if g.end_width is not None]
+            if side and (end or not self.cfg.get("stage1", {}).get("end_grasp_max_mm")):
+                break
+        return side + end
 
     def arm1_grasps_direct(self, b: Box, boxes: list[Box], max_tilt: float = MAX_TILT) -> list:
         """--no-push 대안: 이웃 박스를 무시하고 구한 Arm 1 집기 후보를 이웃과 덜 겹치는 순서로 돌려준다 (푸셔 판 확인 안 함)."""
@@ -219,7 +244,7 @@ class Stage1Planning:
         span_limit = self.open_gap(b.dims[1]) - 6.0 if max_tilt > MAX_TILT else None
         for d in self._grasp_depths(b):
             cands = [g for g in self._reachable_at("arm1", b, [b], d, max_tilt)
-                     if span_limit is None or self._span_along(b, g.finger_yaw) <= span_limit]
+                     if g.end_width is None and (span_limit is None or self._span_along(b, g.finger_yaw) <= span_limit)]
             if cands:
                 cands.sort(key=lambda g: (self._grasp_neighbor_overlap(g, b, boxes), abs(g.shift)))
                 return cands
@@ -256,13 +281,13 @@ class Stage1Planning:
         # 밀어서 늘어나는지는 푸셔 판 자리까지 빈 집기로 센다. 집기 후보는 있는데 판 자리가 막힌 박스(seed 17)를 그냥 두면
         # 밀기 후보가 없어 멈췄다 (팔이 닿는지는 계산이 무거워 여기서는 보지 않는다)
         free = lambda b, layout: any(self.plate_free(g, b, layout) for d in self._grasp_depths(b)  # noqa: E731
-                                     for g in grasps(b, layout, self.tray, d, GRIP_DEPTH, clear=self.grasp_clear))
+                                     for g in self.grasp_geometry(b, layout, d))
         # 벨트는 폭이 150mm라 나란히 누운 두 박스를 3cm 넘게 밀면 벨트 밖으로 나간다. 1~2cm만 밀어 틈을 벌리는 후보도 둔다
         push_tray = Tray(1e4, self.z0 + 15.0, self.z0) if self.perception != "gt" else self.tray
         if correcting:
             # 집기 여유가 있어도 관절이 닿지 않는 경우 중앙으로 밀어 정렬한다.
             def centered(b, layout):
-                return abs(b.center[1]) <= Y_OK
+                return abs(b.center[1]) <= self.center_limit(b)
             out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, self.blade[:2],
                          self.z0 + 10, bounds, centered, (25, 35, 45))
         else:
@@ -313,7 +338,13 @@ class Stage1Planning:
         turns = tuple(k * math.pi / 2 for k in range(4)) if b.dims[0] - b.dims[1] < 1 else (0.0, math.pi)
         valid = []
         for g in options:
-            tcp = self.grip_offset(b.dims[1])
+            width = g.end_width or b.dims[1]
+            if g.end_width is not None:
+                gap = self.cfg.get("stage1", {}).get("end_grasp_clear_mm", 20.0)
+                if any(o.id != b.id and not (x_span(o)[1] <= slot - width / 2 - gap
+                                             or x_span(o)[0] >= slot + width / 2 + gap) for o in boxes):
+                    continue
+            tcp = self.grip_offset(width)
             to_grip = rot_z(-g.finger_yaw)
             offset = to_grip @ (b.center - g.point)
             held = b.yaw - g.finger_yaw
@@ -328,7 +359,7 @@ class Stage1Planning:
             while lift_goal > start[2] and kin.solve_down([*start[:2], lift_goal], g.finger_yaw, tcp) is None:
                 lift_goal -= 5
             start[2] = max(start[2], lift_goal)
-            release = lambda p, fy: release_offset(kin, self.grip_offset, p, fy, b.dims[1])  # noqa: E731
+            release = lambda p, fy: release_offset(kin, self.grip_offset, p, fy, width)  # noqa: E731
             if high_place_candidates(kin, tcp, release, start, g.finger_yaw, goal, 0.0, held, offset, turns, want):
                 valid.append(g)
         return valid
@@ -337,7 +368,12 @@ class Stage1Planning:
         if not presorted:
             pickable.sort(key=lambda x: (-round(x[0].top), abs(x[1][0].shift)))
         margin = self.cfg.get("recovery_slot_margin_mm", 0) if self.perception == "model" else 0
-        for b, grasps_at_box in pickable:
+        # 긴 옆면을 잡는 조합을 모든 자리에서 먼저 찾는다.
+        side = [(b, [g for g in gs if g.end_width is None]) for b, gs in pickable]
+        end = [(b, [g for g in gs if g.end_width is not None]) for b, gs in pickable]
+        for b, grasps_at_box in side + end:
+            if not grasps_at_box:
+                continue
             options = grasps_at_box
 
             def available(slot, _gap):

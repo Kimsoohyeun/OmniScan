@@ -6,3 +6,14 @@ base: workcell_line.yaml
 # cameras.top의 eye/target/up은 벨트 좌표로 보정하고, 같은 해상도의 RGB-D 내부 행렬을 기록한다.
 # 측면 RGB-D를 추가하면 cameras.support도 별도로 보정한다.
 # base의 항목은 같은 최상위 키 단위로 덮어쓰므로 belt, arm1, cameras는 기존 항목을 함께 복사한다.
+
+belt:
+  center_x: 0
+  length: 455
+  width: 85
+  speed: 70  # Isaac 기준. 실물 속도는 별도 측정한다.
+
+stage1:
+  end_grasp_max_mm: 50
+  end_grasp_clear_mm: 20
+  finger_span_mm: 24
