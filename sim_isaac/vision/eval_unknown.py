@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 import json
 from pathlib import Path
 
@@ -199,6 +199,7 @@ class Experiment:
             loo_logits, logits = fit_head_jackknife(rows, train, query, classes)
         else:
             independent = rows.groups[train, None] != rows.groups[train]
+            midpoint = calibrate(rows.features[train], actual, rows.groups[train]).threshold
         for flag in (False, True):
             if self.family == "head":
                 # 클래스마다 규격은 하나이며 보정 때도 같은 필터를 적용한다.
@@ -217,6 +218,8 @@ class Experiment:
                 if self.family == "gallery" and count == 1:
                     top, value = winner(by_query)
                     result[flag, "fixed", count] = (classes[top], value, value - 0.7, 0.7)
+                    margin = value - midpoint if midpoint is not None else np.full_like(value, -np.inf)
+                    result[flag, "midpoint", count] = (classes[top], value, margin, midpoint)
         return result
 
 
@@ -302,7 +305,7 @@ def one_session_trials(rows, dataset, registered):
     """7종의 학습 세션에서 보정하고 신상품 한 세션(9장)을 27번 따로 등록한다."""
     train, query = fold_inputs(rows, dataset, registered, 42)
     known_ids = np.searchsorted(registered, rows.labels[train])
-    cutoff, n = calibrate(rows.features[train], known_ids, rows.groups[train])
+    baseline = calibrate(rows.features[train], known_ids, rows.groups[train])
     nominal = nominal_sizes()
     result = []
     for trial in dataset.trials:
@@ -320,7 +323,8 @@ def one_session_trials(rows, dataset, registered):
         extended = np.sort(np.r_[train, add])
         class_ids = np.searchsorted(classes, rows.labels[extended])
         sizes = np.array([nominal[label] for label in classes])
-        matcher = AppearanceMatcher(rows.features[extended], class_ids, classes, sizes, cutoff)
+        calibration = calibrate(rows.features[extended], class_ids, rows.groups[extended])
+        matcher = AppearanceMatcher(rows.features[extended], class_ids, classes, sizes, calibration.threshold)
         for use_size in (False, True):
             if use_size:
                 decisions = [matcher.predict(rows.features[index], rows.sizes[index]) for index in eval_query]
@@ -328,9 +332,12 @@ def one_session_trials(rows, dataset, registered):
                 decisions = matcher.predict(rows.features[eval_query])
             labels = np.array([d.nearest for d in decisions])
             scores = np.array([d.score if d.score is not None else -np.inf for d in decisions])
-            sessions = session_records(rows, eval_query, classes, (labels, scores, scores - cutoff, cutoff))
-            result.append({"registration": trial.trial_id, "label": trial.label, "size": use_size,
-                           "calibration_views": n, "sessions": sessions})
+            for rule, cutoff in (("fixed", 0.7), ("global", baseline.q), ("midpoint", calibration.threshold)):
+                margin = scores - cutoff if cutoff is not None else np.full_like(scores, -np.inf)
+                sessions = session_records(rows, eval_query, classes, (labels, scores, margin, cutoff))
+                result.append({"registration": trial.trial_id, "label": trial.label, "size": use_size,
+                               "rule": rule, "before_registration": asdict(baseline),
+                               "after_registration": asdict(calibration), "sessions": sessions})
     return result
 
 
@@ -359,7 +366,7 @@ def main():
     parser.add_argument("--seed", action="append", type=int,
                         help="지정한 분할만 평가하며, 생략하면 42~61을 실행")
     parser.add_argument("--single-session", action="store_true",
-                        help="1장 전역 코사인 규칙으로 신상품 한 세션 등록 27건을 별도 평가")
+                        help="세 가지 1장 코사인 기준으로 신상품 한 세션 등록 27건을 별도 평가")
     args = parser.parse_args()
     if args.threads < 1:
         parser.error("--threads는 1 이상이어야 합니다.")

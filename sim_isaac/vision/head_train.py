@@ -324,16 +324,16 @@ def train_and_export(trials: tuple[Trial, ...], embeddings: Embeddings, output: 
     train_groups = np.array([group_by_trial[sample.trial_id] for sample, is_eval in zip(samples, held, strict=True)
                              if not is_eval])
     class_ids = np.array([classes.index(label) for label in train_y])
-    threshold, n = calibrate(train_x, class_ids, train_groups)
+    calibration = calibrate(train_x, class_ids, train_groups)
     sizes = nominal_sizes()
     dimensions = np.array([sizes.get(label, (np.nan,) * 3) for label in classes])
     appearance = {"features": train_x, "class_ids": class_ids, "sizes_mm": dimensions}
-    matcher = AppearanceMatcher(train_x, class_ids, classes, dimensions, threshold)
+    matcher = AppearanceMatcher(train_x, class_ids, classes, dimensions, calibration.threshold)
     decisions = matcher.predict(eval_x)
     rejected = sum(decision.label is None for decision in decisions)
     metrics["appearance_false_reject"] = {"rejected": rejected, "total": len(decisions),
                                             "rate": rejected / len(decisions)}
-    manifest["appearance_reject"] = {"threshold": threshold, "calibration_views": n}
+    manifest["appearance_reject"] = asdict(calibration)
     manifest["metrics"] = metrics
 
     output.parent.mkdir(parents=True, exist_ok=True)

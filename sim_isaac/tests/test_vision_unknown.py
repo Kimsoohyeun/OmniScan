@@ -24,16 +24,32 @@ class UnknownTest(unittest.TestCase):
     def test_calibration_excludes_shared_session_and_skips_single_session_class(self):
         features = np.array([[1, 0], [1, 0], [0.6, 0.8], [0, 1]])
         labels, groups = np.array([0, 0, 0, 1]), np.array([0, 0, 1, 2])
-        cutoff, n = calibrate(features, labels, groups)
-        self.assertEqual(n, 3)
-        self.assertAlmostEqual(cutoff, 0.6)
+        result = calibrate(features, labels, groups)
+        self.assertEqual(result.calibration_views, 3)
+        self.assertAlmostEqual(result.q, 0.6)
+        self.assertAlmostEqual(result.h, 0.8)
+        self.assertEqual(result.threshold, result.q)
+
+    def test_midpoint_includes_cross_class_matches_in_the_same_group(self):
+        features = [[1, 0], [0.8, -0.6], [0.6, 0.8], [-1, 0]]
+        result = calibrate(features, [0, 0, 1, 2], [0, 1, 0, 2])
+        self.assertEqual(result.calibration_views, 2)
+        self.assertAlmostEqual(result.q, 0.8)
+        self.assertAlmostEqual(result.h, 0.6)
+        self.assertAlmostEqual(result.threshold, 0.7)
+
+    def test_one_class_uses_the_fifth_percentile_without_a_midpoint(self):
+        result = calibrate([[1, 0], [0.6, 0.8]], [0, 0], [0, 1])
+        self.assertIsNone(result.h)
+        self.assertAlmostEqual(result.q, 0.6)
+        self.assertEqual(result.threshold, result.q)
 
     def test_without_any_independent_calibration_views_it_rejects_with_a_nearest_label(self):
         features = np.eye(2)
         labels = np.array([0, 1])
-        cutoff, n = calibrate(features, labels, np.array([0, 1]))
-        self.assertEqual((cutoff, n), (None, 0))
-        matcher = AppearanceMatcher(features, labels, ("a", "b"), np.full((2, 3), np.nan), cutoff)
+        result = calibrate(features, labels, np.array([0, 1]))
+        self.assertEqual((result.q, result.h, result.threshold, result.calibration_views), (None, 0.0, None, 0))
+        matcher = AppearanceMatcher(features, labels, ("a", "b"), np.full((2, 3), np.nan), result.threshold)
         result = matcher.predict([1, 0], size=(20, 30, 40))
         self.assertEqual((result.label, result.nearest, result.threshold), (None, "a", None))
 
