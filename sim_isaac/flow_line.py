@@ -2862,7 +2862,8 @@ class LineFlow(Stage1Planning, flow.Flow):
                             f"힌트={'사용 ' + str(handling_plan.target_face) if handling_plan.use_hint else '미사용(' + str(handling_plan.reason) + ')'} "
                             f"(정답 자세 사용)",
                 box=name, guessed=guess.product, guess_reason=guess.reason,
-                hint_face=handling_plan.target_face, use_hint=handling_plan.use_hint,
+                guess_score=guess.score, guess_threshold=guess.threshold, guess_nearest=guess.nearest,
+                sim_s=round(self.cell.ticks / 60, 1), hint_face=handling_plan.target_face, use_hint=handling_plan.use_hint,
                 pose_source="정답 자세 사용")
         with self.film(f"wrist_{name}", "wrist", 6, (480, 360)):
             code, feature, shown = self.find_barcode(name, handling_plan=handling_plan)
