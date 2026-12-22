@@ -23,6 +23,7 @@ class RegisterInspectPhotosTests(unittest.TestCase):
         self.taken = []
         self.box = module.Box("original", 3, np.zeros(3), np.eye(3), self.size)
         self.line = line = module.LineFlow.__new__(module.LineFlow)
+        line._inspect_dirty = line._inspect_blocked = False
         arm = SimpleNamespace(kin=SimpleNamespace(solve_down=Mock(return_value=True)), park=Mock())
         line.cell = SimpleNamespace(
             meta={name: {"product": 3, "size": self.size, "barcode": "top"} for name in ("original", "later")},
