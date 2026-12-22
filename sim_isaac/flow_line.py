@@ -607,6 +607,9 @@ class LineFlow(Stage1Planning, flow.Flow):
             found, est_boxes = self.observe(noisy_depth, masks, side.get("side_depth_mm"))
             self.cell.observed = {b.id: b for b in est_boxes}
         else:
+            if self.perception == "model":
+                masks, sources = perc.split_stacked_masks(self._perc_cam, noisy_depth, masks, self.z0)
+                scores = [scores[i] for i in sources]
             found = perc.perceive_belt(self.cfg, noisy_depth, masks)
             est_boxes = []
             self._perc_layer = {}

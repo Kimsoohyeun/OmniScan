@@ -139,7 +139,7 @@ def top_plane(pts: np.ndarray, rng: np.random.Generator, iters: int = 80, *,
         return None
     q = pts[best[1]]
     c = q.mean(0)
-    n = np.linalg.svd(q - c)[2][2]
+    n = np.linalg.svd(q - c, full_matrices=False)[2][2]
     n = n if n[2] >= 0 else -n
     return n, c, np.abs((pts - c) @ n) < PLANE_TOL
 
@@ -315,6 +315,58 @@ def upper_mask(cam, depth, merged_mask, top_z):
     counts = np.bincount(labels[merged_mask], minlength=n)
     label = 1 + int(counts[1:].argmax())
     return (labels == label) if counts[label] >= 20 else None
+
+
+def split_stacked_masks(cam: dict, depth: np.ndarray, masks: list[np.ndarray],
+                        z0: float) -> tuple[list[np.ndarray], list[int]]:
+    """합쳐진 모델 마스크를 나누고, 각 결과의 원래 모델 마스크 번호를 돌려준다."""
+    split = list(masks)
+    sources = list(range(len(masks)))
+    valid_depth = np.isfinite(depth) & (depth > 0)
+    for i, merged in enumerate(masks):
+        levels = mask_top_levels(cam, depth, merged, z0)
+        if not levels or round(levels[1] - levels[0], 1) <= 15:
+            continue
+        lower_z, upper_z = (z0 + level for level in levels)
+        upper = upper_mask(cam, depth, merged, upper_z)
+        if upper is None:
+            continue
+        valid = merged & valid_depth
+        points = to_world(cam, depth, valid)
+        lower_band = np.zeros_like(merged)
+        lower_band[valid] = np.abs(points[:, 2] - lower_z) <= 6
+        # 깊이 띠에 끝만 걸친 옆면은 가늘다. 발자국을 맞추기 전에 이 띠를 침식한다.
+        interior = cv2.erode(lower_band.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+        lower_top = to_world(cam, depth, interior)[:, :2].astype(np.float32)
+        upper_points = to_world(cam, depth, upper)
+        upper_top = upper_points[np.abs(upper_points[:, 2] - upper_z) <= 6, :2].astype(np.float32)
+        if min(len(lower_top), len(upper_top)) < SLOT_DEPTH_MIN_PTS:
+            continue
+
+        # 아래 윗면의 바깥 윤곽은 가운데가 가려져도 남는다. 위 윗면의 80% 이상이
+        # 이 발자국 안에 있어야 나란히 붙은 상자와 가장자리만 겹치는 상자를 제외한다.
+        footprint = cv2.boxPoints(cv2.minAreaRect(lower_top))
+        outline = cv2.convexHull(upper_top)
+        area = cv2.contourArea(outline)
+        overlap, _ = cv2.intersectConvexConvex(footprint, outline)
+        if area <= 0 or overlap < 0.8 * area:
+            continue
+        upper_area = np.count_nonzero(upper)
+        # 모델에서 윗상자의 일부만 덮었으면 같은 깊이로 이어진 나머지 윗면도 쓴다.
+        if np.count_nonzero(upper & merged) < SLOT_DEPTH_MIN_PTS:
+            continue
+
+        lower = merged & ~upper
+        # 위 상자의 옆면이 남아 있으면 measure가 아래 윗면의 높이를 높게 잰다.
+        lower[valid] &= points[:, 2] <= lower_z + 6
+        split[i] = lower
+        for j, other in enumerate(split):
+            if j != i and np.count_nonzero(upper & other) > 0.5 * max(upper_area, np.count_nonzero(other)):
+                break
+        else:
+            split.append(upper)
+            sources.append(i)
+    return split, sources
 
 
 def side_support(cfg, depth, boxes):
