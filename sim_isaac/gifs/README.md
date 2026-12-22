@@ -16,3 +16,7 @@
 | [stage1_line_up.gif](stage1_line_up.gif) | Arm 1이 쌓인 박스를 하나씩 집어 벨트에 한 줄로 놓는 모습 (시뮬레이션) | docs/포트폴리오/에서 이동 (PR #20) | 1b3a976 | 2026-12-14 | 2.62MB |
 | [turntable_scan.gif](turntable_scan.gif) | 손목 카메라로 턴테이블 위 박스를 12방향에서 찍는 모습 (시뮬레이션) | docs/포트폴리오/에서 이동 (PR #20) | 1b3a976 | 2026-12-14 | 2.52MB |
 | [wrist_search.gif](wrist_search.gif) | Arm 2 손목 카메라 시점: 윗면을 보고, 팔을 뻗어 먼 쪽 옆면을 돌아보고, 굴린 뒤 다시 봄 (시뮬레이션) | docs/포트폴리오/에서 이동 (PR #20) | 1b3a976 | 2026-12-14 | 2.18MB |
+| [isaac_stage1_end_grasp.gif](isaac_stage1_end_grasp.gif) | 시뮬레이션. Arm 1이 50mm 상자의 끝면을 잡아 옆 상자의 자리를 유지한 채 벨트 가운데에 놓는다. | Isaac Sim 6.2 Stage 1 단독 시험 | 7aee354 | 2026-12-22 | 1.70MB |
+| [isaac_stage1_fork_push.gif](isaac_stage1_fork_push.gif) | 시뮬레이션. Arm 1이 두 손가락을 24mm 벌려 높이 40mm 상자를 19mm 민다. | Isaac Sim 6.2 Stage 1 단독 시험 | 7aee354 | 2026-12-22 | 1.09MB |
+| [isaac_stage1_belt_split.gif](isaac_stage1_belt_split.gif) | 시뮬레이션. 닫은 손끝이 한 상자를 막고 벨트가 옆 상자를 앞으로 보내 두 상자를 분리한다. | Isaac Sim 6.2 Stage 1 단독 시험 | 00c1071 | 2026-12-22 | 992KB |
+| [isaac_stage2_held_exit.gif](isaac_stage2_held_exit.gif) | 시뮬레이션. Arm 2가 끝면 바코드를 검사 카메라로 읽고 든 채 판정한 상자를 벨트 하류에 바로 놓는다. | Isaac Sim 6.2 Stage 2 반복 상품 시험 | 00c1071 | 2026-12-22 | 434KB |
