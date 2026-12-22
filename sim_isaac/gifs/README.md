@@ -20,3 +20,4 @@
 | [isaac_stage1_fork_push.gif](isaac_stage1_fork_push.gif) | 시뮬레이션. Arm 1이 두 손가락을 24mm 벌려 높이 40mm 상자를 19mm 민다. | Isaac Sim 6.2 Stage 1 단독 시험 | 7aee354 | 2026-12-22 | 1.09MB |
 | [isaac_stage1_belt_split.gif](isaac_stage1_belt_split.gif) | 시뮬레이션. 닫은 손끝이 한 상자를 막고 벨트가 옆 상자를 앞으로 보내 두 상자를 분리한다. | Isaac Sim 6.2 Stage 1 단독 시험 | 00c1071 | 2026-12-22 | 992KB |
 | [isaac_stage2_held_exit.gif](isaac_stage2_held_exit.gif) | 시뮬레이션. Arm 2가 끝면 바코드를 검사 카메라로 읽고 든 채 판정한 상자를 벨트 하류에 바로 놓는다. | Isaac Sim 6.2 Stage 2 반복 상품 시험 | 00c1071 | 2026-12-22 | 434KB |
+| [final_run_overview.gif](final_run_overview.gif) | 시뮬레이션. 최종 구성(거울 없음, 카메라 5대, 흑백 손목)으로 박스 5개를 한 번 처리한 전체 흐름. 영상을 8배 빠르게 돌렸다. 바코드는 5개 모두 읽었고 최종 판정은 2개만 맞았다. | Isaac Sim 6.2, 중간 밀집도 seed 176의 pile2를 신상품으로 바꾼 더미 | fd8a706 (녹화용 브랜치) | 2026-12-22 | 3.2MB |
