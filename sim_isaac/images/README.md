@@ -41,3 +41,4 @@
 | [unknown_reject.png](unknown_reject.png) | 턴테이블 시뮬레이션 사진의 최근접 점수 분포와 등록 1~9종별 최악 미등록 수용률 | `vision.eval_unknown`, 분할 42–44, 10종·65세션, 크기 필터 끔 | 이 변경 | 2026-12-22 | 160 KiB |
 | [stage2_flow_change.png](stage2_flow_change.png) | Stage 2 동작 순서 비교(기존 방식 vs one-grip + prescan)와 기존 시뮬레이션 판정 359회 기록 기반 추정 절감량. 먼저 읽기(prescan)는 거울을 설치할 수 없어 뺐다 | `stage2_logic.py`, `prescan.py`, 기존 `flow_trial_*` 62 trial 원자료 | 이 변경 | 2026-12-22 | 462 KB |
 | [handling_card_gain.png](handling_card_gain.png) | 상품별 취급 카드 적용 시 바코드 면별 본 면 수 비교 (시뮬레이션 기록 재계산, 상한, 외관 오거부 1.75% 반영: 평균 3.24→1.70면, 굴림 0.84→0.63회) | 저장된 `flow_trial_*` 62회·판정 359건 로그 재계산 (`handling.py`) | 이 변경 | 2026-12-22 | 153 KB |
+| [mono_damage_before_after.png](mono_damage_before_after.png) | Isaac의 찢긴 면을 컬러·흑백·변화 표시로 비교. 바뀐 자리 0.7%를 옛 기준은 정상 통과, 새 기준은 파손 판정 | 저장한 손목 영상과 등록 사진에 `surface_check.damage_score` 적용 | 이 변경 | 2026-12-22 | 197 KB |
