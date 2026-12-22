@@ -78,7 +78,7 @@ class Replay(Stage1Planning):
         decision = {"action": "aligned" if boxes else "empty"}
         if todo:
             decision, payload = next(self.basic_choices(boxes, todo))
-            if decision["action"] in ("pick", "push"):
+            if decision["action"] in ("pick", "push", "split"):
                 self.note_command(decision, boxes, push=payload if decision["action"] == "push" else None)
         return {"tracks": self.observations(boxes), "decision": decision}
 

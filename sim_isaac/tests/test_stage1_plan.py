@@ -6,7 +6,8 @@ from unittest.mock import patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from cell_logic import Box
+from belt_split import split_options
+from cell_logic import Box, Grasp, Tray, pushes
 from stage1_plan import Stage1Planning
 
 
@@ -19,3 +20,92 @@ class BeltGuardTest(unittest.TestCase):
         with patch.object(planner, "arm1_grasps", return_value=[object()]):
             self.assertTrue(planner._todo_safe_after_belt([box], 5.0))
             self.assertFalse(planner._todo_safe_after_belt([box], 10.0))
+
+
+class NarrowBeltTest(unittest.TestCase):
+    def setUp(self):
+        from types import SimpleNamespace
+
+        self.plan = Stage1Planning()
+        self.plan.cfg = {"belt": {"width": 85, "length": 455}, "stage1": {"end_grasp_max_mm": 50}}
+        self.plan.perception = "gt"
+        self.plan.z0 = 0.0
+        self.plan.depth = 22.0
+        self.plan.belt_start = -227.5
+        self.plan.slot_xs = [-120, -60, 0, 60, 110]
+        self.plan.kinematics = {"arm1": SimpleNamespace(
+            axis=np.array([-125, 150, 0]), facing=-np.pi / 2, solve_down=lambda *args: np.zeros(5))}
+        self.plan.grip_offset = lambda width: np.array([width / 2, 0, 0])
+        self.plan.tray = Tray(1e4, 0.0, 0.0)
+
+    @staticmethod
+    def box(name, x, y, *, length=50, width=35, z=20):
+        return Box(name, 0, np.array([x, y, z], float), np.eye(3), (length, width, 40))
+
+    def test_shifted_grasp_uses_the_next_reachable_slot(self):
+        b = self.box("a", -100, 0)
+        g = Grasp(b.id, b.center + [20, 0, 0], np.pi / 2, 20)
+        kin = self.plan.kinematics["arm1"]
+        kin.solve_down = lambda p, fy, tcp: np.zeros(5) if p[0] <= 110 and fy > 0 else None
+
+        self.assertEqual(self.plan.free_slot([b], b.id), 110)
+        self.assertEqual(self.plan.choose_slot([b], [(b, [g])])[2], 60)
+
+    def test_side_by_side_boxes_can_be_grasped_by_ends(self):
+        left, right = self.box("a", -30, -17.5), self.box("b", -30, 17.5)
+        boxes = [left, right]
+        options = self.plan.grasp_geometry(left, boxes, 22)
+        self.assertTrue(options)
+        self.assertTrue(all(g.end_width == 50 for g in options))
+        self.assertTrue(all(abs(np.sin(g.finger_yaw)) < 1e-9 for g in options))
+        choice = self.plan.choose_slot(boxes, [(left, options)])
+        self.assertEqual(choice[2], 110)
+        # 앞뒤 15mm는 일반 놓기에서 허용하지만 끝면 손가락에는 모자라다.
+        ahead = self.box("c", 175, 0)
+        self.assertFalse(self.plan.placement_grasps(left, options, [left, ahead], 110))
+
+    def test_split_propagates_to_touching_box_behind_gate(self):
+        front, rear = self.box("front", 0, -17.5), self.box("rear", -50, -17.5)
+        side = self.box("side", 0, 17.5)
+        options = self.splits([front, rear, side])
+        forward = next(p for p in options if p.box_id == front.id and p.distance > 0)
+        self.assertEqual(forward.offsets, {"front": 1.0, "rear": 1.0, "side": forward.distance})
+
+    def splits(self, boxes):
+        return split_options(
+            boxes, bounds=(-227.5, 227.5, 42.5), floor=0.0, gate_size=(24.0, 16.0),
+            eligible={b.id for b in boxes}, layer0=self.plan.is_layer0,
+            reaches_gate=lambda *args: True, reaches_box=lambda b: True,
+            pickable=lambda layout: {b.id for b in layout if b.id == "side" and abs(b.center[0] - next(o.center[0] for o in layout if o.id == "front")) >= 19},
+        )
+
+    def test_split_avoids_stacked_or_overhanging_boxes(self):
+        front, side = self.box("front", 0, -17.5), self.box("side", 0, 17.5)
+        self.assertTrue(self.splits([front, side]))
+        self.assertFalse(self.splits([front, side, self.box("upper", 0, -17.5, z=60)]))
+        self.assertFalse(self.splits([front, self.box("side", 0, 30)]))
+
+    def test_split_avoids_moving_past_upstream_end(self):
+        front, side = self.box("front", -197, -17.5), self.box("side", -197, 17.5)
+        self.assertTrue(self.splits([front, side]))
+        self.assertTrue(all(p.distance > 0 for p in self.splits([front, side])))
+
+    def test_narrow_belt_reduces_center_limit(self):
+        box = self.box("box", 0, 26)
+        self.assertEqual(self.plan.center_limit(box), 25.0)
+        self.assertFalse(self.plan.lined_up([box])[box.id])
+
+    def test_fork_needs_full_sweep_and_stays_inside_belt(self):
+        target, side = self.box("a", 0, -17.5), self.box("b", 0, 17.5)
+        bounds = (-227.5, 227.5, -42.5, 42.5)
+
+        def plans(boxes):
+            return pushes(boxes, self.plan.tray, 22, 14.3, (56, 24), 13, bounds,
+                          lambda b, layout: b.id == "a" and b.center[0] >= 19,
+                          distances=(20,), fork_thickness=8)
+
+        forward = next(p for p in plans([target, side]) if p.box_id == "a")
+        self.assertEqual(forward.fork_gap, 19.0)
+        # 뒤에 닿는 상자가 예상 통과 영역에 있으면 손가락을 내릴 수 없다.
+        rear = self.box("rear", -56, -17.5)
+        self.assertFalse(plans([target, side, rear]))

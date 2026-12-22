@@ -72,6 +72,8 @@ from incline import input_area, resting_z  # noqa: E402
 from stage1_feedback import landed_on_belt, lifted_body  # noqa: E402
 from stage1_plan import DEFAULT_PUSH_LOOKAHEAD, Stage1Planning, Tracks, x_span, LINE_GAP, LINE_GAP_TIGHT, LINE_GAP_OK, YAW_OK, SLOT_MIN_X, PILE_MAX_TILT  # noqa: E402
 from arms import Unreachable, park_q  # noqa: E402
+from belt_split import END_MARGIN, BeltSplit  # noqa: E402
+from place_path import BELT_CLEAR  # noqa: E402
 from box_model import FACES, barcode_scale, ean13, matrix_to_wxyz  # noqa: E402
 from cell_logic import MAX_TILT, Box, Tray, _sep_axis_overlap, covered, face_frame, grasps, grip_depth, judge, moved, project, view_pose  # noqa: E402
 from config import load_config  # noqa: E402
@@ -103,7 +105,6 @@ _extra.add_argument("--push-model", default="",
                     help="Arm 1 밀기 후보에 순위를 매길 학습 모델 (push_learn.py train 결과). 규칙 검사를 통과한 후보 안에서만 고른다")
 extra, _ = _extra.parse_known_args()
 args = flow.args
-from place_path import BELT_CLEAR  # noqa: E402
 EXIT_X = 185.0  # 판정이 끝난 박스가 여기를 지나면 벨트 끝에서 다음 공정으로 넘어간 것으로 본다
 ASIDE_PAN = {"arm1": 45.0, "arm2": -20.0}  # 턴테이블을 다른 팔이 쓸 때 비켜 두는 어깨 각. 옮기는 팔의 관절과 박스가 다른 팔의 링크 축
 # (손가락 끝까지)에서 37mm → 83~85mm. 처음에 고른 Arm 1 -45는 손가락 끝을 경로 쪽으로 내밀어 10mm였고, 실제로 옮기던 박스를 떨어뜨렸다
@@ -1893,26 +1894,45 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.start_table_job(name, verdict, slot_feature, flats or [])
 
     # -- 벨트 --
-    def run_belt(self, stop, reason: str, ref: str | None = None, limit_s: float = 10.0) -> float:
-        """벨트를 stop()이 참이 될 때까지 돌린다. 판정이 끝난 박스가 EXIT_X를 지나면 벨트 끝으로 나간 것으로 처리한다."""
+    def run_belt(self, stop, reason: str, ref: str | None = None, limit_s: float = 10.0, *,
+                 distance_mm: float | None = None) -> float:
+        """stop() 또는 거리 한도까지 돌린다. 음수 거리는 역방향이다."""
         self._perc_depth = None
         self._perc_masks = {}
         x0 = self.cell.box(ref).center[0] if ref else 0.0
-        self.cell.belt.GetSurfaceVelocityEnabledAttr().Set(True)
+        enabled = self.cell.belt.GetSurfaceVelocityEnabledAttr()
+        speed = self.cfg["belt"]["speed"]
         ticks = 0
-        for _ in range(round(limit_s * 60)):
-            self.cell.tick()
-            ticks += 1
-            for o in sorted(self.done - self.finished):
-                if self.cell.box(o).center[0] > EXIT_X:
-                    self.finish(o)
-                    log("벨트", f"{o}이 벨트 끝으로 나감 (다음 공정으로 넘어간 것으로 처리)", box=o)
-            if stop():
-                break
-        self.cell.belt.GetSurfaceVelocityEnabledAttr().Set(False)
+        max_ticks = round(limit_s * 60)
+        direction = -1 if distance_mm is not None and distance_mm < 0 else 1
+        if distance_mm is not None:
+            max_ticks = min(max_ticks, math.floor(abs(distance_mm) * 60 / speed))
+        velocity = self.cell.belt.GetSurfaceVelocityAttr() if direction < 0 else None
+        original = velocity.Get() if velocity is not None else None
+        try:
+            if velocity is not None:
+                velocity.Set(-original)
+            enabled.Set(True)
+            for _ in range(max_ticks):
+                if direction < 0 and any(x_span(b)[0] <= self.belt_start + END_MARGIN + speed / 60
+                                         for b in self.belt_boxes()):
+                    log("벨트", "상류 끝 여유가 부족해 역방향 이동을 멈춤")
+                    break
+                self.cell.tick()
+                ticks += 1
+                for o in sorted(self.done - self.finished):
+                    if self.cell.box(o).center[0] > EXIT_X:
+                        self.finish(o)
+                        log("벨트", f"{o}이 벨트 끝으로 나감 (다음 공정으로 넘어간 것으로 처리)", box=o)
+                if stop():
+                    break
+        finally:
+            enabled.Set(False)
+            if velocity is not None:
+                velocity.Set(original)
         self.cell.wait(0.4)
-        # 기준 박스가 벨트 끝으로 나가 치워졌으면 벨트가 움직인 시간으로 잰다
-        moved = self.cell.box(ref).center[0] - x0 if ref and ref not in self.finished else ticks * self.cfg["belt"]["speed"] / 60
+        # 기준 박스가 벨트 끝으로 나가 치워졌으면 벨트가 움직인 시간으로 잰다.
+        moved = self.cell.box(ref).center[0] - x0 if ref and ref not in self.finished else direction * ticks * speed / 60
         self.stats["belt_moves"] += 1
         log("벨트", f"{reason}: {moved:.0f}mm 이동", moved=moved)
         return moved
@@ -2076,7 +2096,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                 if self._lift_aborted:
                     return "double_lift_stop"
                 extra_z = max(0.0, float(np.abs(box_in_grip[2, :3]) @ (np.asarray(b_use.size) / 2)) - b_use.dims[2] / 2) if b_use.tilt > MAX_TILT else 0.0
-                release_gap = self.held_dims(b_use.id)[0] + 2 * FIXED_GAP if end_grasp else OPEN_GAP
+                release_gap = self.end_open_gap(self.held_dims(b_use.id)[0]) if end_grasp else OPEN_GAP
                 self.place(arm, b_use.id, box_in_grip, (slot, 0.0), 0.0, self.z0 + extra_z,
                            prefer_high=True, release_gap=release_gap)
             except Unreachable as error:
@@ -2115,6 +2135,38 @@ class LineFlow(Stage1Planning, flow.Flow):
             yaw_deg=round(math.degrees(math.remainder(now.yaw, math.pi)), 2))
         return "picked"
 
+    def separate_on_belt(self, split: BeltSplit) -> float | None:
+        """닫은 두 손끝을 세운 뒤 벨트를 돌리고, 팔을 뺀 다음 새 장면을 관측한다."""
+        arm = self.cell.arms["arm1"]
+        direction = math.copysign(1.0, split.distance)
+        yaw, tcp = self.fork_pose(np.array([-direction, 0.0]), 0.0)
+        solve = lambda p: arm.kin.solve_down(p, yaw, tcp)  # noqa: E731
+        at = np.array([*split.contact, self.z0 + 12])
+        above = at + [0, 0, 70]
+        q_above = solve(above)
+        if q_above is None:
+            return None
+        try:
+            arm.gripper(CLOSED, 0.3)
+            arm.move(q_above)
+            arm.line(solve, above, at, 60)
+        except Unreachable as error:
+            log("Stage 1", f"벨트 분리 자세가 닿지 않음 ({error})", box=split.box_id)
+            arm.park()
+            return None
+        actual = arm.kin.grip(arm.joints()[:-1], tcp)[:3, 3]
+        try:
+            if np.linalg.norm(actual - at) > 4:
+                log("Stage 1", "막대가 목표에 닿지 않아 벨트 분리를 취소함", box=split.box_id)
+                return 0.0
+            return self.run_belt(lambda: False, f"{split.box_id} 옆에 닫은 손끝을 세우고 벨트 분리",
+                                 distance_mm=split.distance)
+        finally:
+            try:
+                arm.line(solve, at, above, 60)
+            finally:
+                arm.park()
+
     def stage1_step(self, boxes: list[Box], todo: list[Box]) -> str:
         """Arm 1의 동작 하나. 반환: picked, pushed, no_room(놓을 자리가 없음), stuck"""
         arm = self.cell.arms["arm1"]
@@ -2133,6 +2185,13 @@ class LineFlow(Stage1Planning, flow.Flow):
                     choice, tilt = payload
                     self.note_command(decision, boxes)
                     return self._stage1_pick(boxes, [], max_tilt=tilt, choice=choice)
+                if action == "split":
+                    distance = self.separate_on_belt(payload)
+                    if distance is None:
+                        continue
+                    if abs(distance) >= abs(payload.distance) - self.cfg["belt"]["speed"] / 60:
+                        self.note_command(decision, boxes)
+                    return "advanced" if distance else "stuck"
                 if action == "push":
                     elevated = "height" in decision
                     if elevated:
@@ -2160,7 +2219,11 @@ class LineFlow(Stage1Planning, flow.Flow):
         log("Stage 1", f"벨트 위 {len(boxes)}개 중 줄 서지 않은 박스 {[b.id for b in todo]}, 집을 수 있는 것 {[b.id for b, _ in pickable]}",
             boxes={b.id: b.center for b in boxes}, todo=[b.id for b in todo])
         if pickable:
-            return self._stage1_pick(boxes, pickable)
+            choice = self.choose_slot(boxes, pickable)
+            if choice is not None:
+                return self._stage1_pick(boxes, [], choice=choice)
+            if not self.cfg.get("stage1", {}).get("belt_split") or self.no_push:
+                return "no_room"
         if self.no_push:
             direct = []
             for b in todo:
@@ -2198,13 +2261,19 @@ class LineFlow(Stage1Planning, flow.Flow):
             except Unreachable as error:
                 log("Stage 1", f"{p.box_id} 밀기 자세가 닿지 않음 ({error}). 다음 후보", box=p.box_id)
                 arm.park()
-        # 반듯이 놓인 집기·밀기 후보가 모두 없으면, 위층에 비스듬히 얹힌(15~25도) 박스를 집어 더미를 푼다 (seed 15)
+        for split in self.belt_split_options(boxes, todo):
+            distance = self.separate_on_belt(split)
+            if distance is not None:
+                return "advanced" if distance else "stuck"
+        # 반듯이 놓인 집기·밀기·분리 후보가 모두 없으면, 위층에 비스듬히 얹힌(15~25도) 박스를 집어 더미를 푼다 (seed 15)
         tilted = [(b, g) for b in todo if MAX_TILT < b.tilt <= PILE_MAX_TILT and pick_ok(b)
                   and (g := self.arm1_grasps(b, boxes, max_tilt=PILE_MAX_TILT))]
         if tilted:
             log("Stage 1", f"반듯한 집기·밀기 후보가 없어 기운 위층 박스 {[b.id for b, _ in tilted]}을 집어 본다",
                 tilted=[b.id for b, _ in tilted])
             return self._stage1_pick(boxes, tilted, max_tilt=PILE_MAX_TILT)
+        if pickable:
+            return "no_room"
         self.explain_stuck(boxes, todo)
         return "stuck"
 
@@ -2251,7 +2320,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                 cand = Box(b.id, b.product, np.array([float(sx), float(sy), self.z0 + b.dims[2] / 2]), np.eye(3), b.dims, "")
                 if any(_sep_axis_overlap(cand.footprint(), o.footprint(), margin=10.0) for o in others):
                     continue
-                if not any(g.shift == 0 for g in self.arm1_grasps(cand, [cand, *others])):
+                if not any(g.end_width is None and g.shift == 0 for g in self.arm1_grasps(cand, [cand, *others])):
                     continue
                 if use_depth:
                     occ, _, _ = perc.slot_occupied(self._perc_cam, self._perc_depth, self.z0, (sx, sy), (b.dims[0], b.dims[1]), exclude_mask=excl)

@@ -117,6 +117,12 @@ def jaw_angle(gap: float, trim: float = 0.0) -> float:
     return math.radians(float(np.interp(gap, clears, degs)))
 
 
+def jaw_gap_limits(trim: float = 0.0) -> tuple[float, float]:
+    """Isaac용 SO-101 손가락이 만들 수 있는 벌림 범위."""
+    gaps = JAW_CLEAR_MM if trim == 0.0 else _jaw_table(trim)[1]
+    return float(gaps[0]), float(gaps[-1])
+
+
 @dataclass(frozen=True)
 class UrdfJoint:
     name: str

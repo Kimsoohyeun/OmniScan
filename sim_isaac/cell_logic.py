@@ -258,7 +258,7 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
                                     for o in boxes):
                             continue
                         sweep = rect(behind + d * (dist + PUSH_GAP) / 2, d, side, (dist + PUSH_GAP + blade_t) / 2, blade_w / 2)
-                        clear_heights = [h for h in heights if not _blocked(sweep, h, boxes, box.id, tray)]
+                        clear_heights = [h for h in heights if not _blocked(sweep, h - 4 if fork_thickness else h, boxes, box.id, tray)]
                         if not clear_heights:
                             continue
                         layout = [after if b.id == box.id else b for b in boxes]

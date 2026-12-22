@@ -2,7 +2,7 @@
 # basic --workcell sim_isaac/workcell_real_setup.yaml --prepare-only로 적용 장비와 입력을 확인한다.
 base: workcell_line.yaml
 
-# 실측 뒤 arm_riser, arm1.axis_xy/facing, 벨트 길이·폭·속도·downhill_deg를 기록한다.
+# 설치 뒤 arm_riser, arm1.axis_xy/facing, 벨트 속도·downhill_deg를 기록한다.
 # cameras.top의 eye/target/up은 벨트 좌표로 보정하고, 같은 해상도의 RGB-D 내부 행렬을 기록한다.
 # 측면 RGB-D를 추가하면 cameras.support도 별도로 보정한다.
 # base의 항목은 같은 최상위 키 단위로 덮어쓰므로 belt, arm1, cameras는 기존 항목을 함께 복사한다.
@@ -21,7 +21,8 @@ arm1:
   fork: [24, 8]  # 손끝 폭, 손가락 한 판의 두께 (mm)
 
 stage1:
+  belt_split: true  # 10분 실물 시험을 통과하지 못하면 끈다.
   end_grasp_max_mm: 50
   end_grasp_clear_mm: 20
   finger_span_mm: 24
-  push_edge_margin_mm: 0  # 벨트 양쪽에 낮은 강재 턱이 있다.
+  push_edge_margin_mm: 0  # 고무면 옆에 8.5mm 강재 턱. 가이드 윗면은 고무면 위 8mm.

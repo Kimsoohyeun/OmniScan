@@ -42,7 +42,7 @@ from isaacsim.core.experimental.prims import RigidPrim
 from pxr import Gf, PhysxSchema, UsdPhysics
 from scan_test import flatten_top
 from place_path import CLEAR_ABOVE, arc_points, high_place_candidates, release_offset
-from so101 import FIXED_GAP, GRIP_DEPTH, OPEN_GAP, collision_boxes, finger_spec, grip_offset, jaw_angle, pusher_tcp, rot_z
+from so101 import FIXED_GAP, GRIP_DEPTH, OPEN_GAP, collision_boxes, finger_spec, grip_offset, jaw_angle, jaw_gap_limits, pusher_tcp, rot_z
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--boxes", type=int, default=99, help="이 개수만큼 집으면 멈춘다")
@@ -446,6 +446,9 @@ class Flow:
         """집으러 내려갈 때 벌리는 간격. 트레이 배치는 늘 OPEN_GAP을 쓰고, 일렬 배치는 좁은 박스 크기에 맞춘다."""
         return OPEN_GAP
 
+    def end_open_gap(self, width: float) -> float:
+        return min(width + 2 * FIXED_GAP, jaw_gap_limits(self.finger_trim)[1])
+
     def tcp_of(self, name: str) -> np.ndarray:
         return self.grip_offset(self.held_dims(name)[0])
 
@@ -483,7 +486,7 @@ class Flow:
                     break
             if g is None:
                 break
-            open_width = width + 2 * FIXED_GAP if g.end_width is not None else self.open_gap(width)
+            open_width = self.end_open_gap(width) if g.end_width is not None else self.open_gap(width)
             tried.add((g.shift, round(g.finger_yaw, 1)))
             f = np.array([math.cos(g.finger_yaw), math.sin(g.finger_yaw), 0])
             above, at = g.point + [0, 0, 60], g.point.copy()
@@ -725,7 +728,7 @@ class Flow:
         start, end = np.array([*p.start, low]), np.array([*p.end, low])
         solve = lambda q: arm.kin.solve_down(q, yaw, tcp)  # noqa: E731
         before = self.cell.box(p.box_id).center
-        stack_push = self.cfg.get("stack_recovery") and p.height > self.z0 + 10.5 and "pile_side" in self.cell.cams
+        stack_push = p.fork_gap is None and self.cfg.get("stack_recovery") and p.height > self.z0 + 10.5 and "pile_side" in self.cell.cams
         if stack_push:
             save("stack_push_before.png", self.cell.shoot("pile_side")["rgb"])
 

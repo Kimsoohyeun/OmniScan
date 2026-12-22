@@ -7,6 +7,7 @@ import cv2
 import numpy as np
 
 import perception as perc
+from belt_split import split_options
 from cell_logic import (FINGER_SPAN, FIXED_CLEAR, MAX_TILT, MOVING_CLEAR, PUSH_GAP, Box, Push, Tray,
                         _blocked, _sep_axis_overlap, covered, grasps, grip_depth, moved, pushes, rect)
 from place_path import BELT_CLEAR, CLEAR_ABOVE, high_place_candidates, release_offset
@@ -50,8 +51,11 @@ class Stage1Planning:
         return b.bottom < self.z0 + 5
 
     def center_limit(self, b: Box) -> float:
-        half_width = float(np.max(np.abs(b.footprint()[:, 1] - b.center[1])))
-        return min(Y_OK, self.cfg["belt"]["width"] / 2 - half_width)
+        belt_width = self.cfg["belt"]["width"]
+        half_width = b.dims[1] / 2
+        if belt_width < 150.0:
+            half_width = float(np.max(np.abs(b.footprint()[:, 1] - b.center[1])))
+        return min(Y_OK, belt_width / 2 - half_width)
 
     def lined_up(self, boxes: list[Box], use_gt: bool = False) -> dict[str, bool]:
         """한 층이고, 길이 방향이 벨트 방향이고, 벨트 가운데 근처이고, 벨트 방향 구간이 다른 박스와 겹치지 않는가."""
@@ -297,7 +301,8 @@ class Stage1Planning:
         if self.blade is None and not fork:
             return []
         blade = (OPEN_GAP, fork[0]) if fork else self.blade[:2]
-        fork_thickness = fork[1] if fork else 0.0
+        fork_args = {"fork_thickness": fork[1]} if fork else {}
+        height = self.z0 + (13.0 if fork else 10.0)
         margin = self.cfg.get("stage1", {}).get("push_edge_margin_mm", 3.0)
         half_w = self.cfg["belt"]["width"] / 2 - margin
         bounds = (self.belt_start - self.cfg.get("feed_stage_mm", 0) + margin,
@@ -313,27 +318,43 @@ class Stage1Planning:
             def centered(b, layout):
                 return abs(b.center[1]) <= self.center_limit(b)
             out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, blade,
-                         self.z0 + 10, bounds, centered, (25, 35, 45), fork_thickness=fork_thickness)
+                         height, bounds, centered, (25, 35, 45), **fork_args)
         else:
             scored = self.push_scorer is not None if keep_zero is None else keep_zero
             lookahead = self.push_lookahead if self._prep_pushes < PREP_PUSH_MAX and not scored else 0
             more = {"keep_zero": True} if scored and self._prep_pushes < PREP_PUSH_MAX else {}
             out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, blade,
-                         self.z0 + 10, bounds, free, LINE_PUSH_DISTANCES, lookahead,
-                         fork_thickness=fork_thickness, **more)
+                         height, bounds, free, LINE_PUSH_DISTANCES, lookahead, **fork_args, **more)
         todo_ids = {b.id for b in todo}
         ids = {b.id for b in todo if self.is_layer0(b)} if self.perception != "gt" else todo_ids
         by_id = {b.id: b for b in boxes}
         ready = [b for b in boxes if b.id not in todo_ids]
         safe_ready_x = max(self.slot_xs) - 70.0
         arm = self.kinematics["arm1"]
+
+        def reachable_placements(layout):
+            return sum(b.id in todo_ids and bool(gs := self.arm1_grasps(b, layout))
+                       and self.choose_slot(layout, [(b, gs)]) is not None for b in layout)
+
+        before = None
         ok = []
         for p in out:
+            if p.box_id not in ids:
+                continue
             yaw, tcp = self.push_pose(p)
-            if p.box_id not in ids or not all(arm.solve_down([*q, self.z0 + 10 + dz], yaw, tcp) is not None for q in (p.start, p.end, p.end - p.direction * 8) for dz in (0, 70)):
+            if not all(arm.solve_down([*q, height + dz], yaw, tcp) is not None for q in (p.start, p.end, p.end - p.direction * 8) for dz in (0, 70)):
                 continue
-            if p.fork_gap is not None and not self.push_root_free(p, boxes):
-                continue
+            if p.fork_gap is not None:
+                if not self.push_root_free(p, boxes) or any(
+                        arm.solve_down([*xy, height], yaw, tcp) is None
+                        for xy in np.linspace(p.start, p.end, math.ceil(p.distance / 5) + 1)):
+                    continue
+                if not correcting and p.gain >= 1:
+                    if before is None:
+                        before = reachable_placements(boxes)
+                    layout = [moved(b, p.direction * p.distance) if b.id == p.box_id else b for b in boxes]
+                    if reachable_placements(layout) <= before:
+                        continue
             hit_ready = [r for r in ready if not self.push_finger_free(p, [r]) or not self.push_root_free(p, [r])]
             if correcting and (not self.push_finger_free(p, boxes) or not self.push_root_free(p, boxes)):
                 continue
@@ -353,6 +374,35 @@ class Stage1Planning:
             self.last_push_scores = [(safe[i], float(scores[i])) for i in order]
             return [safe[i] for i in order]
         return [p for p, _ in ok]
+
+    def belt_split_options(self, boxes, todo):
+        fork = self.cfg["arm1"].get("fork")
+        blocked = getattr(self, "side_blocked", set())
+        if not self.cfg.get("stage1", {}).get("belt_split") or not fork or self.blade is not None or blocked:
+            return []
+        eligible = {b.id for b in todo}
+        kin = self.kinematics["arm1"]
+
+        def reaches_gate(point, direction):
+            # 밀 때와 반대로 막대의 뒤쪽 면이 상자와 맞닿는다.
+            yaw, tcp = self.fork_pose(np.array([-direction, 0.0]), 0.0)
+            return all(kin.solve_down([*point, self.z0 + 12 + up], yaw, tcp) is not None
+                       for up in range(0, 71, 5))
+
+        def pickable(layout):
+            return {b.id for b in layout if b.id in eligible
+                    and (gs := self.arm1_grasps(b, layout)) and self.choose_slot(layout, [(b, gs)]) is not None}
+
+        belt = self.cfg["belt"]
+        options = split_options(boxes, bounds=(self.belt_start, self.belt_start + belt["length"], belt["width"] / 2),
+                                floor=self.z0, gate_size=(fork[0], 2 * fork[1]), eligible=eligible,
+                                layer0=self.is_layer0, reaches_gate=reaches_gate, reaches_box=self._arm1_reaches_alone,
+                                pickable=pickable)
+        # 정렬된 미판정 상자가 스캔 지점을 지나면 정방향 이송으로 다시 맞출 수 없다.
+        done = getattr(self, "done", set())
+        ready = [b for b in boxes if b.id not in eligible and b.id not in done]
+        return [p for p in options if all(p.offsets[b.id] <= max(0.0, self.scan_xy[0] + 0.5 - b.center[0])
+                                          for b in ready)]
 
     def fails(self, b: Box) -> int:
         """지금 자리에서 집기에 실패한 횟수. 박스가 5mm 넘게 움직였으면 다시 센다."""
@@ -581,15 +631,22 @@ class Stage1Planning:
         return candidate
 
     def basic_choices(self, boxes, todo):
-        """일반 집기 → 밀기 → 기운 박스 집기. 실행 중 닿지 않은 밀기만 다음 후보로 넘긴다."""
+        """일반 집기 → 밀기 → 벨트 분리 → 기운 박스 집기 순서로 후보를 낸다."""
         stack_push = self.downstream_stack_push(boxes, todo)
         blocked = getattr(self, "side_blocked", set())
         eligible = [b for b in todo if b.id not in blocked and self.fails(b) < 2 and self._stage1_picks.get(b.id, 0) < 3]
+        needs_room = False
         for tilt in (MAX_TILT, PILE_MAX_TILT):
             if tilt != MAX_TILT:
                 for p in self.push_options(boxes, [b for b in todo if b.id not in blocked])[:4]:
-                    yield {"action": "push", "track": p.box_id, "distance": float(p.distance),
-                           "start": p.start.round(2).tolist(), "direction": np.asarray(p.direction).tolist()}, p
+                    decision = {"action": "push", "track": p.box_id, "distance": float(p.distance),
+                                "start": p.start.round(2).tolist(), "direction": np.asarray(p.direction).tolist()}
+                    if p.fork_gap is not None:
+                        decision["fork_gap"] = p.fork_gap
+                    yield decision, p
+                for split in self.belt_split_options(boxes, [b for b in todo if b.id not in blocked]):
+                    yield {"action": "split", "track": split.box_id, "distance": split.distance,
+                           "offsets": split.offsets}, split
                 eligible = [b for b in eligible if MAX_TILT < b.tilt <= tilt]
             picks = [(b, g) for b in eligible if (stack_push is None or self.is_layer0(b))
                      and (g := self.arm1_grasps(b, boxes, max_tilt=tilt))]
@@ -601,6 +658,9 @@ class Stage1Planning:
                 return
             if picks:
                 if choice is None:
+                    if tilt == MAX_TILT and self.cfg.get("stage1", {}).get("belt_split"):
+                        needs_room = True
+                        continue
                     yield self.room_advance(boxes, todo) or {"action": "no_room"}, None
                 else:
                     b, options, slot = choice
@@ -608,7 +668,10 @@ class Stage1Planning:
                            "point": options[0].point.round(2).tolist(),
                            "finger_yaw": round(float(options[0].finger_yaw), 6), "shift": float(options[0].shift)}, (choice, tilt)
                 return
-        yield {"action": "stuck"}, None
+        if needs_room:
+            yield self.room_advance(boxes, todo) or {"action": "no_room"}, None
+        else:
+            yield {"action": "stuck"}, None
 
 
 class Tracks:
@@ -665,6 +728,11 @@ class Tracks:
 
     def predict(self, decision, boxes):
         """다음 대응에 명령값만 쓴다. 실제 움직인 거리는 사용하지 않는다."""
+        if decision["action"] == "split":
+            for name, dx in decision["offsets"].items():
+                self.previous[name] = self.positions[name].copy()
+                self.positions[name][0] += dx
+            return
         name = decision["track"]
         pos = self.positions[name]
         self.previous[name] = pos.copy()

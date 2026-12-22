@@ -16,6 +16,9 @@ from sim2real import build_config, configure_feeding, configure_stage1_guard
 
 
 class Reachable:
+    axis = np.zeros(3)
+    facing = 0.0
+
     def solve_down(self, *args):
         return np.zeros(5)
 
@@ -379,11 +382,11 @@ class ReplayTest(unittest.TestCase):
     def test_recovery_slot_and_center_push(self):
         cfg = build_config("basic", "pair", with_pusher=True)
         planner = Replay(cfg, Reachable())
-        from cell_logic import Box
+        from cell_logic import Box, Grasp
         b = Box("a", 0, np.array([-60., -41., planner.z0 + 20]), np.eye(3), (50, 40, 40))
         planner._perc_layer = {"a": 0}
         planner._perc_depth = None
-        _, _, slot = planner.choose_slot([b], [(b, [])], presorted=True)
+        _, _, slot = planner.choose_slot([b], [(b, [Grasp("a", b.center, np.pi / 2, 0)])], presorted=True)
         self.assertEqual(slot, max(planner.slot_xs) - 30)
         from types import SimpleNamespace
         import stage1_plan
@@ -401,7 +404,7 @@ class ReplayTest(unittest.TestCase):
     def test_recovery_margin_preserves_priority(self):
         from types import SimpleNamespace
         planner = Replay(build_config("basic", "pair"), Reachable())
-        choices = [(SimpleNamespace(id=name), []) for name in ("upper", "lower")]
+        choices = [(SimpleNamespace(id=name), [SimpleNamespace(end_width=None)]) for name in ("upper", "lower")]
         with patch.object(planner, "free_slot", side_effect=[None, 90, 60]):
             box, _, slot = planner.choose_slot([], choices, presorted=True)
         self.assertEqual((box.id, slot), ("upper", 90))
