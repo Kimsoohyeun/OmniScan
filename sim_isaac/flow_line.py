@@ -70,7 +70,7 @@ import perception as perc  # noqa: E402
 from lift_rgbd import check_lift, side_boxes  # noqa: E402
 from incline import input_area, resting_z  # noqa: E402
 from stage1_feedback import landed_on_belt, lifted_body  # noqa: E402
-from stage1_plan import DEFAULT_PUSH_LOOKAHEAD, Stage1Planning, Tracks, x_span, LINE_GAP, LINE_GAP_TIGHT, LINE_GAP_OK, YAW_OK, SLOT_MIN_X, PILE_MAX_TILT  # noqa: E402
+from stage1_plan import DEFAULT_PUSH_LOOKAHEAD, Stage1Planning, Tracks, stall_action, x_span, LINE_GAP, LINE_GAP_TIGHT, LINE_GAP_OK, YAW_OK, SLOT_MIN_X, PILE_MAX_TILT  # noqa: E402
 from arms import Unreachable, park_q  # noqa: E402
 from belt_split import END_MARGIN, BeltSplit  # noqa: E402
 from place_path import BELT_CLEAR  # noqa: E402
@@ -2980,7 +2980,15 @@ class LineFlow(Stage1Planning, flow.Flow):
                         if pushed_alt:
                             continue
                 elif result != "no_room":
-                    if self.human_remove:
+                    # 기본 구성(Arm 1만)은 줄 선 상자를 처리할 Arm 2가 없어 대상이 아니다
+                    retry = not self.basic and self.cfg.get("stage1", {}).get("retry_after_ready", False)
+                    action = stall_action(len(ready), self.human_remove, retry)
+                    if action == "ready_first":
+                        gave_up = True  # 앞 상자를 처리하면 아래에서 풀린다. 그 전에는 Stage 1을 되풀이하지 않는다
+                        log("Stage 1", f"Arm 1이 막혔다 ({'밀기만 4번 이어짐' if result == 'pushed' else result}). "
+                                       f"줄 선 박스 {[b.id for b in ready]}부터 처리하고 다시 시도한다", todo=[b.id for b in todo], ready=[b.id for b in ready])
+                        continue  # 밀기로 장면이 바뀌었을 수 있어 다시 관측한 뒤 앞 상자를 고른다
+                    if action == "human":
                         todo_ids_set = {b.id for b in todo}
                         gt_todo_now = [b for b in self.belt_boxes() if b.id not in self.done and b.id in todo_ids_set]
                         if gt_todo_now:

@@ -8,7 +8,8 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from belt_split import split_options
 from cell_logic import Box, Grasp, Tray, pushes
-from stage1_plan import Stage1Planning
+from config import load_config
+from stage1_plan import Stage1Planning, stall_action
 
 
 class BeltGuardTest(unittest.TestCase):
@@ -20,6 +21,23 @@ class BeltGuardTest(unittest.TestCase):
         with patch.object(planner, "arm1_grasps", return_value=[object()]):
             self.assertTrue(planner._todo_safe_after_belt([box], 5.0))
             self.assertFalse(planner._todo_safe_after_belt([box], 10.0))
+
+
+class StallActionTest(unittest.TestCase):
+    def test_off_keeps_previous_choice(self):
+        for ready in (0, 1, 4):
+            self.assertEqual(stall_action(ready, True, False), "human")
+            self.assertEqual(stall_action(ready, False, False), "give_up")
+
+    def test_ready_boxes_go_first_until_none_is_left(self):
+        for human, last in ((True, "human"), (False, "give_up")):
+            self.assertEqual([stall_action(n, human, True) for n in (3, 2, 1, 0)], ["ready_first"] * 3 + [last])
+
+    def test_only_real_setup_turns_it_on(self):
+        root = Path(__file__).resolve().parents[1]
+        line, real = (load_config(root / f"workcell_{n}.yaml") for n in ("line", "real_setup"))
+        self.assertFalse(line.get("stage1", {}).get("retry_after_ready", False))
+        self.assertTrue(real["stage1"]["retry_after_ready"])
 
 
 class NarrowBeltTest(unittest.TestCase):

@@ -25,4 +25,5 @@ stage1:
   end_grasp_max_mm: 50
   end_grasp_clear_mm: 20
   finger_span_mm: 24
+  retry_after_ready: true  # 막히면 사람을 부르기 전에 줄 선 상자부터 처리하고 다시 시도한다.
   push_edge_margin_mm: 0  # 고무면 옆에 8.5mm 강재 턱. 가이드 윗면은 고무면 위 8mm.
