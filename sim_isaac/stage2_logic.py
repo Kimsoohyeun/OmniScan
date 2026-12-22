@@ -302,7 +302,6 @@ def run_find_barcode(
     prescan_enabled: bool = False,
     handling_plan: HandlingPlan | None = None,
     roll_margin: float = 8.0,
-    defer_inspect: bool = False,
 ) -> tuple[str | None, object, list[dict], bool]:
     """스캔 지점 박스의 바코드를 찾고 위로 맞춘다 (flow_line.LineFlow.find_barcode 순수 순서 논리).
 
@@ -315,7 +314,6 @@ def run_find_barcode(
       - 모든 힌트 경로에서 파손 확인 면과 첫 판독 통계를 유지하기 위해 처음 윗면을 손목으로 먼저 찍는다.
       - 예상 면이 위면 그대로 읽기
       - 옆면이면 그 방향을 먼저 올리기 (굴릴 수 없으면 기존 탐색으로 먼 쪽부터 확인)
-      - defer_inspect=True면 검사 카메라 촬영을 판정 단계에 맡겨 든 채로 처리한다.
       - 바닥이면 먼 옆면을 먼저 손목으로 확인한 뒤, 바코드가 없으면 두 번 굴리기
       - 끝면이면 먼 옆면을 먼저 손목으로 확인한 뒤, 바코드가 없으면 검사 카메라에 먼저 보여 주기
       그 면에서 바코드가 안 나오면 본 면으로 표시하고 기존 탐색을 이어 간다.
@@ -496,7 +494,7 @@ def run_find_barcode(
                         if got:
                             far_code = got
                             known, known_face = got, far0
-                if far_code is None and not defer_inspect and hasattr(ops, "show_at_inspect"):
+                if far_code is None and hasattr(ops, "show_at_inspect"):
                     ins_code, ins_face, ins_shown, ins_dropped = ops.show_at_inspect(name)
                     shown.extend(ins_shown)
                     if ins_dropped:

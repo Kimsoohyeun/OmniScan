@@ -508,14 +508,6 @@ class TestHandlingCardStage2Flow(unittest.TestCase):
         self.assertEqual(ops.roll_calls, 0)
         self.assertEqual(shown[-1]["result"], "떨어뜨림")
 
-    def test_deferred_end_face_hint_leaves_inspect_pick_for_judgement(self) -> None:
-        ops = FakeHandlingStage2Ops(barcode_face="front", mono_wrist=True)
-        plan = self._plan_for("front", ops.box("pile0"))
-        code, feature, _, _ = run_find_barcode(ops, "pile0", handling_plan=plan, defer_inspect=True)
-        self.assertIsNone(code)
-        self.assertIsNone(feature)
-        self.assertEqual(ops.inspect_calls, 0)
-
     def test_end_face_hint_with_one_grip_never_double_picks_or_double_counts(self) -> None:
         # 끝면 힌트로 show_at_inspect가 바닥·두 끝면을 한 번에 보인 뒤,
         # 판정 단계의 one_grip 흐름은 못 본 면이 없어 다시 집지 않고 unheld 경로로 마무리해야 한다.

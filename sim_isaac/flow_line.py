@@ -2684,7 +2684,6 @@ class LineFlow(Stage1Planning, flow.Flow):
             prescan_enabled=self.prescan_enabled,
             handling_plan=handling_plan,
             roll_margin=ROLL_MARGIN,
-            defer_inspect=self.one_grip and self.wrist_color_mode == "mono",
         )
         self.code_on_top = code_on_top
         return code, feature, shown
@@ -2731,7 +2730,12 @@ class LineFlow(Stage1Planning, flow.Flow):
             appearance = resolved.appearance
             appearance_unavailable = resolved.unavailable
             appearance_source = resolved.source
-            if appearance_unavailable:
+            _, registered_faces = self.registered_inspect.get(self.db.get(code), (None, None))
+            if appearance_source == "inspect" and registered_faces is not None and not registered_faces:
+                # 턴테이블 사진만으로 등록한 상품이다. 두 카메라의 빛이 달라 같은 상자도 0.57을 넘지 못하므로 파손으로 몰지 않고 보류한다
+                appearance, appearance_unavailable, appearance_source = (None, None), True, None
+                note += " 외관 판정 불가(검사 카메라 등록 사진 없음)"
+            elif appearance_unavailable:
                 note += " 외관 판정 불가(흑백 손목·컬러 영상 없음)"
             elif appearance_source:
                 note += f" 외관 컬러 대체({appearance_source})"
