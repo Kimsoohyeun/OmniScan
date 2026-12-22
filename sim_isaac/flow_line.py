@@ -2539,7 +2539,13 @@ class LineFlow(Stage1Planning, flow.Flow):
         if self.check_hold(arm, name, box_in_grip, "한 번 집기 하류 배출 이동 직전") > 40:
             self.dropped(name, "한 번 집기 하류 배출 이동")
             return
-        self.place(arm, name, box_in_grip, xy, yaw0, self.z0, turns=turns)
+        try:
+            self.place(arm, name, box_in_grip, xy, yaw0, self.z0, turns=turns)
+        except Unreachable as error:  # 놓기 전에 경로가 막히면 상자를 아직 들고 있으므로 스캔 지점에 놓는다
+            log("Stage 2", f"{name}: 하류 배출 자리로 가는 경로가 풀리지 않음 ({error}). 스캔 지점에 놓는다", box=name)
+            self._place_held_at_scan(name, box_in_grip, yaw0, turns)
+            self._finish_normal_on_belt(name)
+            return
         now = self.cell.box(name)
         off = float(np.linalg.norm(now.center[:2] - np.array(xy)))
         if off > 20 or now.tilt > MAX_TILT:

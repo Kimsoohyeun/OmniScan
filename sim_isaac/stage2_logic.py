@@ -221,6 +221,7 @@ def run_find_barcode(
                     break
     return known, feature, shown, code_on_top
 
+
 DEFAULT_TRAY_MAP = {
     "new_product": "new_product",
     "barcode_damage": "barcode_damage",
