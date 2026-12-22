@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import math
+from dataclasses import replace
 
 import cv2
 import numpy as np
@@ -10,6 +11,7 @@ import perception as perc
 from belt_split import split_options
 from cell_logic import (FINGER_SPAN, FIXED_CLEAR, MAX_TILT, MOVING_CLEAR, PUSH_GAP, Box, Push, Tray,
                         _blocked, _sep_axis_overlap, covered, grasps, grip_depth, moved, pushes, rect)
+from hand_clear import LIFT, NEIGHBOR_TOL, TARGET_TOL, overlap, place_hand
 from place_path import BELT_CLEAR, CLEAR_ABOVE, high_place_candidates, release_offset
 from so101 import FIXED_GAP, GRIP_DEPTH, JAW_CLOSED, OPEN_GAP, finger_spec, hand_parts, jaw_angle, jaw_gap_limits, pusher_tcp, rot_z
 
@@ -25,6 +27,7 @@ BELT_MOVE_MARGIN = 5.0  # 벨트 정지 오차와 인지 오차 여유 (mm)
 PILE_MAX_TILT = math.radians(38.0)  # Stage 1에서 집을 것도 밀 것도 없을 때, 위층에 비스듬히 얹힌 박스를 집어 보는 최대 기운 각 (길이 축으로 기운 박스는 _span_along으로 가른다; seed 1, 15)
 LINE_PUSH_DISTANCES = (10.0, 20.0, 30.0, 45.0)  # 벨트 위 밀기 거리 후보. 트레이(cell_logic.PUSH_DISTANCES, 3~5cm)보다 짧은 것도 둔다
 PUSHER_FROM_FACE = (15.0, 31.0)  # Arm 1이 집으러 내려갈 때 푸셔 판이 박스 면에서 떨어진 범위 (arms.PUSHER_X, 판 두께 6, 내려갈 때 틈 6)
+FORK_HEIGHT = 16.0  # 포크 밀기와 벨트 분리에서 손끝 기준점(손끝보다 4mm 위)의 벨트 위 높이. 턱 뿌리가 40mm 상자 윗면보다 3.6mm 위, 벌린 턱 끝(손끝보다 2.3mm 아래)이 옆 가이드 여유(9.5mm) 위로 지나간다
 PUSH_FINGER_BACK = (15.0, 52.0)  # 밀 때 푸셔 앞면 뒤쪽(미는 반대 방향)으로 손가락·닫은 턱·쐐기 패드가 차지하는 범위 (실측 18.1~52.2mm, z0+6mm 이상)
 PUSH_FINGER_HALF_W = 10.0  # 푸셔 뒤쪽 손가락·턱 반폭 (실측 ±8.7mm)
 PUSH_ROOT_BACK = (35.0, 63.0)  # 밀 때 움직이는 턱 뿌리가 차지하는 범위 (실측 36.6~62.3mm, z0+37.8mm 이상)
@@ -173,6 +176,15 @@ class Stage1Planning:
             return None
         return belt["width"] / 2 + guide[0], self.z0 + guide[1] + GUIDE_CLEAR
 
+    def guide_boxes(self) -> list[Box]:
+        """벨트 옆 가이드 바깥쪽 전체를 손이 넘을 수 없는 낮은 상자로 본다 (손끝 집기의 guide 규칙과 같다)."""
+        if (guide := self.belt_guide()) is None:
+            return []
+        inner, top = guide
+        length, width = self.cfg["belt"]["length"], 200.0
+        return [Box("guide", 0, np.array([self.belt_start + length / 2, side * (inner + width / 2), top - 50.0]), np.eye(3),
+                    (length, width, 100.0)) for side in (-1, 1)]
+
     def _reachable_at(self, arm: str, b: Box, boxes: list[Box], depth: float, max_tilt: float) -> list:
         kin = self.kinematics[arm]
         candidates = (self.grasp_geometry(b, boxes, depth, max_tilt) if arm == "arm1"
@@ -285,20 +297,32 @@ class Stage1Planning:
         trim, _ = finger_spec(self.cfg)
         return jaw_angle(gap, trim) if gap > jaw_gap_limits(trim)[0] else JAW_CLOSED
 
-    def fork_pose(self, direction, gap):
-        """나란히 선 두 손가락의 앞면(미는 쪽) 가운데를 TCP로 쓴다. 손의 나머지는 미는 방향의 반대쪽에 있다."""
-        yaw = math.atan2(direction[1], direction[0]) + math.pi / 2  # gripper_link의 -y가 미는 방향이 된다
+    def fork_hand(self, gap: float) -> list:
+        """두 손가락을 gap만큼 벌린 손의 충돌 모양 (gripper_link 좌표)."""
+        return hand_parts(self.fork_jaw(gap), *finger_spec(self.cfg))
+
+    def rod_span(self) -> tuple[float, float]:
+        """닫은 두 손끝(막대)이 차지하는 폭. gripper_link의 x 최소, 최대."""
+        pads = [(center[0], np.abs(rot[0]) @ half) for name, center, rot, half in self.fork_hand(0.0) if name in ("pad", "jaw_pad")]
+        return min(x - half for x, half in pads), max(x + half for x, half in pads)
+
+    def fork_pose(self, direction, gap, turned=False):
+        """나란히 선 두 손가락의 앞면(미는 쪽) 가운데를 TCP로 쓴다. 손의 나머지는 미는 방향의 반대쪽에 있다.
+        turned: 손목을 180도 돌려 움직이는 턱을 반대쪽에 둔다."""
+        side = 1 if turned else -1  # gripper_link의 이 y쪽이 미는 방향이 된다
+        yaw = math.atan2(direction[1], direction[0]) - side * math.pi / 2
         tcp = self.grip_offset(gap).copy()
+        if self.fork_jaw(gap) == JAW_CLOSED:
+            tcp[0] = sum(self.rod_span()) / 2  # 닫으면 두 손끝이 막대 하나가 된다
         # 가장 앞으로 나온 손가락 면. 턱이 손끝 패드보다 2mm 앞서 나온다
-        tcp[1] = min(center[1] - np.abs(rot[1]) @ half
-                     for name, center, rot, half in hand_parts(self.fork_jaw(gap), *finger_spec(self.cfg))
-                     if name not in ("palm", "jaw_root"))
+        tcp[1] = side * max(side * center[1] + np.abs(rot[1]) @ half
+                            for name, center, rot, half in self.fork_hand(gap) if name not in ("palm", "jaw_root"))
         tcp[2] += 4 - GRIP_DEPTH
         return yaw, tcp
 
     def push_pose(self, p):
         if p.fork_gap is not None:
-            return self.fork_pose(p.direction, p.fork_gap)
+            return self.fork_pose(p.direction, p.fork_gap, p.turned)
         return math.atan2(-p.direction[1], -p.direction[0]), pusher_tcp(self.blade, self.finger_trim)
 
     def push_jaw(self, p) -> float:
@@ -308,16 +332,55 @@ class Stage1Planning:
     def push_finger_free(self, p, boxes: list[Box]) -> bool:
         """밀 때 푸셔 판 앞면 뒤쪽(미는 반대 방향)으로 뻗은 고정 손가락과 닫은 움직이는 턱이 이웃 박스를 건드리지 않는가 (seed 10, 17)."""
         if p.fork_gap is not None:
-            return True  # 손끝 전체를 pushes()의 통과 영역에서 검사한다.
+            return True  # 손 전체를 fork_push()에서 검사한다.
         return self._push_back_free(p, boxes, PUSH_FINGER_BACK, PUSH_FINGER_HALF_W, self.z0 + 6.0)
 
     def push_root_free(self, p, boxes: list[Box]) -> bool:
         """밀 때 움직이는 턱 뿌리(z0+37mm 이상)가 이웃의 키 큰 박스를 건드리지 않는가."""
         if p.fork_gap is not None:
-            span, thickness = self.cfg["arm1"]["fork"]
-            return self._push_back_free(p, boxes, (-6.0, span + 10.0),
-                                        p.fork_gap / 2 + thickness + 10.0, self.z0 + 37.0)
+            return True  # 위와 같다.
         return self._push_back_free(p, boxes, PUSH_ROOT_BACK, PUSH_ROOT_HALF_W, self.z0 + 37.0)
+
+    def _fork_clearance(self, direction, gap, turned, box_id, stages) -> float | None:
+        """손과 대상이 아닌 상자의 가장 깊은 겹침 (mm, 떨어져 있으면 음수). 상자를 치거나 대상을 누르면 None.
+        stages: [(손끝 기준점, [(상자, 상자가 손에 대해 움직이는 거리)])]"""
+        yaw, tcp = self.fork_pose(direction, gap, turned)
+        worst = -np.inf
+        for point, moves in stages:
+            for part in place_hand(self.fork_hand(gap), point, yaw, tcp):
+                for box, motion in moves:
+                    depth = overlap(part, box, motion)
+                    side = box.id == box_id and part[0] not in ("palm", "jaw_root")
+                    if depth > (TARGET_TOL if side else NEIGHBOR_TOL):
+                        return None
+                    if box.id != box_id:
+                        worst = max(worst, depth)
+        return worst
+
+    def _fork_turn(self, direction, gap, box_id, stages, reaches) -> bool | None:
+        """팔이 닿고 손이 다른 상자를 치지 않는 손목 방향 (fork_pose의 turned). 둘 다 되면 옆 상자에서 더 먼 쪽을 쓴다."""
+        fits = [(max(clearance, -10.0), turned) for turned in (False, True) if reaches(turned)
+                and (clearance := self._fork_clearance(direction, gap, turned, box_id, stages)) is not None]
+        return min(fits)[1] if fits else None
+
+    def fork_push(self, p, boxes: list[Box]):
+        """포크 밀기 p의 손목 방향을 정한다. 내려가기, 밀기, 물러나 올라오기 가운데 하나라도 막히면 None."""
+        d = np.array([*p.direction, 0.0])
+        start, end = np.array([*p.start, p.height]), np.array([*p.end, p.height])
+        back, up = end - d * PUSH_GAP, np.array([0, 0, LIFT])
+        points = [start + up, end + up, back + up, *np.linspace(start, end, math.ceil(p.distance / 5) + 1), back]
+        after = [moved(b, p.direction * p.distance) if b.id == p.box_id else b for b in boxes]
+        scene = [*boxes, *self.guide_boxes()]
+        stages = [(start, [(b, -up) for b in scene]),
+                  (start, [(b, -d * PUSH_GAP if b.id == p.box_id else start - end) for b in scene]),
+                  (back, [(b, -up) for b in after])]
+
+        def reaches(turned):
+            yaw, tcp = self.fork_pose(p.direction, p.fork_gap, turned)
+            return all(self.kinematics["arm1"].solve_down(q, yaw, tcp) is not None for q in points)
+
+        turned = self._fork_turn(p.direction, p.fork_gap, p.box_id, stages, reaches)
+        return None if turned is None else replace(p, turned=turned)
 
     def push_options(self, boxes: list[Box], todo: list[Box], allow_hit_ready: bool = True, *, correcting=False,
                      keep_zero: bool | None = None) -> list:
@@ -330,7 +393,7 @@ class Stage1Planning:
             return []
         blade = (OPEN_GAP, fork[0]) if fork else self.blade[:2]
         fork_args = {"fork_thickness": fork[1]} if fork else {}
-        height = self.z0 + (13.0 if fork else 10.0)
+        height = self.z0 + (FORK_HEIGHT if fork else 10.0)
         margin = self.cfg.get("stage1", {}).get("push_edge_margin_mm", 3.0)
         half_w = self.cfg["belt"]["width"] / 2 - margin
         bounds = (self.belt_start - self.cfg.get("feed_stage_mm", 0) + margin,
@@ -369,13 +432,13 @@ class Stage1Planning:
         for p in out:
             if p.box_id not in ids:
                 continue
-            yaw, tcp = self.push_pose(p)
-            if not all(arm.solve_down([*q, height + dz], yaw, tcp) is not None for q in (p.start, p.end, p.end - p.direction * 8) for dz in (0, 70)):
-                continue
-            if p.fork_gap is not None:
-                if not self.push_root_free(p, boxes) or any(
-                        arm.solve_down([*xy, height], yaw, tcp) is None
-                        for xy in np.linspace(p.start, p.end, math.ceil(p.distance / 5) + 1)):
+            if p.fork_gap is None:
+                yaw, tcp = self.push_pose(p)
+                if not all(arm.solve_down([*q, height + dz], yaw, tcp) is not None for q in (p.start, p.end, p.end - p.direction * 8) for dz in (0, 70)):
+                    continue
+            else:
+                p = self.fork_push(p, boxes)
+                if p is None:
                     continue
                 if not correcting and p.gain >= 1:
                     if before is None:
@@ -410,12 +473,25 @@ class Stage1Planning:
             return []
         eligible = {b.id for b in todo}
         kin = self.kinematics["arm1"]
+        height, rod, guides = self.z0 + FORK_HEIGHT, self.rod_span(), self.guide_boxes()
+
+        def reaches(point, direction, turned):
+            # 상자가 벨트를 타고 오는 쪽(-direction)이 손가락 앞면이다.
+            yaw, tcp = self.fork_pose(np.array([-direction, 0.0]), 0.0, turned)
+            return all(kin.solve_down([*point, height + up], yaw, tcp) is not None
+                       for up in range(0, 71, 5))
 
         def reaches_gate(point, direction):
-            # 상자가 벨트를 타고 오는 쪽(-direction)이 손가락 앞면이다.
-            yaw, tcp = self.fork_pose(np.array([-direction, 0.0]), 0.0)
-            return all(kin.solve_down([*point, self.z0 + 12 + up], yaw, tcp) is not None
-                       for up in range(0, 71, 5))
+            return any(reaches(point, direction, turned) for turned in (False, True))
+
+        def hand_turn(contact, direction, box_id, offsets):
+            point, up = np.array([*contact, height]), np.array([0, 0, LIFT])
+            shift = {name: np.array([dx, 0.0, 0.0]) for name, dx in offsets.items()}
+            after = [moved(b, shift[b.id][:2]) for b in boxes]
+            stages = [(point, [(b, -up) for b in [*boxes, *guides]]), (point, [(b, shift[b.id]) for b in boxes]),
+                      (point, [(b, -up) for b in after])]
+            return self._fork_turn(np.array([-direction, 0.0]), 0.0, box_id, stages,
+                                   lambda turned: reaches(contact, direction, turned))
 
         def pickable(layout):
             return {b.id for b in layout if b.id in eligible
@@ -423,9 +499,9 @@ class Stage1Planning:
 
         belt = self.cfg["belt"]
         options = split_options(boxes, bounds=(self.belt_start, self.belt_start + belt["length"], belt["width"] / 2),
-                                floor=self.z0, gate_size=(fork[0], 2 * fork[1]), eligible=eligible,
+                                floor=self.z0, gate_size=(fork[0], rod[1] - rod[0]), eligible=eligible,
                                 layer0=self.is_layer0, reaches_gate=reaches_gate, reaches_box=self._arm1_reaches_alone,
-                                pickable=pickable, side_ledge=belt.get("side_ledge_mm", 0.0))
+                                pickable=pickable, side_ledge=belt.get("side_ledge_mm", 0.0), hand_turn=hand_turn)
         # 정렬된 미판정 상자가 스캔 지점을 지나면 정방향 이송으로 다시 맞출 수 없다.
         done = getattr(self, "done", set())
         ready = [b for b in boxes if b.id not in eligible and b.id not in done]
@@ -670,11 +746,11 @@ class Stage1Planning:
                     decision = {"action": "push", "track": p.box_id, "distance": float(p.distance),
                                 "start": p.start.round(2).tolist(), "direction": np.asarray(p.direction).tolist()}
                     if p.fork_gap is not None:
-                        decision["fork_gap"] = p.fork_gap
+                        decision.update(fork_gap=p.fork_gap, turned=p.turned)
                     yield decision, p
                 for split in self.belt_split_options(boxes, [b for b in todo if b.id not in blocked]):
                     yield {"action": "split", "track": split.box_id, "distance": split.distance,
-                           "offsets": split.offsets}, split
+                           "offsets": split.offsets, "turned": split.turned}, split
                 eligible = [b for b in eligible if MAX_TILT < b.tilt <= tilt]
             picks = [(b, g) for b in eligible if (stack_push is None or self.is_layer0(b))
                      and (g := self.arm1_grasps(b, boxes, max_tilt=tilt))]

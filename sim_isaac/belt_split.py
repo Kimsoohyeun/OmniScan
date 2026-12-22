@@ -19,6 +19,7 @@ class BeltSplit:
     distance: float  # +x / -x 이송 (mm)
     offsets: dict[str, float]
     gain: int
+    turned: bool = False  # 손목을 180도 돌려 움직이는 턱을 반대쪽에 둔다
 
 
 def contact_distance(poly, obstacle, direction):
@@ -41,8 +42,9 @@ def contact_distance(poly, obstacle, direction):
 
 
 def split_options(boxes: list[Box], *, bounds, floor, gate_size, eligible, layer0, reaches_gate, reaches_box, pickable,
-                  side_ledge: float = 0.0):
+                  side_ledge: float = 0.0, hand_turn=lambda *args: False):
     """다른 상자를 관통하지 않고 집을 수 있는 상자가 늘어나는 분리만 제안한다.
+    hand_turn(접촉점, 방향, 상자 id, 이동): 손 전체가 상자를 치지 않는 손목 방향 (BeltSplit.turned). 없으면 None.
     side_ledge: 상자가 벨트 옆으로 이만큼(mm)까지 나와도 중심이 벨트 안이면 벨트를 탄다고 본다. 막대는 늘 벨트 안에 세운다."""
     if len(boxes) < 2 or any(not layer0(b) or b.bottom < floor - 5 for b in boxes):
         return []  # 받침과 함께 움직일지 알 수 없는 적층은 제외한다.
@@ -93,6 +95,9 @@ def split_options(boxes: list[Box], *, bounds, floor, gate_size, eligible, layer
                 if any((fp := b.footprint())[:, 0].min() < x_min + END_MARGIN
                        or fp[:, 0].max() > x_max - END_MARGIN for b in layout):
                     continue
+                turned = hand_turn(contact, direction, box.id, offsets)
+                if turned is None:
+                    continue
                 gain = len(pickable(layout)) - len(before)
                 if gain <= 0:
                     continue
@@ -101,6 +106,6 @@ def split_options(boxes: list[Box], *, bounds, floor, gate_size, eligible, layer
                 if any(reachable.get(b.id, False) and not reaches_box(b) for b in layout if offsets[b.id]):
                     continue
                 stops_behind = sum(travel[name] < min(distance, gate_limits[name]) - 0.5 for name in travel)
-                candidates.append((stops_behind, BeltSplit(box.id, contact, direction * distance, offsets, gain)))
+                candidates.append((stops_behind, BeltSplit(box.id, contact, direction * distance, offsets, gain, turned)))
     candidates.sort(key=lambda entry: (entry[0], -entry[1].gain, abs(entry[1].distance)))
     return [p for _, p in candidates]

@@ -114,6 +114,7 @@ class Push:
     gain: float  # 민 뒤 집을 수 있는 박스가 몇 개 늘어나는가. 1보다 작으면 다음 밀기를 위한 준비 밀기 (pushes의 lookahead)
     height: float = 0.0  # 푸셔 기준 높이 (z). 0이면 호출 쪽 기본 높이를 쓴다
     fork_gap: float | None = None  # 포크 밀기 때 두 손가락 사이 벌림
+    turned: bool = False  # 포크 밀기 때 손목을 180도 돌려 움직이는 턱을 반대쪽에 둔다
 
     @property
     def end(self) -> np.ndarray:

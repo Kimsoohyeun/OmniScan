@@ -1,5 +1,7 @@
+import itertools
 import sys
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest.mock import patch
 
@@ -7,12 +9,13 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from belt_split import split_options
-from cell_logic import Box, Grasp, Push, Tray, pushes
+from cell_logic import PUSH_GAP, Box, Grasp, Push, Tray, pushes
 from config import load_config
+from hand_clear import overlap
 from replay_rgbd import Replay
 from so101 import (FIXED_FINGER_X, JAW_CLOSED, JAW_ORIGIN_RPY, JAW_ORIGIN_XYZ, So101, finger_spec, hand_parts,
                    load_joints, model_dir, rpy_matrix)
-from stage1_plan import Stage1Planning, stall_action
+from stage1_plan import FORK_HEIGHT, Stage1Planning, stall_action
 
 
 class BeltGuardTest(unittest.TestCase):
@@ -169,43 +172,49 @@ class ForkPoseTest(unittest.TestCase):
                          urdf=Path(__file__).parent / "fixtures/so101_new_calib.urdf", finger_trim=trim)
         self.plan = Replay(self.cfg, self.kin)
 
-    def extents(self, direction, gap):
+    def extents(self, direction, gap, turned):
         """손을 이루는 상자마다 기준점에서 본 (미는 방향 최소, 최대, 옆 방향 최소, 최대)."""
-        point = np.array([*self.AT, self.plan.z0 + 13])
-        yaw, tcp = self.plan.fork_pose(direction, gap)
+        point = np.array([*self.AT, self.plan.z0 + FORK_HEIGHT])
+        yaw, tcp = self.plan.fork_pose(direction, gap, turned)
         q = self.kin.solve_down(point, yaw, tcp)
         self.assertIsNotNone(q)
         hand = self.kin.links(q)["gripper_link"]
+        side = np.array([-direction[1], direction[0]])
         out = {}
-        for name, center, rot, half in hand_parts(self.plan.fork_jaw(gap), *finger_spec(self.cfg)):
+        for name, center, rot, half in self.plan.fork_hand(gap):
             mid = (hand[:3, :3] @ center + hand[:3, 3] - point)[:2]
             axes = (hand[:3, :3] @ rot)[:2]
-            side = np.array([-direction[1], direction[0]])
             out[name] = [mid @ axis + sign * np.abs(axis @ axes) @ half for axis in (direction, side) for sign in (-1, 1)]
         return out
 
     def test_fingers_stay_behind_the_contact_face(self):
         depth, thickness = self.cfg["arm1"]["fork"]
+        rod = np.subtract(*self.plan.rod_span()[::-1])
         cases = [(d, gap) for d in ((1, 0), (-1, 0), (0, 1), (0, -1)) for gap in (14.0, 24.0, 40.0)]
         cases += [((1, 0), 0.0), ((-1, 0), 0.0)]  # 벨트 분리: 손가락을 닫고 ±x로 받친다
-        for direction, gap in cases:
-            with self.subTest(direction=direction, gap=gap):
-                parts = self.extents(np.array(direction, float), gap)
+        for (direction, gap), turned in itertools.product(cases, (False, True)):
+            with self.subTest(direction=direction, gap=gap, turned=turned):
+                parts = self.extents(np.array(direction, float), gap, turned)
                 self.assertAlmostEqual(max(v[1] for k, v in parts.items() if k not in ("palm", "jaw_root")), 0.0, delta=0.1)
                 for name in ("pad", "finger", "jaw_pad", "jaw"):
                     back, front, _, _ = parts[name]
                     self.assertGreater(front, -2.5, name)  # 손끝 패드는 턱보다 2mm 들어가 있다
                     self.assertLess(front, 0.1, name)
                     self.assertGreater(back, -depth, name)
-                # 고정 손가락은 계획한 손가락 한 판의 자리 안에 있다.
-                _, _, right, left = parts["pad"]
-                near, far = sorted((abs(right), abs(left)))
-                self.assertGreater(near, gap / 2 - 0.1)
-                self.assertLess(far, gap / 2 + thickness)
+                # 돌리지 않으면 고정 손가락이 미는 방향의 오른쪽, 움직이는 턱이 왼쪽에 있다.
+                sign = 1 if turned else -1
+                fixed, jaw = (sorted(sign * s * v for v in parts[name][2:]) for name, s in (("pad", 1), ("jaw_pad", -1)))
+                if gap:
+                    self.assertAlmostEqual(fixed[0], gap / 2, delta=0.1)
+                    self.assertAlmostEqual(jaw[0], gap / 2, delta=0.4)
+                    self.assertLess(fixed[1], gap / 2 + thickness)
+                else:  # 닫은 두 손끝은 접촉점에서 좌우로 같은 폭이다
+                    self.assertAlmostEqual(fixed[1], rod / 2, delta=0.1)
+                    self.assertAlmostEqual(jaw[1], rod / 2, delta=0.1)
 
     def test_push_opens_the_jaw_to_the_planned_gap(self):
         def push(gap):
-            return Push("a", self.AT, np.array([1.0, 0.0]), 20.0, 1, self.plan.z0 + 13, gap)
+            return Push("a", self.AT, np.array([1.0, 0.0]), 20.0, 1, self.plan.z0 + FORK_HEIGHT, gap)
 
         for gap in (14.0, 19.0, 24.0, 34.0, 56.0):
             parts = hand_parts(self.plan.push_jaw(push(gap)), *finger_spec(self.cfg))
@@ -226,3 +235,76 @@ class ForkPoseTest(unittest.TestCase):
             self.skipTest("턱이 있는 SO-101 모델이 없다")
         np.testing.assert_allclose(joint.origin[:3, 3], JAW_ORIGIN_XYZ, atol=1e-6)
         np.testing.assert_allclose(joint.origin[:3, :3], rpy_matrix(*JAW_ORIGIN_RPY), atol=1e-9)
+
+
+class HandClearTest(unittest.TestCase):
+    """닫거나 벌린 집게는 움직이는 턱 쪽으로 더 나온다. 그 턱이 옆 상자를 치지 않는 손목 방향만 남는지 본다.
+    상자는 두 손목 방향이 모두 닿는 x에 둔다 (Arm 1 바로 앞 x -160~-80은 한쪽만 닿는다)."""
+
+    def setUp(self):
+        ForkPoseTest.setUp(self)
+        self.cfg["belt"]["width"] = 150
+        self.guide = self.cfg["belt"].pop("guide_mm")
+        self.plan.perception = "gt"
+
+    def box(self, name, x, y, size=(50, 40, 40)):
+        return Box(name, 0, np.array([x, y, self.plan.z0 + size[2] / 2], float), np.eye(3), size)
+
+    def push(self, box, gap=24.0):
+        x = box.center[0] - box.size[0] / 2 - PUSH_GAP
+        return Push(box.id, np.array([x, box.center[1]]), np.array([1.0, 0.0]), 20.0, 1, self.plan.z0 + FORK_HEIGHT, gap)
+
+    def test_sweep_matches_small_steps(self):
+        rng = np.random.default_rng(3)
+        hits = 0
+        for i in range(300):
+            part = ("part", rng.uniform(-20, 20, 3), rpy_matrix(*rng.uniform(-3, 3, 3)), rng.uniform(3, 20, 3))
+            box = Box("b", 0, rng.uniform(-40, 40, 3), rpy_matrix(*rng.uniform(-3, 3, 3)), tuple(rng.uniform(20, 80, 3)))
+            motion = rng.uniform(-70, 70, 3) if i % 2 else np.array([0, 0, -70.0])
+            steps = max(overlap(part, Box("b", 0, box.center + motion * t, box.rot, box.size)) for t in np.linspace(0, 1, 71))
+            sweep = overlap(part, box, motion)
+            if steps > 0:
+                hits += 1
+                self.assertGreaterEqual(sweep, steps - 1e-9)
+            elif sweep > 0:
+                self.assertGreater(steps, -1.0)
+        self.assertGreater(hits, 100)
+
+    def test_push_turns_the_jaw_to_the_free_side(self):
+        target = self.box("a", 20, 0)
+        alone = self.plan.fork_push(self.push(target), [target])
+        self.assertIs(alone.turned, False)
+        for y, turned in ((-41, False), (41, True)):  # 돌리지 않으면 턱이 +y쪽에 있다
+            side = self.box("side", 5, y, (80, 40, 40))
+            self.assertIs(self.plan.fork_push(self.push(target), [target, side]).turned, turned)
+        sides = [self.box("s1", 5, -41, (80, 40, 40)), self.box("s2", 5, 41, (80, 40, 40))]
+        self.assertIsNone(self.plan.fork_push(self.push(target), [target, *sides]))
+
+    def test_split_turns_the_jaw_to_the_free_side(self):
+        front = self.box("front", 20, 0)
+
+        def turns(*others):
+            pickable = {"side"} if others else set()
+            with patch.object(self.plan, "arm1_grasps", side_effect=lambda b, layout, **_: b.id in pickable and b.id != "front"
+                              and abs(b.center[0] - next(o.center[0] for o in layout if o.id == "front")) >= 30), \
+                    patch.object(self.plan, "choose_slot", return_value=object()), \
+                    patch.object(self.plan, "_arm1_reaches_alone", return_value=True):
+                boxes = [front, *others]
+                return {p.turned for p in self.plan.belt_split_options(boxes, boxes) if p.box_id == "front" and p.distance > 0}
+
+        # +x로 도는 벨트에서 막대는 앞에 서고 손가락 앞면은 -x를 본다. 돌리지 않으면 턱이 -y쪽에 있다.
+        self.assertEqual(turns(self.box("side", 20, 41)), {False})
+        self.assertEqual(turns(self.box("side", 20, -41)), {True})
+
+    def test_hand_does_not_press_on_the_target(self):
+        for height, allowed in ((40, True), (45, False)):  # 턱 뿌리는 벨트 위 43.8mm
+            target = self.box("a", 20, 0, (50, 40, height))
+            self.assertEqual(self.plan.fork_push(self.push(target), [target]) is not None, allowed)
+
+    def test_low_fingers_stay_inside_the_belt_guide(self):
+        self.cfg["belt"].update(width=85, guide_mm=self.guide)
+        target = self.box("a", -120, 20)
+        push = Push("a", np.array([-120.0, 48.0]), np.array([0.0, -1.0]), 20.0, 1, self.plan.z0 + FORK_HEIGHT, 24.0)
+        low = replace(push, height=self.plan.z0 + 12)
+        self.assertIsNotNone(self.plan.fork_push(push, [target]))
+        self.assertIsNone(self.plan.fork_push(low, [target]))  # 손끝이 가이드 윗면(8mm)보다 1.5mm 넘게 위가 아니다

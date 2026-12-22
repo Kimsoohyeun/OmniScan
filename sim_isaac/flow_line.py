@@ -70,7 +70,7 @@ import perception as perc  # noqa: E402
 from lift_rgbd import check_lift, side_boxes  # noqa: E402
 from incline import input_area, resting_z  # noqa: E402
 from stage1_feedback import landed_on_belt, lifted_body  # noqa: E402
-from stage1_plan import DEFAULT_PUSH_LOOKAHEAD, Stage1Planning, Tracks, stall_action, x_span, LINE_GAP, LINE_GAP_TIGHT, LINE_GAP_OK, YAW_OK, SLOT_MIN_X, PILE_MAX_TILT  # noqa: E402
+from stage1_plan import DEFAULT_PUSH_LOOKAHEAD, FORK_HEIGHT, Stage1Planning, Tracks, stall_action, x_span, LINE_GAP, LINE_GAP_TIGHT, LINE_GAP_OK, YAW_OK, SLOT_MIN_X, PILE_MAX_TILT  # noqa: E402
 from arms import Unreachable, park_q  # noqa: E402
 from belt_split import END_MARGIN, BeltSplit  # noqa: E402
 from place_path import BELT_CLEAR  # noqa: E402
@@ -2139,9 +2139,9 @@ class LineFlow(Stage1Planning, flow.Flow):
         """닫은 두 손끝을 세운 뒤 벨트를 돌리고, 팔을 뺀 다음 새 장면을 관측한다."""
         arm = self.cell.arms["arm1"]
         direction = math.copysign(1.0, split.distance)
-        yaw, tcp = self.fork_pose(np.array([-direction, 0.0]), 0.0)
+        yaw, tcp = self.fork_pose(np.array([-direction, 0.0]), 0.0, split.turned)
         solve = lambda p: arm.kin.solve_down(p, yaw, tcp)  # noqa: E731
-        at = np.array([*split.contact, self.z0 + 12])
+        at = np.array([*split.contact, self.z0 + FORK_HEIGHT])
         above = at + [0, 0, 70]
         q_above = solve(above)
         if q_above is None:
