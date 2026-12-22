@@ -610,7 +610,13 @@ class LineFlow(Stage1Planning, flow.Flow):
             if self.perception == "model":
                 masks, sources = perc.split_stacked_masks(self._perc_cam, noisy_depth, masks, self.z0)
                 scores = [scores[i] for i in sources]
+                recovered = perc.recover_unmasked_tops(self.cfg, self._perc_cam, noisy_depth, masks)
+                masks.extend(recovered)
+                scores.extend([None] * len(recovered))
             found = perc.perceive_belt(self.cfg, noisy_depth, masks)
+            for f in found:
+                if scores[f["mask_index"]] is None:
+                    f["source"] = "depth"
             est_boxes = []
             self._perc_layer = {}
             self._perc_depth = noisy_depth
@@ -652,9 +658,17 @@ class LineFlow(Stage1Planning, flow.Flow):
                 "match": method,
                 "match_score": round(float(mscore), 3),
             }
-        ghost_info = [{"xy": [round(float(found[fi]["center"][0]), 1), round(float(found[fi]["center"][1]), 1)],
-                       "type": found[fi]["type"], "score": round(float(scores[found[fi]["mask_index"]]), 3)}
-                      for fi in ghost_indices]
+            if f.get("source") == "depth":
+                self._perc_info[est_b.id].update(source="depth", score=None)
+        ghost_info = []
+        for fi in ghost_indices:
+            f = found[fi]
+            score = scores[f["mask_index"]]
+            info = {"xy": [round(float(x), 1) for x in f["center"][:2]], "type": f["type"],
+                    "score": round(float(score), 3) if score is not None else None}
+            if f.get("source") == "depth":
+                info["source"] = "depth"
+            ghost_info.append(info)
         missed = [gt_boxes[j].id for j in range(len(gt_boxes)) if j not in matched_gt]
         self._perc_step += 1
         self.stats["perc_calls"] += 1
@@ -666,7 +680,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             # 계획에 넣은 관측값만 저장한다. 정답 자세와 정답 대응표는 포함하지 않는다.
             path = flow.OUT / "perception" / f"step_{self._perc_step:02d}.npz"
             path.parent.mkdir(parents=True, exist_ok=True)
-            np.savez_compressed(path, rgb=rgb, depth_mm=noisy_depth, scores=np.asarray(scores),
+            # 점수가 없는 깊이 마스크는 인덱스를 유지하고 NaN으로 저장한다.
+            np.savez_compressed(path, rgb=rgb, depth_mm=noisy_depth, scores=np.asarray(scores, dtype=float),
                                 masks=np.asarray(masks, dtype=bool).reshape(-1, *noisy_depth.shape), **side)
         if side and (self._perc_step == 1 or self.side_blocked):
             save(f"perception/step_{self._perc_step:02d}_side.png", side["side_rgb"])
@@ -680,8 +695,10 @@ class LineFlow(Stage1Planning, flow.Flow):
                  perc.draw_overlay(rgb, self._perc_cam, found, masks, self.cfg, self.z0, gt_boxes=gt_boxes, matched_names=matched_names))
         ghost_txt = f", 유령 {len(ghost_indices)}개 {ghost_info}" if ghost_indices else ""
         missed_txt = f", 미검출 {missed}" if missed else ""
+        depth_found = sum(f.get("source") == "depth" for f in found)
+        depth_txt = f", 깊이 보완 {depth_found}개" if depth_found else ""
         log("인지", f"[{self.perception}] {len(pairs)}/{visible_gt}개 찾음 (벨트 {len(gt_boxes)}개){ghost_txt}{missed_txt}, "
-                    f"{dt * 1000:.0f}ms (렌더 {t_render * 1000:.0f} + 추론·깊이 {t_infer * 1000:.0f}ms)",
+                    f"{dt * 1000:.0f}ms (렌더 {t_render * 1000:.0f} + 추론·깊이 {t_infer * 1000:.0f}ms){depth_txt}",
             mode=self.perception, step=self._perc_step, found=len(pairs), visible=visible_gt, gt_total=len(gt_boxes),
             ghosts=len(ghost_indices), ghost_info=ghost_info, missed=missed,
             time_s=round(dt, 4), render_s=round(t_render, 4), infer_s=round(t_infer, 4),

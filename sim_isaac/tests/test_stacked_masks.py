@@ -59,6 +59,63 @@ class StackedMasksTest(unittest.TestCase):
         return self.scene(((-80.9, 47.0, 20), (80, 40, 40), rotation(-2.3)),
                           ((-80.9, 47.0, 55), (40, 25, 30), rotation(-26.3)))
 
+    def test_recovers_upper_box_left_out_of_model_masks(self):
+        depth, (lower, upper) = self.centered_stack()
+        recovered = perception.recover_unmasked_tops(self.cfg, self.cam, depth, [lower])
+        self.assertEqual(len(recovered), 1)
+        self.assertFalse(np.any(recovered[0] & lower))
+        self.assertGreater(np.count_nonzero(recovered[0] & upper) / upper.sum(), 0.7)
+        found = perception.perceive_belt(self.cfg, depth, [lower, *recovered])
+        self.assertEqual([(b["type"], b["layer"]) for b in found], [("standard", 0), ("tiny", 1)])
+
+    def test_does_not_duplicate_complete_masks(self):
+        depth, masks = self.centered_stack()
+        self.assertEqual(perception.recover_unmasked_tops(self.cfg, self.cam, depth, masks), [])
+
+    def test_does_not_recover_exposed_vertical_side(self):
+        depth, (mask,) = self.scene(((-170, -45, 20), (80, 40, 40), rotation()))
+        points = perception.to_world(self.cam, depth, mask)
+        valid = mask & (depth > 0)
+        top = mask.copy()
+        top[valid] = points[:, 2] >= self.z0 + 35
+        self.assertGreater(np.count_nonzero(mask & ~top), 100)
+        self.assertEqual(perception.recover_unmasked_tops(self.cfg, self.cam, depth, [top]), [])
+
+    def test_does_not_recover_a_strip_from_an_existing_top(self):
+        depth, (lower, upper) = self.centered_stack()
+        clipped = upper.copy()
+        cutoff = int(np.median(np.nonzero(upper)[1]))
+        clipped[:, cutoff:] = False
+        self.assertEqual(perception.recover_unmasked_tops(self.cfg, self.cam, depth, [lower, clipped]), [])
+
+    def test_ignores_outside_belt_fixtures_and_high_hand(self):
+        self.cfg["flip_plate"] = {"center_xy": (125, -70), "size": (80, 40)}
+        depth, _ = self.scene(((125, -62, 12.5), (40, 30, 25), rotation()),
+                              ((-100, 76, 16), (150, 8, 32), rotation()),
+                              ((255, 0, 20), (40, 40, 40), rotation()),
+                              ((-80, 10, 115), (45, 30, 30), rotation()))
+        self.assertEqual(perception.recover_unmasked_tops(self.cfg, self.cam, depth, []), [])
+
+    def test_recovers_45_degree_box_once(self):
+        size, rot = (80, 40, 40), rotation(10, 45)
+        center = np.array([-30, 10, np.abs(rot[2]) @ size / 2])
+        depth, (mask,) = self.scene((center, size, rot))
+        recovered = perception.recover_unmasked_tops(self.cfg, self.cam, depth, [])
+        self.assertEqual(len(recovered), 1)
+        found, = perception.perceive_belt(self.cfg, depth, recovered)
+        self.assertEqual(found["type"], "standard")
+        self.assertAlmostEqual(found["tilt"], 45, delta=3)
+        self.assertEqual(perception.recover_unmasked_tops(self.cfg, self.cam, depth, [mask]), [])
+        # 모델이 카메라에 함께 보이는 두 면 중 하나만 덮어도 같은 박스를 또 만들지 않는다.
+        valid = mask & (depth > 0)
+        local = (perception.to_world(self.cam, depth, valid) - center - [0, 0, self.z0]) @ rot
+        for axis in (1, 2):
+            with self.subTest(axis=axis):
+                face = valid.copy()
+                face[valid] = local[:, axis] >= size[axis] / 2 - 2
+                self.assertGreater(np.count_nonzero(face), 500)
+                self.assertEqual(perception.recover_unmasked_tops(self.cfg, self.cam, depth, [face]), [])
+
     def test_centered_stack_preserves_lower_box_measurement(self):
         depth, (lower, upper) = self.centered_stack()
         merged = lower | upper

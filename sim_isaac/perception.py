@@ -369,6 +369,87 @@ def split_stacked_masks(cam: dict, depth: np.ndarray, masks: list[np.ndarray],
     return split, sources
 
 
+def recover_unmasked_tops(cfg: dict, cam: dict, depth: np.ndarray,
+                          masks: list[np.ndarray]) -> list[np.ndarray]:
+    """분할이 빠뜨린 벨트 위 박스의 윗면을 깊이에서 보완한다."""
+    z0 = cfg["plane_height"]
+    belt = input_area(cfg)
+    valid = np.isfinite(depth) & (depth > 0)
+    points = to_world(cam, depth, valid)
+    x, y, z = points.T
+    high = ((z > z0 + 2 * SLOT_DEPTH_HEIGHT)
+            & (np.abs(x - belt["center_x"]) <= belt["length"] / 2)
+            & (np.abs(y) <= belt["width"] / 2))
+    if plate := cfg.get("flip_plate"):
+        px, py = plate["center_xy"]
+        plate_l, plate_w = plate["size"]
+        high &= (np.abs(x - px) > plate_l / 2) | (np.abs(y - py) > plate_w / 2)
+    covered_pixels = np.zeros(depth.shape, bool)
+    for mask in masks:
+        covered_pixels |= mask
+    residual = np.zeros(depth.shape, bool)
+    residual[valid] = high
+    residual &= ~covered_pixels
+    kernel = np.ones((3, 3), np.uint8)
+    seeds = cv2.morphologyEx(residual.astype(np.uint8), cv2.MORPH_OPEN, kernel)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(seeds)
+
+    faces = []
+    rng = np.random.default_rng(0)
+    for label in range(1, n):
+        if stats[label, cv2.CC_STAT_AREA] < SLOT_DEPTH_MIN_PTS:
+            continue
+        component = labels == label
+        pts = to_world(cam, depth, component)
+        plane = top_plane(pts, rng)
+        if plane is None:
+            continue
+        normal, center, on_plane = plane
+        if normal[2] < math.cos(math.radians(50)) or on_plane.sum() < SLOT_DEPTH_MIN_PTS:
+            continue
+        # 세로 면은 제외하고, 마스크가 살짝 작게 나와 같은 면이 이어진 경우도 제외한다.
+        edge = cv2.dilate(component.astype(np.uint8), kernel).astype(bool) & covered_pixels
+        edge_pts = to_world(cam, depth, edge)
+        if np.count_nonzero(np.abs((edge_pts - center) @ normal) < PLANE_TOL) >= 20:
+            continue
+        face = np.zeros(depth.shape, bool)
+        face[component] = np.abs((pts - center) @ normal) <= 2 * PLANE_TOL
+        measured = measure(cam, depth, face, z0)
+        if measured is None:
+            continue
+        faces.append((face, measured))
+    if not faces:
+        return []
+
+    observed = perceive_belt(cfg, depth, masks)
+    candidates = [f for _, f in faces]
+    classify(observed + candidates, cfg)
+    recovered = []
+    for face, f in faces:
+        # 기존 분류가 고른 자세에서 예상하는 면 크기와 실제 깊이 면적이 모두 맞아야 한다.
+        box = perceived_box(f, "", cfg, z0)
+        length, width = box.dims[:2]
+        if not np.allclose(f["top"], (length, width), atol=3, rtol=0.05):
+            continue
+        expected_top = project(cam, _box_top_corners(box)).astype(np.float32)
+        # 점 몇 개만 사각형 끝까지 남는 띠나 로봇 부품은 윗면 면적을 채우지 못한다.
+        if face.sum() < 0.75 * cv2.contourArea(expected_top):
+            continue
+        support = [z0]
+        footprint = cv2.convexHull(box.footprint().astype(np.float32))
+        footprint_area = cv2.contourArea(footprint)
+        for lower in observed:
+            if lower["top_h"] >= f["top_h"] - 2 * SLOT_DEPTH_HEIGHT:
+                continue
+            rect = (tuple(lower["xy"]), lower["top"], math.degrees(lower["yaw"]))
+            overlap, _ = cv2.intersectConvexConvex(cv2.boxPoints(rect), footprint)
+            if overlap >= 0.5 * footprint_area:
+                support.append(z0 + lower["top_h"])
+        if any(abs(box.bottom - h) <= 2 * PLANE_TOL for h in support):
+            recovered.append(face)
+    return recovered
+
+
 def side_support(cfg, depth, boxes):
     """측면에서 윗물체와 받침의 점 수를 센다. 본 적 없는 상자의 자세를 만들지 않는다."""
     cam = camera(cfg, "support")
@@ -542,6 +623,8 @@ def draw_overlay(rgb: np.ndarray, cam: dict, found: list[dict], masks: list[np.n
         cv2.polylines(out, [pts], True, col, 2, cv2.LINE_AA)
         c_px = np.round(project(cam, np.array([[*f["xy"], z0 + f["top_h"]]]))[0]).astype(int)
         tag = f"{f['type']} L{f['layer']}" if name != "ghost" else f"ghost:{f['type']}"
+        if f.get("source") == "depth":
+            tag = f"D {tag}"
         tx, ty = int(np.clip(c_px[0] - 32, 4, out.shape[1] - 90)), int(np.clip(c_px[1] - 4, 14, out.shape[0] - 6))
         cv2.putText(out, tag, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 3, cv2.LINE_AA)
         cv2.putText(out, tag, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.42, col, 1, cv2.LINE_AA)
