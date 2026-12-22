@@ -34,6 +34,7 @@ class Prediction:
     bbox: tuple[float, float, float, float]
     detection_score: float
     mask: np.ndarray
+    predicted_iou: float | None = None
 
 
 @dataclass(frozen=True)
@@ -219,11 +220,13 @@ class GdinoSam2Auditor:
         with self.torch.inference_mode():
             inputs = self.mask_processor(images=rgb, input_boxes=[[list(bbox)]], return_tensors="pt")
             outputs = self.segmenter(**inputs.to(self.device), multimask_output=True)
-            best_index = outputs.iou_scores[0, 0].argmax().item()
+            scores = outputs.iou_scores[0, 0]
+            best_index = scores.argmax().item()
             best_mask = outputs.pred_masks[:, :, best_index:best_index + 1]
             masks = self.mask_processor.post_process_masks(best_mask, inputs["original_sizes"])
             mask = masks[0][0, 0].cpu().numpy().astype(bool, copy=False)
-        return Prediction(bbox, score, mask)
+            predicted_iou = float(scores[best_index].item())
+        return Prediction(bbox, score, mask, predicted_iou)
 
 
 def _write_json(path: Path, payload: dict | list) -> None:

@@ -121,7 +121,7 @@ def _held_angles(trial: Trial) -> set[str]:
     raise ValueError(f"{trial.label}: 한 세션 평가에는 90° 간격의 서로 다른 시점 3장과 학습 시점이 필요합니다.")
 
 
-def _assign_samples(trials, inherited, new, seed, eval_fraction):
+def _assign_samples(trials, inherited, new, seed, eval_fraction, *, usable_trials=None):
     if not 0 < eval_fraction < 1:
         raise ValueError("eval_fraction은 0보다 크고 1보다 작아야 합니다.")
     counts = Counter(trial.label for trial in trials)
@@ -171,16 +171,22 @@ def _assign_samples(trials, inherited, new, seed, eval_fraction):
             for view in trial.views:
                 assignments[view.image_hash] = "eval" if view.image_hash in held else side
 
-    kinds = dict.fromkeys(counts, "none")
+    return assignments, _eval_kinds(trials if usable_trials is None else usable_trials, groups, assignments)
+
+
+def _eval_kinds(trials, groups, assignments):
+    kinds = dict.fromkeys((trial.label for trial in trials), "none")
+    usable = {trial.trial_id: trial for trial in trials}
     for group in groups:
-        has_train = any(assignments[view.image_hash] == "train" for trial in group for view in trial.views)
-        for trial in group:
+        members = [usable[trial.trial_id] for trial in group if trial.trial_id in usable]
+        has_train = any(assignments[view.image_hash] == "train" for trial in members for view in trial.views)
+        for trial in members:
             if any(assignments[view.image_hash] == "eval" for view in trial.views):
                 if has_train:
                     kinds[trial.label] = "within_session"
                 elif kinds[trial.label] == "none":
                     kinds[trial.label] = "independent_trial"
-    return assignments, kinds
+    return kinds
 
 
 def _labels(trials, base, new_labels):
@@ -216,7 +222,8 @@ def _base_parameters(model, inputs, dim, classes):
 def train_and_export(trials: tuple[Trial, ...], embeddings: Embeddings, output: Path, *,
                      base: Path | None = None, version: str | None = None,
                      new_labels: list[str] | None = None, seed: int = 42, eval_fraction: float = 0.25,
-                     opset: int = 17, probe: bool = True) -> dict:
+                     opset: int = 17, probe: bool = True, label_source: dict | None = None,
+                     assignment_trials: tuple[Trial, ...] | None = None) -> dict:
     """첫 기준 모델 또는 활성 묶음에서 이어 학습한 후보 하나를 발행한다."""
     import torch
 
@@ -236,7 +243,11 @@ def train_and_export(trials: tuple[Trial, ...], embeddings: Embeddings, output: 
     classes = old + new
     selected = tuple(trial for trial in trials if trial.label in classes)
     inherited = parent["sample_assignments"] if parent else {}
-    assignments, kinds = _assign_samples(selected, inherited, new, seed, eval_fraction)
+    assignment_pool = selected if assignment_trials is None else tuple(
+        trial for trial in assignment_trials if trial.label in classes
+    )
+    assignments, kinds = _assign_samples(assignment_pool, inherited, new, seed, eval_fraction,
+                                         usable_trials=selected)
     samples = sample_metadata(selected)
     indices = {sample: index for index, sample in enumerate(embeddings.samples)}
     try:
@@ -275,6 +286,7 @@ def train_and_export(trials: tuple[Trial, ...], embeddings: Embeddings, output: 
             + eval_x.tobytes()
         ).hexdigest(),
     }
+    manifest["label_source"] = label_source if label_source is not None else {"method": "background_difference"}
 
     start = perf_counter()
     head = LinearHead()
@@ -312,6 +324,8 @@ def train_and_export(trials: tuple[Trial, ...], embeddings: Embeddings, output: 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
+    parser.add_argument("--labels", type=Path,
+                        help="권장 라벨 묶음 (vision.primary_labels 출력). 생략하면 기존 배경 차이 마스크 사용")
     parser.add_argument("--base", type=Path, help="활성 모델 묶음 경로. 생략하면 기존 product: 상품으로 기준 모델 학습")
     parser.add_argument("--version", help="기본은 v1 또는 기준 버전의 다음 번호. 되돌린 뒤 이름이 겹치면 별도 지정")
     parser.add_argument("--backbone", choices=BACKBONE_NAMES, help="생략하면 기준 모델의 백본 또는 기본 백본 사용")
@@ -331,7 +345,8 @@ def main():
 
     torch.set_num_threads(args.threads)
     try:
-        trials = load_dataset(args.root).trials
+        dataset = load_dataset(args.root, labels=args.labels)
+        trials = dataset.trials
         parent = validate_bundle(args.base) if args.base else None
         backbone = args.backbone or (parent["backbone"]["name"] if parent else DEFAULT_BACKBONE)
         old, new = _labels(trials, parent, args.new_label)
@@ -357,6 +372,7 @@ def main():
         manifest = train_and_export(
             trials, embeddings, args.output, base=args.base, version=args.version, new_labels=args.new_label,
             seed=args.seed, eval_fraction=args.eval_fraction, opset=args.opset, probe=not args.no_probe,
+            label_source=dataset.label_source, assignment_trials=dataset.assignment_trials,
         )
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
