@@ -1,0 +1,444 @@
+"""Stage 2 취급 카드·top 짐작·힌트 흐름 순수 단위 시험 (Isaac Sim·torch 불필요)."""
+
+from __future__ import annotations
+
+import math
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import numpy as np
+
+SIM_DIR = Path(__file__).resolve().parents[1]
+REPO_ROOT = SIM_DIR.parent
+for _p in (str(SIM_DIR), str(REPO_ROOT)):
+    if _p not in sys.path:
+        sys.path.insert(0, _p)
+
+from cell_logic import Box, judge  # noqa: E402
+from config import load_config  # noqa: E402
+from prescan import PrescanFaceResult, face_toward  # noqa: E402
+from sim_isaac.handling import (  # noqa: E402
+    BoxPose,
+    load_cards,
+    new_card,
+    plan_handling,
+    record_barcode,
+    record_roll,
+)
+from stage2_logic import (  # noqa: E402
+    LOOK,
+    TopCameraGuesser,
+    barcode_read_face,
+    rollable_faces,
+    run_find_barcode,
+    update_handling_cards,
+)
+
+
+def _rot_x(deg: float) -> np.ndarray:
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return np.array([[1.0, 0.0, 0.0], [0.0, c, -s], [0.0, s, c]])
+
+
+def _rot_z(deg: float) -> np.ndarray:
+    c, s = math.cos(math.radians(deg)), math.sin(math.radians(deg))
+    return np.array([[c, -s, 0.0], [s, c, 0.0], [0.0, 0.0, 1.0]])
+
+
+class FakeHandlingStage2Ops:
+    """find_barcode 및 검사 카메라 힌트 호출 순서를 기록하는 가짜 Stage 2 셀."""
+
+    def __init__(
+        self,
+        *,
+        barcode_face: str | None,
+        code: str = "2000000000008",
+        size: tuple[float, float, float] = (80.0, 40.0, 40.0),
+        wrist_can_see: tuple[str, ...] = ("far",),
+        roll_limit_deg: float = 66.0,
+        fail_first_roll: bool = False,
+        inspect_drops: bool = False,
+        mono_wrist: bool = False,
+    ) -> None:
+        self.barcode_face = barcode_face
+        self.code = code
+        self.wrist_can_see = set(wrist_can_see)
+        self.roll_limit_deg = roll_limit_deg
+        self.fail_first_roll = fail_first_roll
+        self.inspect_drops = inspect_drops
+        self.mono_wrist = mono_wrist
+        self._box = Box(
+            "pile0", 0, np.array([125.0, 0.0, 60.0 + size[2] / 2.0]), np.eye(3), size, barcode=barcode_face or "none"
+        )
+        self.events: list[tuple] = []
+        self.scan_calls = 0
+        self.wrist_side_calls = 0
+        self.inspect_far_calls = 0
+        self.inspect_hint_calls: list[str] = []
+        self.turn_around_calls = 0
+        self.turn_quarter_calls = 0
+        self.roll_calls = 0
+        self.rolls_recorded: list[tuple[str, float, bool]] = []
+        self.stats = {"end_reads": 0, "unrollable": 0}
+        self.logs: list[str] = []
+        self.dropped = False
+        self.seen_by_inspect: set[str] = set()
+
+    def reset_seen_flats(self, name: str) -> None:
+        self.events.append(("reset_seen_flats", name))
+
+    def box(self, name: str) -> Box:
+        return self._box
+
+    def prescan(self, name: str) -> dict[str, PrescanFaceResult]:
+        self.events.append(("prescan", name))
+        up = face_toward(self._box, (0, 0, 1))
+        near = face_toward(self._box, (0, 1, 0))
+        return {
+            up: PrescanFaceResult(up, self.code if up == self.barcode_face else None, True, 3.3, 0.0, "top"),
+            near: PrescanFaceResult(near, self.code if near == self.barcode_face else None, True, 2.7, 6.0, "mirror"),
+        }
+
+    def scan(self, name: str):
+        self.scan_calls += 1
+        up = face_toward(self._box, (0, 0, 1))
+        self.events.append(("scan", name, up))
+        got = self.code if up == self.barcode_face else None
+        feat = None if self.mono_wrist else np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        return got, feat
+
+    def record_first_pass(self, name: str, read_code: str | None) -> None:
+        self.events.append(("record_first_pass", name, read_code))
+
+    def inspect_far(self, name: str, code: str) -> None:
+        self.inspect_far_calls += 1
+        self.events.append(("inspect_far", name, code))
+
+    def is_tracked(self, name: str) -> bool:
+        return False
+
+    def tracked_code(self, name: str) -> str:
+        return ""
+
+    def wrist_read(self, name: str, which: str):
+        face = face_toward(self._box, LOOK[which])
+        if which not in self.wrist_can_see:
+            return None, None, face
+        self.wrist_side_calls += 1
+        self.events.append(("wrist_read", name, which, face))
+        got = self.code if face == self.barcode_face else None
+        return got, np.zeros((16, 16, 3), dtype=np.uint8), face
+
+    def inspect_hint_face(self, name: str, face: str):
+        self.inspect_hint_calls.append(face)
+        self.events.append(("inspect_hint_face", name, face))
+        if self.inspect_drops:
+            self.dropped = True
+            return None, None, [{"face": face, "result": "떨어뜨림"}], True
+        self.seen_by_inspect.add(face)
+        got = self.code if face == self.barcode_face else None
+        feat = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        return got, feat, [{"face": face, "result": got or "못 읽음", "view": "inspect_hint"}], False
+
+    def inc_stat(self, key: str) -> None:
+        self.stats[key] = self.stats.get(key, 0) + 1
+        self.events.append(("inc_stat", key))
+
+    def log_stage2(self, name: str, text: str, **kw) -> None:
+        self.logs.append(text)
+
+    def turn_around(self, name: str) -> bool:
+        self.turn_around_calls += 1
+        self.events.append(("turn_around", name))
+        self._box = Box(
+            self._box.id, self._box.product, self._box.center,
+            _rot_z(180.0) @ self._box.rot, self._box.size, self._box.barcode,
+        )
+        return True
+
+    def turn_quarter(self, name: str) -> bool:
+        self.turn_quarter_calls += 1
+        self.events.append(("turn_quarter", name))
+        self._box = Box(
+            self._box.id, self._box.product, self._box.center,
+            _rot_z(90.0) @ self._box.rot, self._box.size, self._box.barcode,
+        )
+        return True
+
+    def roll_limit(self, h: float, w: float) -> float:
+        return self.roll_limit_deg
+
+    def roll_up(self, name: str, far: str) -> bool:
+        self.roll_calls += 1
+        self.events.append(("roll_up", name, far))
+        if self.fail_first_roll and self.roll_calls == 1:
+            self.rolls_recorded.append((far, 18.0, False))
+            return False
+        self._box = Box(
+            self._box.id, self._box.product, self._box.center,
+            _rot_x(-90.0) @ self._box.rot, self._box.size, self._box.barcode,
+        )
+        ok = face_toward(self._box, (0, 0, 1)) == far
+        self.rolls_recorded.append((far, 18.0, ok))
+        return ok
+
+    def remaining_inspect_find(self, already_seen: set[str]) -> str | None:
+        """find_barcode 종료 후 show_at_inspect가 못 본 바닥면·끝면에서 바코드를 읽는 단계 모사."""
+        b = self._box
+        bot = face_toward(b, (0, 0, -1))
+        ends = [f for f in ("top", "bottom", "front", "back", "side", "side2") if f not in rollable_faces(b)]
+        unseen = [f for f in (bot, *ends) if f not in already_seen]
+        for f in unseen:
+            if f == self.barcode_face:
+                return self.code
+        return None
+
+
+class TestHandlingCardStage2Flow(unittest.TestCase):
+    ALL_FACES = ("top", "bottom", "side", "side2", "front", "back")
+
+    def _plan_for(self, hint_face: str, box: Box, *, extra_card=None):
+        card = extra_card or record_barcode(new_card("product:0"), hint_face, read_ok=True)
+        pose = BoxPose.from_rot(box.rot)
+        return plan_handling(card, pose, appearance_accepted=True)
+
+    def test_all_six_faces_correct_hint(self) -> None:
+        for face in self.ALL_FACES:
+            with self.subTest(face=face):
+                ops = FakeHandlingStage2Ops(barcode_face=face)
+                plan = self._plan_for(face, ops.box("pile0"))
+                code, feat, shown, on_top = run_find_barcode(ops, "pile0", handling_plan=plan)
+                self.assertEqual(code, ops.code)
+                self.assertIsNotNone(feat)
+                self.assertEqual(barcode_read_face(shown, code), face)
+                self.assertTrue(any("정답 자세 사용" in msg for msg in ops.logs))
+
+                if face == "top":
+                    self.assertTrue(on_top)
+                    self.assertEqual(ops.scan_calls, 1)
+                    self.assertEqual(ops.roll_calls, 0)
+                    self.assertEqual(ops.wrist_side_calls, 0)
+                elif face == "side2":  # far
+                    self.assertTrue(on_top)
+                    self.assertEqual(ops.roll_calls, 1)
+                    self.assertEqual(ops.turn_around_calls, 0)
+                    self.assertEqual(ops.wrist_side_calls, 0)
+                    self.assertEqual(ops.scan_calls, 1)
+                elif face == "side":  # near
+                    self.assertTrue(on_top)
+                    self.assertEqual(ops.turn_around_calls, 1)
+                    self.assertEqual(ops.roll_calls, 1)
+                    self.assertEqual(ops.wrist_side_calls, 0)
+                    self.assertEqual(ops.scan_calls, 1)
+                elif face == "bottom":
+                    self.assertTrue(on_top)
+                    self.assertEqual(ops.wrist_side_calls, 0)
+                    self.assertEqual(ops.roll_calls, 2)
+                    self.assertEqual(ops.scan_calls, 1)
+                else:  # front, back
+                    self.assertFalse(on_top)
+                    self.assertEqual(ops.inspect_hint_calls, [face])
+                    self.assertEqual(ops.roll_calls, 0)
+                    self.assertEqual(ops.wrist_side_calls, 0)
+                    self.assertEqual(ops.scan_calls, 0)
+                    self.assertEqual(ops.stats["end_reads"], 1)
+
+    def test_all_six_faces_wrong_hint_always_finds_barcode_and_never_misses(self) -> None:
+        # 6개 실제 바코드 면 × 다른 5개 오답 힌트 = 30가지 전수 확인
+        for actual in self.ALL_FACES:
+            for wrong_hint in self.ALL_FACES:
+                if wrong_hint == actual:
+                    continue
+                with self.subTest(actual=actual, wrong_hint=wrong_hint):
+                    ops = FakeHandlingStage2Ops(barcode_face=actual)
+                    plan = self._plan_for(wrong_hint, ops.box("pile0"))
+                    code, feat, shown, on_top = run_find_barcode(ops, "pile0", handling_plan=plan)
+                    seen_faces = {s["face"] for s in shown if s.get("result") != "떨어뜨림"}
+                    # 틀린 힌트 면은 본 면으로 표시돼 있어야 한다
+                    self.assertIn(wrong_hint, seen_faces)
+                    if actual in ("top", "bottom", "side", "side2"):
+                        self.assertEqual(code, ops.code)
+                        self.assertTrue(on_top)
+                        self.assertEqual(barcode_read_face(shown, code), actual)
+                    else:
+                        # 끝면은 show_at_inspect에서 나머지 못 본 끝면을 보여 주며 찾아야 한다
+                        self.assertIsNone(code)
+                        final_code = ops.remaining_inspect_find(seen_faces)
+                        self.assertEqual(final_code, ops.code)
+                        # 이미 본 오답 끝면은 다시 보지 않는다
+                        if wrong_hint in ("front", "back"):
+                            self.assertIn(wrong_hint, ops.seen_by_inspect)
+
+    def test_no_card_and_conflicting_card_use_no_hint(self) -> None:
+        pose = BoxPose.from_rot(np.eye(3))
+        p_none = plan_handling(None, pose, appearance_accepted=True)
+        self.assertFalse(p_none.use_hint)
+
+        mixed = record_barcode(record_barcode(new_card("product:0"), "top", read_ok=True), "side", read_ok=True)
+        self.assertEqual(mixed.barcode_status, "uncertain")
+        p_mixed = plan_handling(mixed, pose, appearance_accepted=True)
+        self.assertFalse(p_mixed.use_hint)
+        self.assertEqual(p_mixed.reason, "barcode_uncertain")
+
+        # 힌트가 비활성인 경우 기존 탐색과 호출 순서가 완전히 같다
+        ops_base = FakeHandlingStage2Ops(barcode_face="bottom")
+        ops_mixed = FakeHandlingStage2Ops(barcode_face="bottom")
+        run_find_barcode(ops_base, "pile0")
+        run_find_barcode(ops_mixed, "pile0", handling_plan=p_mixed)
+        self.assertEqual(ops_mixed.events, ops_base.events)
+
+    def test_all_options_off_matches_baseline_call_sequence_exactly(self) -> None:
+        for face in (*self.ALL_FACES, None):
+            with self.subTest(face=face):
+                ops_a = FakeHandlingStage2Ops(barcode_face=face)
+                ops_b = FakeHandlingStage2Ops(barcode_face=face)
+                r_a = run_find_barcode(ops_a, "pile0")
+                r_b = run_find_barcode(ops_b, "pile0", prescan_enabled=False, handling_plan=None)
+                self.assertEqual(r_a[0], r_b[0])
+                self.assertEqual(r_a[2], r_b[2])
+                self.assertEqual(r_a[3], r_b[3])
+                self.assertEqual(ops_a.events, ops_b.events)
+                self.assertEqual(ops_a.logs, ops_b.logs)
+
+    def test_top_camera_guesser_isolation_insufficient_refs_and_judge_independence(self) -> None:
+        guesser = TopCameraGuesser(min_refs=2)
+        f0_a = np.array([1.0, 0.0, 0.0], dtype=np.float32)
+        f0_b = np.array([0.99, 0.14, 0.0], dtype=np.float32)
+        f1_a = np.array([0.0, 1.0, 0.0], dtype=np.float32)
+
+        # 등록 영상 0개 → 짐작 안 함
+        self.assertFalse(guesser.guess(f0_a, (80, 40, 40)).accepted)
+        self.assertEqual(guesser.guess(f0_a, (80, 40, 40)).reason, "insufficient_refs")
+
+        # 턴테이블·손목·비정상·흑백 영상은 top 등록 목록에 들어가지 않음
+        self.assertFalse(guesser.add_normal(f0_a, "product:0", (80, 40, 40), camera="table"))
+        self.assertFalse(guesser.add_normal(f0_a, "product:0", (80, 40, 40), camera="wrist"))
+        self.assertFalse(guesser.add_normal(f0_a, "product:0", (80, 40, 40), verdict="item_damage"))
+        self.assertFalse(guesser.add_normal(f0_a, "product:0", (80, 40, 40), camera_mode="mono"))
+        self.assertEqual(guesser.count, 0)
+
+        # 1장만 등록 → 보정 쌍이 모자라 짐작 안 함
+        self.assertTrue(guesser.add_normal(f0_a, "product:0", (80, 40, 40)))
+        self.assertFalse(guesser.guess(f0_a, (80, 40, 40)).accepted)
+        self.assertEqual(guesser.guess(f0_a, (80, 40, 40)).reason, "insufficient_refs")
+
+        # 정상 top 2장째 등록 → 이제 짐작 가능
+        self.assertTrue(guesser.add_normal(f0_b, "product:0", (80, 40, 40)))
+        g_ok = guesser.guess(f0_a, (80, 40, 40))
+        self.assertTrue(g_ok.accepted)
+        self.assertEqual(g_ok.product, "product:0")
+
+        # 다른 상품(1장뿐)은 min_refs=2 미달이라 짐작 안 함
+        self.assertTrue(guesser.add_normal(f1_a, "product:1", (80, 40, 40)))
+        g_short = guesser.guess(f1_a, (80, 40, 40))
+        self.assertFalse(g_short.accepted)
+        self.assertEqual(g_short.reason, "insufficient_refs")
+
+        # 흑백 질의 거부
+        g_mono = guesser.guess(f0_a, (80, 40, 40), camera_mode="mono")
+        self.assertFalse(g_mono.accepted)
+        self.assertEqual(g_mono.reason, "monochrome_input")
+
+        # 짐작이 틀려도 judge 판정에는 들어가지 않고 바코드와 실제 외관 비교로만 판정한다
+        db = {"2000000000008": 0, "2000000000015": 1}
+        wrong_guess_product = g_ok.product  # "product:0"으로 짐작했지만 실제 바코드는 상품 1
+        self.assertEqual(wrong_guess_product, "product:0")
+        verdict = judge("2000000000015", db, (1, 0.92), 0.7, damaged=False)
+        self.assertEqual(verdict, {"result": "normal", "product": 1})
+        verdict_new = judge("2000000000099", db, (0, 0.95), 0.7, damaged=False)
+        self.assertEqual(verdict_new["result"], "new_product")
+
+    def test_card_persistence_and_damaged_rolls_excluded(self) -> None:
+        with TemporaryDirectory() as tmp:
+            path = Path(tmp) / "handling_cards.json"
+            cards = load_cards(path, missing_ok=True)
+            self.assertEqual(cards, {})
+
+            # 정상 판정: 바코드 면 + 굴림 성공/실패 기록 및 원자적 저장
+            cards = update_handling_cards(
+                cards,
+                product="product:0",
+                barcode_face="side2",
+                rolls=[("side2", 18.0, False), ("side", 18.0, True)],
+                verdict_result="normal",
+                save_path=path,
+                now="2026-12-22T06:00:00+00:00",
+            )
+            reloaded = load_cards(path)
+            self.assertEqual(reloaded["product:0"].barcode_face, "side2")
+            self.assertEqual(len(reloaded["product:0"].rolls), 2)
+
+            # 파손 판정 상자의 굴림은 기록하지 않는다
+            cards = update_handling_cards(
+                reloaded,
+                product="product:0",
+                barcode_face="side2",
+                rolls=[("side2", 18.0, False)],
+                verdict_result="item_damage",
+                save_path=path,
+                now="2026-12-22T06:01:00+00:00",
+            )
+            reloaded2 = load_cards(path)
+            self.assertEqual(reloaded2["product:0"].barcode_evidence, 2)
+            r_side2 = [r for r in reloaded2["product:0"].rolls if r.direction == "side2"][0]
+            self.assertEqual((r_side2.success, r_side2.fail), (0, 1))  # 파손 굴림 실패가 추가되지 않음
+
+    def test_dropped_during_end_face_hint_aborts_cleanly(self) -> None:
+        ops = FakeHandlingStage2Ops(barcode_face="front", inspect_drops=True)
+        plan = self._plan_for("front", ops.box("pile0"))
+        code, _, shown, on_top = run_find_barcode(ops, "pile0", handling_plan=plan)
+        self.assertTrue(ops.dropped)
+        self.assertIsNone(code)
+        self.assertFalse(on_top)
+        self.assertEqual(ops.scan_calls, 0)
+        self.assertEqual(ops.roll_calls, 0)
+        self.assertEqual(shown[-1]["result"], "떨어뜨림")
+
+    def test_long_box_and_unrollable_flat_box_with_hints(self) -> None:
+        # 긴 상자(150x40x40): 힌트 적중/오답 모두 정상 동작
+        long_ok = FakeHandlingStage2Ops(barcode_face="bottom", size=(150.0, 40.0, 40.0))
+        plan_b = self._plan_for("bottom", long_ok.box("pile0"))
+        code, _, _, on_top = run_find_barcode(long_ok, "pile0", handling_plan=plan_b)
+        self.assertEqual(code, long_ok.code)
+        self.assertTrue(on_top)
+        self.assertEqual(long_ok.roll_calls, 2)
+        self.assertEqual(long_ok.wrist_side_calls, 0)
+
+        long_wrong = FakeHandlingStage2Ops(barcode_face="side", size=(150.0, 40.0, 40.0))
+        code_w, _, _, on_top_w = run_find_barcode(long_wrong, "pile0", handling_plan=plan_b)
+        self.assertEqual(code_w, long_wrong.code)
+        self.assertTrue(on_top_w)
+
+        # 납작한 굴림 불가 상자(60x40x25, roll_limit=57): 옆면 힌트여도 굴리지 않고 먼 쪽에서 읽고 끝냄
+        flat = FakeHandlingStage2Ops(barcode_face="side2", size=(60.0, 40.0, 25.0), roll_limit_deg=57.0)
+        plan_f = self._plan_for("side2", flat.box("pile0"))
+        code_f, feat_f, _, on_top_f = run_find_barcode(flat, "pile0", handling_plan=plan_f)
+        self.assertEqual(code_f, flat.code)
+        self.assertFalse(on_top_f)
+        self.assertIsNotNone(feat_f)
+        self.assertEqual(flat.roll_calls, 0)
+
+    def test_bottom_hint_prefers_higher_roll_success_direction(self) -> None:
+        card = record_barcode(new_card("product:0"), "bottom", read_ok=True)
+        card = record_roll(card, "side2", 18.0, success=False)
+        card = record_roll(card, "side", 18.0, success=True)
+        ops = FakeHandlingStage2Ops(barcode_face="bottom")
+        plan = self._plan_for("bottom", ops.box("pile0"), extra_card=card)
+        self.assertEqual(plan.roll_order, ("side", "bottom"))
+        code, _, _, on_top = run_find_barcode(ops, "pile0", handling_plan=plan)
+        self.assertEqual(code, ops.code)
+        self.assertTrue(on_top)
+        self.assertEqual(ops.turn_around_calls, 1)  # side(near)를 먼저 굴리려고 180도 돌림
+        self.assertEqual(ops.roll_calls, 2)
+
+    def test_config_handling_cards_default_off_and_fast_on(self) -> None:
+        base_cfg = load_config("workcell_line.yaml")
+        fast_cfg = load_config("workcell_stage2_fast.yaml")
+        self.assertFalse((base_cfg.get("stage2") or {}).get("handling_cards", False))
+        self.assertTrue(fast_cfg["stage2"]["handling_cards"])
+
+
+if __name__ == "__main__":
+    unittest.main()

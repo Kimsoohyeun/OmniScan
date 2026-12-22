@@ -81,8 +81,22 @@ from flow import CLEAR_ABOVE, CLOSED, FIXED_GAP, MATCH_THRESHOLD, OPEN_GAP, deco
 from PIL import Image  # noqa: E402
 from prescan import PrescanROI, run_prescan  # noqa: E402
 from so101 import GRIP_DEPTH, rot_z  # noqa: E402
-from stage2_logic import exit_place_x, run_find_barcode, run_one_grip_flow  # noqa: E402
+from stage2_logic import (  # noqa: E402
+    TopCameraGuesser,
+    barcode_read_face,
+    exit_place_x,
+    run_find_barcode,
+    run_one_grip_flow,
+    update_handling_cards,
+)
 from surface_check import EDGE_PX, EDGE_PX_SIDE, MIN_AREA, damage_score  # noqa: E402
+
+_REPO_ROOT = str(Path(__file__).resolve().parents[1])
+if _REPO_ROOT not in sys.path:
+    sys.path.append(_REPO_ROOT)
+from sim_isaac.handling import BoxPose, load_cards, plan_handling  # noqa: E402
+from sim_isaac.vision.extractors import is_monochrome, normalize_camera_mode  # noqa: E402
+from sim_isaac.vision.harvest import format_product_label  # noqa: E402
 
 _extra = argparse.ArgumentParser()
 _extra.add_argument("--only", help="Stage 1 없이 이 박스를 스캔 지점에 놓고 Arm 2 동작만 본다 (예: pile2)")
@@ -421,6 +435,24 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.prescan_cam_name = str(stage2_cfg.get("prescan_camera", "prescan"))
         self.prescan_mirror_cam_name = stage2_cfg.get("prescan_mirror_camera", "prescan_mirror")
         self.prescan_mirror_flip_x = bool(stage2_cfg.get("prescan_mirror_flip_x", True))
+        self.handling_cards_enabled = bool(stage2_cfg.get("handling_cards", False))
+        self.handling_cards_min_refs = int(stage2_cfg.get("handling_cards_min_refs", 2))
+        self.handling_cards_path: Path | None = None
+        self.handling_cards: dict = {}
+        self.top_guesser: TopCameraGuesser | None = None
+        self._box_rolls: list[tuple[str, float, bool]] = []
+        self._box_top_feature: np.ndarray | None = None
+        self._stage2_dropped = False
+        if self.handling_cards_enabled:
+            raw_cards_path = stage2_cfg.get("handling_cards_path")
+            if raw_cards_path:
+                p = Path(str(raw_cards_path))
+                self.handling_cards_path = p if p.is_absolute() else (flow.OUT / p)
+            else:
+                self.handling_cards_path = flow.OUT / "handling_cards.json"
+            self.handling_cards = load_cards(self.handling_cards_path, missing_ok=True)
+            self.top_guesser = TopCameraGuesser(min_refs=self.handling_cards_min_refs)
+            self.stats |= {"handling_hints": 0, "handling_hint_hits": 0}
         self.perception = extra.perception
         self.sensor_plan = self.basic and self.perception == "model"
         self._rgbd_lift_guard = cfg.get("lift_guard_source") == "rgbd"
@@ -894,6 +926,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         if face_toward(b, (0, -1, 0)) != target or abs(math.degrees(b.tilt) - self.plate_incline) > 6:
             raise RuntimeError(f"{name}을 뒤집기 받침에 {target}면이 먼 쪽을 보게 놓지 못했다")
         self.stats["rolls"] += 1
+        roll_depth_mm = float(self.roll_depth(b.dims[2]))
         limit = self.roll_limit(b.dims[2], b.dims[1])
         with self.film(f"flip_{self.stats['rolls']:02d}_{name}", "movie_flip", 4):
             self.roll(name, limit)
@@ -901,6 +934,8 @@ class LineFlow(Stage1Planning, flow.Flow):
         # 넘어간 박스는 받침 경사에 걸쳐 기울곤 한다 (seed 1: 목표 면이 위인데 18도 기울어 실패로 셌다). 반듯이 눕히는 것은
         # 아래 recenter가 하고, 눕히지 못하면 예외가 난다. 그래서 성공은 위를 보는 면으로만 가린다
         ok = face_toward(b, (0, 0, 1)) == target
+        if self.handling_cards_enabled:
+            self._box_rolls.append((target, roll_depth_mm, ok))
         if not ok:
             self.stats["roll_fails"] += 1
         log("뒤집기", f"{name}을 받침에서 {limit:.0f}도까지 굴리고 놓음: 위를 보는 면 {face_toward(b, (0, 0, 1))}"
@@ -2469,7 +2504,74 @@ class LineFlow(Stage1Planning, flow.Flow):
                      for f, r in results.items()})
         return results
 
-    def find_barcode(self, name: str) -> tuple[str | None, np.ndarray, list[dict]]:
+    def _top_box_crop_feature(self, name: str) -> tuple[np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        """위 top 컬러 카메라에서 상자 영역만 잘라 특징을 뽑는다 (정답 자세 사용)."""
+        if "top" not in self.cfg["cameras"] or self.features is None:
+            return None, None, None
+        top_mode = normalize_camera_mode(self.cfg["cameras"]["top"].get("color_mode", "color"))
+        rgb = self.cell.shoot("top")["rgb"]
+        if is_monochrome(rgb, camera_mode=top_mode):
+            return None, rgb, None
+        # 정답 자세 사용: 위 top 카메라 화면에서 상자 8개 꼭짓점을 투영해 자른다.
+        b = self.cell.box(name)
+        cam = self.cell.camera_model("top")
+        half = np.asarray(b.size, float) / 2.0
+        corners3 = np.array([[sx, sy, sz] for sx in (-1, 1) for sy in (-1, 1) for sz in (-1, 1)]) * half
+        world = corners3 @ b.rot.T + b.center
+        px = project(cam["eye"], cam["look"], cam["up"], world, cam["hfov"], cam["res"])
+        h, w = rgb.shape[:2]
+        hull = cv2.convexHull(np.round(px).astype(np.int32))
+        mask = np.zeros((h, w), dtype=np.uint8)
+        cv2.fillConvexPoly(mask, hull, 1)
+        inside = mask > 0
+        if not inside.any():
+            return None, rgb, None
+        return self.features(rgb, inside), rgb, inside
+
+    def _inspect_hint_face(self, name: str, face: str) -> tuple[str | None, np.ndarray | None, list[dict], bool]:
+        """취급 카드 끝면 힌트: 예상 끝면을 검사 카메라에 먼저 보여 준 뒤 스캔 지점에 돌려놓는다."""
+        if "inspect" not in self.cfg["cameras"]:
+            return None, None, [], False
+        b = self.cell.box(name)
+        t0 = self.cell.ticks
+        arm = self.cell.arms["arm2"]
+        yaw0 = b.yaw
+        turns = tuple(k * math.pi / 2 for k in range(4)) if b.dims[0] - b.dims[1] < 1 else (0.0, math.pi)
+        tcp = self.grip_offset(b.dims[1])
+        options = [g for g in self.reachable("arm2", b, self.cell.pile())
+                   if any(arm.kin.solve_down([*self.scan_xy, self.z0 + self.held_dims(name)[1] + 1], g.finger_yaw + t, tcp) is not None
+                          for t in turns)]
+        box_in_grip = self.grasp_box(arm, name, options, record=False)
+        if box_in_grip is None:
+            log("검사 카메라", f"취급 카드 힌트: Arm 2가 {name}을 집지 못해 끝면 {face} 먼저 보기를 건너뛴다", box=name, face=face)
+            return None, None, [], False
+        prev_flats = len(self.seen_flats[1]) if self.seen_flats and self.seen_flats[0] == name else 0
+        code, shown, lost, box_in_grip = self.show_faces(name, box_in_grip, only_faces=[face], stop_on_code=True)
+        if lost:
+            self._stage2_dropped = True
+            self.dropped(name, "취급 카드 끝면 힌트 검사 카메라")
+            return None, None, shown, True
+        feat = None
+        if self.seen_flats and self.seen_flats[0] == name and len(self.seen_flats[1]) > prev_flats:
+            for idx in range(len(self.seen_flats[1]) - 1, prev_flats - 1, -1):
+                f, v, fl, _ = self.seen_flats[1][idx]
+                if f == face and v == "inspect":
+                    if code is not None:
+                        self.seen_flats[1][idx] = (f, v, fl, True)
+                    ins_mode = normalize_camera_mode(self.cfg["cameras"]["inspect"].get("color_mode", "color"))
+                    if self.features is not None and not is_monochrome(fl, camera_mode=ins_mode):
+                        feat = self.features(fl, np.ones(fl.shape[:2], bool))
+                    break
+        self._place_held_at_scan(name, box_in_grip, yaw0, turns, phase="취급 카드 끝면 힌트")
+        dt = (self.cell.ticks - t0) / 60
+        self.stats["inspect_boxes"] += 1
+        self.stats["inspect_s"] = round(self.stats["inspect_s"] + dt, 1)
+        log("검사 카메라", f"{name}: 취급 카드 힌트로 끝면 [{face}]을 먼저 보이고 스캔 지점에 놓음 ({dt:.1f}초, "
+                        f"{'바코드 ' + code if code else '바코드 없음'}, 정답 자세 사용)",
+            box=name, faces=[face], code=code, pose_source="정답 자세 사용", inspect_s=round(dt, 1))
+        return code, feat, shown, False
+
+    def find_barcode(self, name: str, *, handling_plan=None) -> tuple[str | None, np.ndarray | None, list[dict]]:
         """손목 카메라로 윗면을 보고, 못 읽으면 다른 면을 보고, 바코드 면이 위로 올 때까지 굴린다. 반환: (바코드, 윗면 외관 특징, 본 면 목록)
 
         stage2.prescan이 켜져 있으면 Arm 2가 움직이기 전에 고정 카메라(+거울)로 윗면·가까운 옆면을 먼저 읽고,
@@ -2506,6 +2608,9 @@ class LineFlow(Stage1Planning, flow.Flow):
             def wrist_read(inner, n: str, which: str):
                 return self.wrist_read(n, which)
 
+            def inspect_hint_face(inner, n: str, face: str):
+                return self._inspect_hint_face(n, face)
+
             def inc_stat(inner, key: str) -> None:
                 self.stats[key] += 1
 
@@ -2525,7 +2630,11 @@ class LineFlow(Stage1Planning, flow.Flow):
                 return self.roll_up(n, far)
 
         code, feature, shown, code_on_top = run_find_barcode(
-            _FindBarcodeOps(), name, prescan_enabled=self.prescan_enabled, roll_margin=ROLL_MARGIN
+            _FindBarcodeOps(),
+            name,
+            prescan_enabled=self.prescan_enabled,
+            handling_plan=handling_plan,
+            roll_margin=ROLL_MARGIN,
         )
         self.code_on_top = code_on_top
         return code, feature, shown
@@ -2570,6 +2679,36 @@ class LineFlow(Stage1Planning, flow.Flow):
             faces_checked=faces_checked, again=self.reinducted.get(name, 0),
             first_pass_read=self.first_pass_reads.get(name, False),
             final_read=self.final_barcode_reads.get(name, False))
+        if self.handling_cards_enabled:
+            card_product = (
+                format_product_label(verdict["product"])
+                if code is not None and code in self.db and verdict.get("product") is not None
+                else None
+            )
+            read_face = barcode_read_face(shown, code)
+            self.handling_cards = update_handling_cards(
+                self.handling_cards,
+                product=card_product,
+                barcode_face=read_face,
+                rolls=self._box_rolls,
+                verdict_result=verdict["result"],
+                save_path=self.handling_cards_path,
+            )
+            if (
+                verdict["result"] == "normal"
+                and card_product is not None
+                and self.top_guesser is not None
+                and self._box_top_feature is not None
+            ):
+                top_mode = normalize_camera_mode(self.cfg["cameras"]["top"].get("color_mode", "color"))
+                self.top_guesser.add_normal(
+                    self._box_top_feature,
+                    card_product,
+                    m["size"],
+                    camera="top",
+                    camera_mode=top_mode,
+                    verdict="normal",
+                )
         return verdict, seen_for_table
 
     def _finish_normal_on_belt(self, name: str) -> None:
@@ -2672,9 +2811,36 @@ class LineFlow(Stage1Planning, flow.Flow):
     def judge_at_scan(self, name: str) -> None:
         """스캔 지점의 박스: 바코드를 찾아 위로 맞추고, 결과가 바뀔 수 있는 경우만 검사 카메라에 못 본 면을 보인 뒤 판정한다."""
         self.stats["scanned"] += 1
-        with self.film(f"wrist_{name}", "wrist", 6, (480, 360)):
-            code, feature, shown = self.find_barcode(name)
+        self._box_rolls = []
+        self._box_top_feature = None
+        self._stage2_dropped = False
         m = self.cell.meta[name]
+        handling_plan = None
+        if self.handling_cards_enabled and self.top_guesser is not None:
+            top_feat, _, _ = self._top_box_crop_feature(name)
+            self._box_top_feature = top_feat
+            top_mode = normalize_camera_mode(self.cfg["cameras"]["top"].get("color_mode", "color"))
+            guess = self.top_guesser.guess(top_feat, m["size"], camera="top", camera_mode=top_mode)
+            # 정답 자세 사용: 상자의 현재 자세는 시뮬레이션 정답 회전 행렬로 계산한다.
+            pose = BoxPose.from_rot(self.cell.box(name).rot)
+            card = self.handling_cards.get(guess.product) if guess.accepted else None
+            handling_plan = plan_handling(card, pose, appearance_accepted=guess.accepted)
+            if handling_plan.use_hint:
+                self.stats["handling_hints"] += 1
+            log("취급 카드", f"{name}: top 짐작={guess.product or '없음'}({guess.reason or '채택'}), "
+                            f"힌트={'사용 ' + str(handling_plan.target_face) if handling_plan.use_hint else '미사용(' + str(handling_plan.reason) + ')'} "
+                            f"(정답 자세 사용)",
+                box=name, guessed=guess.product, guess_reason=guess.reason,
+                hint_face=handling_plan.target_face, use_hint=handling_plan.use_hint,
+                pose_source="정답 자세 사용")
+        with self.film(f"wrist_{name}", "wrist", 6, (480, 360)):
+            code, feature, shown = self.find_barcode(name, handling_plan=handling_plan)
+        if self._stage2_dropped:
+            self.seen_flats = None
+            return
+        if self.handling_cards_enabled and handling_plan is not None and handling_plan.use_hint:
+            if barcode_read_face(shown, code) == handling_plan.target_face:
+                self.stats["handling_hint_hits"] += 1
         appearance = self.gallery.nearest(feature, m["size"])  # 위 카메라로 잰 크기가 맞는 상품끼리 (크기는 정답값)
         note = ""
         if code is None and name in self.tracked:
