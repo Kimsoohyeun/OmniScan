@@ -28,6 +28,8 @@ stage2:
   prescan_camera: prescan
   prescan_mirror_camera: prescan_mirror
   prescan_mirror_flip_x: true
+  handling_cards: true
+  harvest_dir: harvest
 
 cameras:
   top:
@@ -44,6 +46,7 @@ cameras:
     up: [0, 0, 1]
     hfov: 66
     resolution: [2592, 1944]
+    color_mode: mono
   table:
     eye: [0, 320, 250]
     target: [0, 170, 20]

@@ -7,30 +7,284 @@
 from __future__ import annotations
 
 import math
+import sys
 from dataclasses import dataclass
+from pathlib import Path
 
 import numpy as np
-from box_model import FACES
-from prescan import face_toward, reliable_seen
 
-LOOK = {
-    "up": (0, 0, 1),
-    "far": (0, -1, 0),
-    "near": (0, 1, 0),
-    "plus_x": (1, 0, 0),
-    "minus_x": (-1, 0, 0),
-}
+_HERE = Path(__file__).resolve().parent
+_REPO = _HERE.parent
+if str(_HERE) not in sys.path:
+    sys.path.append(str(_HERE))
+if str(_REPO) not in sys.path:
+    sys.path.append(str(_REPO))
+
+from box_model import FACES  # noqa: E402
+from cell_logic import FACE_KO, LOOK, face_normal, face_toward, rollable_faces  # noqa: E402
+from prescan import reliable_seen  # noqa: E402
+from sim_isaac.handling import (  # noqa: E402
+    HandlingCard,
+    HandlingPlan,
+    new_card,
+    record_barcode,
+    record_roll,
+    save_cards,
+)
+from sim_isaac.vision.extractors import is_monochrome, normalize_camera_mode  # noqa: E402
+from sim_isaac.vision.unknown import UNAVAILABLE_MONOCHROME, AppearanceMatcher, calibrate  # noqa: E402
+
 SIDE_VIEWS = ("far", "near", "plus_x", "minus_x")
-FACE_KO = {"top": "윗면", "bottom": "바닥면", "front": "끝면", "back": "끝면", "side": "긴 옆면", "side2": "긴 옆면"}
+_INSPECT_SKIP_RESULTS = ("집게가 닿아 가려짐", "그리퍼 쪽이라 보여 줄 수 없음", "보여 줄 자세 없음", "떨어뜨림")
 
 
-def face_normal(box, face: str) -> np.ndarray:
-    return box.rot @ np.cross(*(np.asarray(a, float) for a in FACES[face]))
+@dataclass(frozen=True)
+class TopGuess:
+    """위 top 컬러 카메라로 Arm 2 동작 전 상품을 짐작한 결과 (어느 면부터 볼지 힌트 전용)."""
+
+    product: str | None
+    score: float | None
+    threshold: float | None
+    nearest: str | None
+    reason: str | None = None
+
+    @property
+    def accepted(self) -> bool:
+        return self.product is not None and self.reason is None
 
 
-def rollable_faces(box) -> list[str]:
-    """벨트 방향(x)을 축으로 굴려 위로 올릴 수 있는 면 (flow_line.rollable_faces와 같은 식)."""
-    return [f for f in FACES if abs(float(face_normal(box, f)[0])) < 0.5]
+class TopCameraGuesser:
+    """위 top 컬러 카메라에서 자른 상자 영상만으로 상품을 짐작한다.
+
+    턴테이블(table)·손목(wrist) 등록 영상과 섞지 않고, 정상 판정이 난 상자의 top 컬러 영상만
+    별도로 쌓아 같은 top 카메라끼리 비교한다. 등록 영상이 없거나 모자라면 짐작하지 않는다.
+    짐작 결과는 취급 카드 힌트(어느 면부터 볼지)에만 쓰며 judge 판정에는 들어가지 않는다.
+    """
+
+    def __init__(self, *, min_refs: int = 2) -> None:
+        if min_refs < 1:
+            raise ValueError("min_refs는 1 이상이어야 합니다.")
+        self.min_refs = int(min_refs)
+        self._features: list[np.ndarray] = []
+        self._labels: list[str] = []
+        self._sizes: list[tuple[float, float, float]] = []
+        self._groups: list[int] = []
+        self._next_group = 0
+
+    @property
+    def count(self) -> int:
+        return len(self._features)
+
+    def count_for(self, product: str) -> int:
+        return sum(1 for lbl in self._labels if lbl == product)
+
+    def add_normal(
+        self,
+        feature: np.ndarray,
+        product: str,
+        size_mm: tuple[float, float, float],
+        *,
+        camera: str = "top",
+        camera_mode: str = "color",
+        verdict: str = "normal",
+    ) -> bool:
+        """정상 판정이 난 상자의 top 컬러 특징만 등록한다."""
+        if camera != "top" or verdict != "normal":
+            return False
+        if normalize_camera_mode(camera_mode) == "mono":
+            return False
+        vec = np.asarray(feature, dtype=np.float32).reshape(-1)
+        norm = float(np.linalg.norm(vec))
+        if vec.size == 0 or not np.isfinite(vec).all() or norm == 0.0:
+            return False
+        self._features.append(vec / norm)
+        self._labels.append(str(product))
+        self._sizes.append(tuple(float(v) for v in size_mm))
+        self._groups.append(self._next_group)
+        self._next_group += 1
+        return True
+
+    def guess(
+        self,
+        feature: np.ndarray | None,
+        size_mm: tuple[float, float, float] | None = None,
+        *,
+        camera: str = "top",
+        camera_mode: str = "color",
+    ) -> TopGuess:
+        """top 컬러 영상 특징으로 상품을 짐작한다. 등록 영상이 없거나 모자라면 거절한다."""
+        if camera != "top":
+            return TopGuess(None, None, None, None, reason="wrong_camera")
+        if normalize_camera_mode(camera_mode) == "mono":
+            return TopGuess(None, None, None, None, reason=UNAVAILABLE_MONOCHROME)
+        if feature is None or not self._features:
+            return TopGuess(None, None, None, None, reason="insufficient_refs")
+        classes = tuple(sorted(set(self._labels)))
+        class_to_id = {c: idx for idx, c in enumerate(classes)}
+        class_ids = np.array([class_to_id[lbl] for lbl in self._labels], dtype=int)
+        groups = np.array(self._groups, dtype=int)
+        matrix = np.stack(self._features).astype(np.float32)
+        threshold, cal_n = calibrate(matrix, class_ids, groups)
+        if threshold is None or cal_n == 0:
+            return TopGuess(None, None, None, None, reason="insufficient_refs")
+        sizes_mm = np.zeros((len(classes), 3), dtype=float)
+        for idx, c in enumerate(classes):
+            first_i = self._labels.index(c)
+            sizes_mm[idx] = self._sizes[first_i]
+        matcher = AppearanceMatcher(
+            matrix, class_ids, classes, sizes_mm, threshold, uses_color=True
+        )
+        decision = matcher.predict(feature, size=size_mm, camera_mode=camera_mode)
+        if decision.unavailable:
+            return TopGuess(None, None, decision.threshold, None, reason=decision.reason)
+        if decision.label is None:
+            return TopGuess(None, decision.score, decision.threshold, decision.nearest, reason="below_threshold")
+        if self.count_for(decision.label) < self.min_refs:
+            return TopGuess(None, decision.score, decision.threshold, decision.nearest, reason="insufficient_refs")
+        return TopGuess(decision.label, decision.score, decision.threshold, decision.nearest, reason=None)
+
+
+@dataclass(frozen=True)
+class AppearanceResolution:
+    """외관 비교 결과와 출처. 흑백 영상만 있으면 unavailable=True(판정 불가)로 남긴다."""
+
+    appearance: tuple[int | None, float | None]
+    unavailable: bool
+    source: str | None = None
+    reason: str | None = None
+
+
+def _parse_product_int(label: str | None) -> int | None:
+    if not label:
+        return None
+    text = label[len("product:"):] if label.startswith("product:") else label
+    return int(text) if text.isdigit() else None
+
+
+def resolve_color_appearance(
+    color_candidates: list[tuple[str, np.ndarray, np.ndarray | None, str]],
+    gallery,
+    size_mm: tuple[float, float, float] | None,
+    *,
+    feature_fn,
+    top_guesser: TopCameraGuesser | None = None,
+    top_feature: np.ndarray | None = None,
+    top_camera_mode: str = "color",
+    wrist_color_mode: str | None = None,
+) -> AppearanceResolution:
+    """컬러 영상(검사·턴테이블·손목 컬러·top)으로 외관을 비교한다. 흑백 영상은 쓰지 않는다.
+
+    color_candidates: [(camera_name, image, mask, camera_mode), ...] 우선순위 순.
+    wrist_color_mode='color'이면 갤러리가 손목 사진 기준이므로 손목 컬러 영상만 쓰고
+    검사 카메라·top 대체 특징은 섞지 않는다. 검사 카메라 특징은 흑백 손목일 때만 쓴다.
+    """
+    wrist_mode = normalize_camera_mode(wrist_color_mode)
+    if gallery is not None and getattr(gallery, "features", None) and feature_fn is not None:
+        for cam, image, mask, mode in color_candidates:
+            if wrist_mode == "color" and cam != "wrist":
+                continue
+            if image is None:
+                continue
+            if is_monochrome(image, camera_mode=mode):
+                continue
+            m = mask if mask is not None else np.ones(image.shape[:2], dtype=bool)
+            feat = feature_fn(image, m)
+            nearest, score = gallery.nearest(feat, size_mm)
+            return AppearanceResolution((nearest, score), unavailable=False, source=cam)
+    if wrist_mode != "color" and top_guesser is not None and top_feature is not None:
+        guess = top_guesser.guess(top_feature, size_mm, camera="top", camera_mode=top_camera_mode)
+        if guess.accepted and guess.score is not None:
+            pid = _parse_product_int(guess.product)
+            if pid is not None:
+                return AppearanceResolution((pid, guess.score), unavailable=False, source="top")
+    return AppearanceResolution((None, None), unavailable=True, source=None, reason=UNAVAILABLE_MONOCHROME)
+
+
+def harvest_normal_views(
+    harvester,
+    *,
+    views: list[tuple[str, str, np.ndarray, np.ndarray | None, str]],
+    product: int | str | None,
+    barcode: str | None,
+    verdict: str,
+    damaged: bool,
+    damage_kind: str | None = None,
+) -> list:
+    """정상 판정이 난 상자의 컬러 사진만 BarcodeHarvester로 모은다.
+
+    - harvester가 None(경로 미설정)이면 아무것도 하지 않는다.
+    - 파손, 미등록(new_product), 바코드 훼손, 보류(hold)는 모으지 않는다.
+    - 흑백 영상(camera_mode='mono' 또는 3채널 동일)은 모으지 않는다.
+    """
+    if harvester is None:
+        return []
+    if verdict != "normal" or product is None or damaged or (damage_kind is not None and str(damage_kind).strip()):
+        return []
+    outcomes = []
+    for camera, face, image, mask, camera_mode in views:
+        if image is None or is_monochrome(image, camera_mode=camera_mode):
+            continue
+        inside = mask if mask is not None else np.ones(image.shape[:2], dtype=bool)
+        outcomes.append(
+            harvester.collect(
+                image=image,
+                mask=inside,
+                product=product,
+                barcode=barcode,
+                verdict=verdict,
+                damaged=False,
+                camera=camera,
+                face=face,
+                camera_mode=camera_mode,
+            )
+        )
+    return outcomes
+
+
+def barcode_read_face(shown: list[dict], code: str | None) -> str | None:
+    """shown 기록에서 code를 실제로 읽은 면 이름을 돌려준다. 없으면 None."""
+    if not code:
+        return None
+    for item in shown:
+        face = item.get("face")
+        if item.get("result") == code and face in FACES:
+            return str(face)
+    return None
+
+
+def update_handling_cards(
+    cards: dict[str, HandlingCard],
+    *,
+    product: str | None,
+    barcode_face: str | None,
+    rolls: list[tuple[str, float, bool]],
+    verdict_result: str,
+    save_path: Path | str | None = None,
+    now: str | None = None,
+) -> dict[str, HandlingCard]:
+    """판정 결과를 취급 카드에 반영하고, save_path가 있으면 원자적으로 저장한다.
+
+    - 바코드를 실제로 읽은 면만 근거로 기록한다.
+    - 굴림 성공·실패는 기록하되, 파손 판정(item_damage) 상자의 굴림은 남기지 않는다.
+    """
+    updated = dict(cards)
+    if product is not None:
+        card = updated.get(product) or new_card(product, now=now)
+        if barcode_face is not None:
+            card = record_barcode(card, barcode_face, read_ok=True, now=now)
+        damaged = verdict_result == "item_damage"
+        for direction, depth_mm, ok in rolls:
+            card = record_roll(card, direction, depth_mm, success=ok, damaged=damaged, now=now)
+        updated[product] = card
+    if save_path is not None:
+        save_cards(save_path, updated)
+    return updated
+
+
+def _can_roll_box(ops, b, roll_margin: float) -> bool:
+    h, w = float(b.dims[2]), float(b.dims[1])
+    need = math.degrees(math.atan2(w, h)) + roll_margin
+    return ops.roll_limit(h, w) >= need
 
 
 def run_find_barcode(
@@ -38,15 +292,23 @@ def run_find_barcode(
     name: str,
     *,
     prescan_enabled: bool = False,
+    handling_plan: HandlingPlan | None = None,
     roll_margin: float = 8.0,
 ) -> tuple[str | None, object, list[dict], bool]:
     """스캔 지점 박스의 바코드를 찾고 위로 맞춘다 (flow_line.LineFlow.find_barcode 순수 순서 논리).
 
-    prescan_enabled=False면 기존 탐색과 100% 동일하게 동작한다.
+    prescan_enabled=False이고 handling_plan이 없으면 기존 탐색과 100% 동일하게 동작한다.
     prescan_enabled=True면 팔이 움직이기 전에 고정 카메라(+거울) 결과를 seen에 먼저 넣고:
       - 윗면에서 이미 읽었으면 바코드 탐색 없이 외관·파손용 손목 윗면 사진 1장만 찍고 끝낸다.
       - 가까운 옆면(+y)을 화질 충족 상태로 이미 봤으면 확인만 하려는 180도 돌리기를 건너뛴다.
       - 화질 미달로 못 읽은 면은 seen에 넣지 않아 기존 탐색이 이어지게 한다.
+    handling_plan이 use_hint=True이면 시뮬레이션 정답 자세(정답 자세 사용)를 기준으로:
+      - 모든 힌트 경로에서 파손 확인 면과 첫 판독 통계를 유지하기 위해 처음 윗면을 손목으로 먼저 찍는다.
+      - 예상 면이 위면 그대로 읽기
+      - 옆면이면 그 방향을 먼저 올리기 (굴릴 수 없으면 기존 탐색으로 먼 쪽부터 확인)
+      - 바닥이면 먼 옆면을 먼저 손목으로 확인한 뒤, 바코드가 없으면 두 번 굴리기
+      - 끝면이면 먼 옆면을 먼저 손목으로 확인한 뒤, 바코드가 없으면 검사 카메라에 먼저 보여 주기
+      그 면에서 바코드가 안 나오면 본 면으로 표시하고 기존 탐색을 이어 간다.
     반환: (바코드, 외관 특징, 본 면 목록, code_on_top)
     """
     ops.reset_seen_flats(name)
@@ -61,7 +323,9 @@ def run_find_barcode(
     code_on_top = False
     rescan = True
     rolled = 0
+    scanned_once = False
     prescan_up_code: str | None = None
+    hint_used = False
 
     if prescan_enabled:
         b0 = ops.box(name)
@@ -84,16 +348,178 @@ def run_find_barcode(
         if seen.get(near0):
             known, known_face = seen[near0], near0
 
+    if handling_plan is not None and handling_plan.use_hint and not known:
+        target = handling_plan.target_face
+        if target is not None and target not in seen:
+            # 정답 자세 사용: 상자의 어느 면이 위·옆·바닥·끝인지 시뮬레이션 정답 자세로 확인한다.
+            b0 = ops.box(name)
+            up0 = face_toward(b0, (0, 0, 1))
+            far0 = face_toward(b0, (0, -1, 0))
+            near0 = face_toward(b0, (0, 1, 0))
+            down0 = face_toward(b0, (0, 0, -1))
+            rollable0 = rollable_faces(b0)
+            hint_used = True
+
+            if target == up0:
+                ops.log_stage2(
+                    name,
+                    f"{name}: 취급 카드 힌트(정답 자세 사용) — 예상 면 {FACE_KO[target]}({target})이 위라 그대로 읽는다",
+                    hint_face=target,
+                    pose_source="정답 자세 사용",
+                )
+            elif target in (far0, near0) and target in rollable0:
+                ops.log_stage2(
+                    name,
+                    f"{name}: 취급 카드 힌트(정답 자세 사용) — 예상 면 {FACE_KO[target]}({target})이 옆면이라 처음 윗면 확인 뒤 그 방향을 먼저 올린다",
+                    hint_face=target,
+                    pose_source="정답 자세 사용",
+                )
+            elif target == down0 and target in rollable0:
+                ops.log_stage2(
+                    name,
+                    f"{name}: 취급 카드 힌트(정답 자세 사용) — 예상 면 {FACE_KO[target]}({target})이 바닥면이라 처음 윗면·먼 옆면 확인 뒤 두 번 굴린다",
+                    hint_face=target,
+                    pose_source="정답 자세 사용",
+                )
+            elif target not in rollable0:
+                ops.log_stage2(
+                    name,
+                    f"{name}: 취급 카드 힌트(정답 자세 사용) — 예상 면 {FACE_KO[target]}({target})이 끝면이라 처음 윗면·먼 옆면 확인 뒤 검사 카메라에 먼저 보여 준다",
+                    hint_face=target,
+                    pose_source="정답 자세 사용",
+                )
+
+            # 파손 확인 면과 첫 판독 통계(record_first_pass)가 빠지지 않게 처음 윗면을 손목으로 먼저 찍는다.
+            code, feature = ops.scan(name)
+            scanned_once = True
+            ops.record_first_pass(name, code)
+            seen[up0] = code
+            shown.append({"face": up0, "rolls": rolled, "result": code or "못 읽음"})
+            rescan = False
+            if code:
+                code_on_top = True
+                ops.inspect_far(name, code)
+                return code, feature, shown, code_on_top
+            if ops.is_tracked(name):
+                ops.log_stage2(name, f"{name}: 턴테이블에서 읽어 붙여 둔 바코드 {ops.tracked_code(name)}가 있어 다른 면은 찾지 않는다")
+                return None, feature, shown, code_on_top
+
+            if target == up0:
+                pass
+            elif target in (far0, near0) and target in rollable0:
+                if _can_roll_box(ops, b0, roll_margin):
+                    ready = True
+                    if target == near0:
+                        ready = bool(ops.turn_around(name))
+                    if ready and face_toward(ops.box(name), (0, -1, 0)) == target:
+                        rolled += 1
+                        ok = ops.roll_up(name, target)
+                        if ok and face_toward(ops.box(name), (0, 0, 1)) == target:
+                            code, feature = ops.scan(name)
+                            seen[target] = code
+                            shown.append({"face": target, "rolls": rolled, "result": code or "못 읽음", "view": "hint"})
+                            if code:
+                                code_on_top = True
+                                ops.inspect_far(name, code)
+                                return code, feature, shown, code_on_top
+                            rescan = False
+                        elif not ok and face_toward(ops.box(name), (0, 0, 1)) == up0:
+                            # 굴림이 실패해 제자리로 돌아왔으면 이미 먼 쪽에 있는 예상 면을 손목으로 읽어 중복 굴림을 막는다.
+                            got, flat, _ = ops.wrist_read(name, "far")
+                            if flat is not None:
+                                seen[target] = got
+                                shown.append({"face": target, "rolls": rolled, "result": got or "못 읽음", "view": "hint_far"})
+                                if got:
+                                    return got, feature, shown, False
+                elif target == far0:
+                    if face_toward(ops.box(name), (0, -1, 0)) == target:
+                        got, flat, _ = ops.wrist_read(name, "far")
+                        if flat is not None:
+                            seen[target] = got
+                            shown.append({"face": target, "rolls": rolled, "result": got or "못 읽음", "view": "hint_far"})
+                            if got:
+                                known, known_face = got, target
+                # target == near0이고 굴릴 수 없으면(roll_limit 부족) 180도 돌리기 전에 먼 옆면(far0)을
+                # 보도록 기존 탐색으로 넘겨 파손 확인 면이 줄지 않게 한다.
+            elif target == down0 and target in rollable0:
+                far_code = None
+                if far0 not in seen:
+                    got, flat, _ = ops.wrist_read(name, "far")
+                    if flat is not None:
+                        seen[far0] = got
+                        shown.append({"face": far0, "rolls": rolled, "result": got or "못 읽음", "view": "far"})
+                        if got:
+                            far_code = got
+                            known, known_face = got, far0
+                if far_code is None:
+                    first = (
+                        handling_plan.roll_order[0]
+                        if len(handling_plan.roll_order) >= 2 and handling_plan.roll_order[0] in (far0, near0)
+                        else far0
+                    )
+                    if _can_roll_box(ops, b0, roll_margin):
+                        if first == near0 and not ops.turn_around(name):
+                            first = far0
+                        if face_toward(ops.box(name), (0, -1, 0)) == first:
+                            rolled += 1
+                            ok1 = ops.roll_up(name, first)
+                            b1 = ops.box(name)
+                            if ok1 and face_toward(b1, (0, -1, 0)) == target and _can_roll_box(ops, b1, roll_margin):
+                                rolled += 1
+                                ok2 = ops.roll_up(name, target)
+                                if ok2 and face_toward(ops.box(name), (0, 0, 1)) == target:
+                                    code, feature = ops.scan(name)
+                                    seen[target] = code
+                                    shown.append({"face": target, "rolls": rolled, "result": code or "못 읽음", "view": "hint"})
+                                    if code:
+                                        code_on_top = True
+                                        ops.inspect_far(name, code)
+                                        return code, feature, shown, code_on_top
+                                    rescan = False
+            elif target not in rollable0:
+                far_code = None
+                if far0 not in seen:
+                    got, flat, _ = ops.wrist_read(name, "far")
+                    if flat is not None:
+                        seen[far0] = got
+                        shown.append({"face": far0, "rolls": rolled, "result": got or "못 읽음", "view": "far"})
+                        if got:
+                            far_code = got
+                            known, known_face = got, far0
+                if far_code is None and hasattr(ops, "show_at_inspect"):
+                    ins_code, ins_face, ins_shown, ins_dropped = ops.show_at_inspect(name)
+                    shown.extend(ins_shown)
+                    if ins_dropped:
+                        return None, feature, shown, False
+                    for item in ins_shown:
+                        face_i = item.get("face")
+                        res_i = item.get("result")
+                        if face_i in FACES and res_i not in _INSPECT_SKIP_RESULTS:
+                            seen[str(face_i)] = None if res_i == "못 읽음" else str(res_i)
+                    if ins_code is not None:
+                        read_face = ins_face if ins_face in FACES else barcode_read_face(ins_shown, ins_code)
+                        if read_face is not None and read_face not in rollable0:
+                            ops.inc_stat("end_reads")
+                        label = f"{FACE_KO[read_face]}({read_face})" if read_face in FACE_KO else str(read_face)
+                        ops.log_stage2(
+                            name,
+                            f"{name}: 취급 카드 힌트로 검사 카메라에서 {label} 바코드 {ins_code}를 읽음 (정답 자세 사용)",
+                            face=read_face,
+                            pose_source="정답 자세 사용",
+                        )
+                        return ins_code, feature, shown, False
+
     for _ in range(9):
         b = ops.box(name)
         up = face_toward(b, (0, 0, 1))
-        need_scan = rescan or up not in seen or feature is None
-        if prescan_enabled and rolled > 0 and not known and up in seen and seen[up] is None and feature is not None:
-            # 굴린 뒤 이미 손목/사전스캔으로 확인한 면이 중간에 위로 올라온 경우: 중복 윗면 촬영을 건너뛴다.
+        need_scan = rescan or up not in seen or not scanned_once
+        if (prescan_enabled or hint_used) and rolled > 0 and not known and up in seen and seen[up] is None and scanned_once:
+            # 굴린 뒤 이미 손목/사전스캔/힌트로 확인한 면이 중간에 위로 올라온 경우: 중복 윗면 촬영을 건너뛴다.
             need_scan = False
         if need_scan:
-            is_first_shot = (len(shown) == 0) if not prescan_enabled else (feature is None)
+            is_first_shot = (len(shown) == 0) if (not prescan_enabled and not hint_used) else (not scanned_once)
             code, feature = ops.scan(name)
+            scanned_once = True
             if is_first_shot:
                 ops.record_first_pass(name, code)
             seen[up] = code

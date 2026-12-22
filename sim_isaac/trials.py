@@ -185,13 +185,32 @@ def _initial_arm1_graspable(pile: list[dict], cfg: dict) -> list[str]:
     return out
 
 
-def make_pile(seed: int, cfg: dict, density: str | None = None) -> list[dict]:
-    """자리가 모자라면 같은 상품 구성으로 놓는 자리만 다시 뽑는다. density가 없으면 기존 무작위 더미와 같다."""
+def product_barcode_face(product: int, cfg: dict) -> str:
+    """상품 번호마다 하나의 고정 바코드 면을 결정적으로 고른다 (더미 생성 rng를 건드리지 않는다)."""
+    info = cfg["products"][product]
+    size = cfg["box_types"][info["type"]]
+    faces = [f for f in FACES if barcode_scale(*face_size_mm(f, size)) is not None]
+    explicit = info.get("barcode_face")
+    if explicit is not None:
+        if explicit not in faces:
+            raise ValueError(f"상품 {product}의 barcode_face={explicit!r}는 허용 면 {faces} 밖입니다.")
+        return str(explicit)
+    w = np.array([FACE_WEIGHTS[f] for f in faces])
+    prng = np.random.default_rng(100000 + int(product))
+    return str(prng.choice(faces, p=w / w.sum()))
+
+
+def make_pile(seed: int, cfg: dict, density: str | None = None, *, fixed_product_face: bool = False) -> list[dict]:
+    """자리가 모자라면 같은 상품 구성으로 놓는 자리만 다시 뽑는다. density가 없으면 기존 무작위 더미와 같다.
+
+    fixed_product_face=False(기본): 상자마다 무작위 바코드 면(기존과 완전히 같은 난수 순서).
+    fixed_product_face=True: 같은 상품이면 모든 상자·seed에서 같은 바코드 면을 쓴다(8% 가림은 유지).
+    """
     if density is None:
         rng = np.random.default_rng(1000 + seed)
         for _ in range(100):
             try:
-                return _make_pile(rng, seed, cfg)
+                return _make_pile(rng, seed, cfg, fixed_product_face=fixed_product_face)
             except RuntimeError:
                 continue
         raise RuntimeError(f"seed {seed}: 더미를 만들지 못했다")
@@ -200,13 +219,13 @@ def make_pile(seed: int, cfg: dict, density: str | None = None) -> list[dict]:
     rng = np.random.default_rng(DENSITY_SEED_OFFSET[density] + seed)
     for _ in range(200):
         try:
-            return _make_pile_density(rng, seed, cfg, density)
+            return _make_pile_density(rng, seed, cfg, density, fixed_product_face=fixed_product_face)
         except RuntimeError:
             continue
     raise RuntimeError(f"seed {seed} ({density}): 더미를 만들지 못했다")
 
 
-def _sample_entries(rng: np.random.Generator, n: int, cfg: dict) -> list[dict]:
+def _sample_entries(rng: np.random.Generator, n: int, cfg: dict, *, fixed_product_face: bool = False) -> list[dict]:
     """상품·바코드 면·파손·신상품 규칙으로 박스 목록 n개를 뽑는다 (_make_pile과 같은 규칙)."""
     products = cfg["products"]
     known = [p for p, v in products.items() if v["db"]]
@@ -219,9 +238,12 @@ def _sample_entries(rng: np.random.Generator, n: int, cfg: dict) -> list[dict]:
         product = int(product)
         kind = products[product]["type"]
         size = cfg["box_types"][kind]
-        faces = [f for f in FACES if barcode_scale(*face_size_mm(f, size)) is not None]
-        w = np.array([FACE_WEIGHTS[f] for f in faces])
-        barcode = "none" if rng.random() < 0.08 else str(rng.choice(faces, p=w / w.sum()))
+        if fixed_product_face:
+            barcode = "none" if rng.random() < 0.08 else product_barcode_face(product, cfg)
+        else:
+            faces = [f for f in FACES if barcode_scale(*face_size_mm(f, size)) is not None]
+            w = np.array([FACE_WEIGHTS[f] for f in faces])
+            barcode = "none" if rng.random() < 0.08 else str(rng.choice(faces, p=w / w.sum()))
         entry = {"type": kind, "product": product, "barcode": barcode}
         if product in known and barcode != "none" and rng.random() < 0.2:
             entry["damage"] = str(rng.choice(DAMAGES))
@@ -230,14 +252,21 @@ def _sample_entries(rng: np.random.Generator, n: int, cfg: dict) -> list[dict]:
     return entries
 
 
-def _make_pile_density(rng: np.random.Generator, seed: int, cfg: dict, density: str) -> list[dict]:
+def _make_pile_density(
+    rng: np.random.Generator,
+    seed: int,
+    cfg: dict,
+    density: str,
+    *,
+    fixed_product_face: bool = False,
+) -> list[dict]:
     """밀집도 3단계(low/mid/high) 더미 생성기.
     - low : 1층 3개, 서로 30mm 넘게 떨어짐
     - mid : 1층 5개, 새 박스를 이미 놓인 1층 박스의 긴 옆면에 0~3mm 틈으로 밀착
     - high: mid처럼 붙인 1층 5개 위에 2층 2개 (무게중심 아래 받침, 긴 박스 제외)
     """
     n_l0, n_l1 = DENSITY_COUNTS[density]
-    entries = _sample_entries(rng, n_l0 + n_l1, cfg)
+    entries = _sample_entries(rng, n_l0 + n_l1, cfg, fixed_product_face=fixed_product_face)
     half_w = cfg["belt"]["width"] / 2
     upper_pool = [i for i, e in enumerate(entries) if e["type"] != "long"]
     if len(upper_pool) < n_l1:
@@ -327,7 +356,7 @@ def _make_pile_density(rng: np.random.Generator, seed: int, cfg: dict, density: 
     return entries
 
 
-def _make_pile(rng: np.random.Generator, seed: int, cfg: dict) -> list[dict]:
+def _make_pile(rng: np.random.Generator, seed: int, cfg: dict, *, fixed_product_face: bool = False) -> list[dict]:
     products = cfg["products"]
     known = [p for p, v in products.items() if v["db"]]
     new = [p for p, v in products.items() if not v["db"]]
@@ -341,9 +370,12 @@ def _make_pile(rng: np.random.Generator, seed: int, cfg: dict) -> list[dict]:
         product = int(product)
         kind = products[product]["type"]
         size = cfg["box_types"][kind]
-        faces = [f for f in FACES if barcode_scale(*face_size_mm(f, size)) is not None]
-        w = np.array([FACE_WEIGHTS[f] for f in faces])
-        barcode = "none" if rng.random() < 0.08 else str(rng.choice(faces, p=w / w.sum()))
+        if fixed_product_face:
+            barcode = "none" if rng.random() < 0.08 else product_barcode_face(product, cfg)
+        else:
+            faces = [f for f in FACES if barcode_scale(*face_size_mm(f, size)) is not None]
+            w = np.array([FACE_WEIGHTS[f] for f in faces])
+            barcode = "none" if rng.random() < 0.08 else str(rng.choice(faces, p=w / w.sum()))
         entry = {"type": kind, "product": product, "barcode": barcode}
         if product in known and barcode != "none" and rng.random() < 0.2:
             entry["damage"] = str(rng.choice(DAMAGES))
@@ -401,12 +433,14 @@ def trials_dir(perception: str = "gt", density: str | None = None, condition: st
     return OUT if perception == "gt" else HERE / "out" / f"trials_{perception}"
 
 
-def write_config(seed: int, root: Path, density: str | None = None) -> Path:
+def write_config(seed: int, root: Path, density: str | None = None, *, fixed_product_face: bool = False) -> Path:
     cfg = load_config("workcell_line.yaml")
-    pile = make_pile(seed, cfg, density=density)
+    pile = make_pile(seed, cfg, density=density, fixed_product_face=fixed_product_face)
     path = root / f"workcell_trial_{seed:02d}.yaml"
     body = dict(cfg, pile=pile)  # 기반 YAML이 바뀌어도 실행 조건을 재현할 수 있게 전부 보관
     tag = f"seed {seed}" if density is None else f"seed {seed}, 밀집도 {density}"
+    if fixed_product_face:
+        tag += ", 상품별 고정 바코드 면"
     with path.open("x", encoding="utf-8") as stream:
         stream.write(f"# trials.py가 만든 무작위 더미 ({tag})\n")
         yaml.safe_dump(body, stream, allow_unicode=True, sort_keys=False)
@@ -431,7 +465,7 @@ def out_dir(seed: int, perception: str = "gt", density: str | None = None, condi
 
 def run(seeds: list[int], jobs: int, perception: str = "gt", weights: str = "",
         density: str | None = None, condition: str | None = None, stage1_only: bool = False,
-        flow_args: list[str] | tuple = (), tag: str = "") -> Path:
+        flow_args: list[str] | tuple = (), tag: str = "", *, fixed_product_face: bool = False) -> Path:
     """flow_args: flow_line.py에 그대로 넘길 옵션 (예: --push-lookahead 1). tag: 실험 폴더 이름 앞에 붙여 변형끼리 구분한다."""
     batch.check_seeds(seeds)
     if jobs < 1:
@@ -447,9 +481,11 @@ def run(seeds: list[int], jobs: int, perception: str = "gt", weights: str = "",
         weights = str(Path(weights).resolve(strict=True))
     root = batch.new_folder(trials_dir(perception, density, eff_cond) / "runs", f"{mode}_{tag}" if tag else mode)
     print(f"[실험 폴더] {root}", flush=True)
-    files = {str(seed): batch.digest(write_config(seed, root, density)) for seed in seeds}
+    files = {str(seed): batch.digest(write_config(seed, root, density, fixed_product_face=fixed_product_face)) for seed in seeds}
     manifest = dict(seeds=seeds, perception=perception, density=density, condition=eff_cond,
                     stage1_only=stage1_only, flow_args=list(flow_args), tag=tag, configs=files, weights_sha256=batch.digest(Path(weights)) if weights else None)
+    if fixed_product_face:
+        manifest["fixed_product_face"] = True
     (root / "batch.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
     queue = list(seeds)
     running: dict[int, tuple[subprocess.Popen, float]] = {}
@@ -1090,6 +1126,8 @@ def main() -> None:
     ap.add_argument("--tag", default="", help="실험 폴더 이름에 붙일 변형 이름 (run)")
     ap.add_argument("--stage1-only", action="store_true",
                     help="Stage 1이 끝나면 판정 단계로 가지 않고 종료")
+    ap.add_argument("--fixed-product-face", action="store_true",
+                    help="같은 상품이면 모든 상자·seed에서 바코드 면을 하나로 고정 (기본: 상자마다 무작위)")
     a = ap.parse_args()
     if a.what == "selftest-density":
         selftest_density()
@@ -1107,13 +1145,13 @@ def main() -> None:
         folder = batch.new_folder(trials_dir(a.perception, a.density, eff_cond) / "inputs", "make")
         print(f"[설정 폴더] {folder}")
         for seed in seeds:
-            path = write_config(seed, folder, a.density)
+            path = write_config(seed, folder, a.density, fixed_product_face=a.fixed_product_face)
             pile = yaml.safe_load(path.read_text(encoding="utf-8"))["pile"]
             print(path.name, [f"{e['type']}/p{e['product']}/{e['barcode']}" + (f"/{e['damage']}@{e['damage_face']}" if e.get("damage") else "")
                               + f"/L{e['layer']}" for e in pile])
     elif a.what == "run":
         folder = run(seeds, a.jobs, a.perception, a.weights, density=a.density, condition=eff_cond, stage1_only=a.stage1_only,
-                     flow_args=a.flow_arg, tag=a.tag)
+                     flow_args=a.flow_arg, tag=a.tag, fixed_product_face=a.fixed_product_face)
         if not report_batch(folder):
             raise SystemExit(1)
     elif not report(seeds, a.perception, density=a.density, condition=eff_cond, stage1_only=a.stage1_only):
