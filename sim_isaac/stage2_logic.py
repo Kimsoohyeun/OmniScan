@@ -35,6 +35,7 @@ from sim_isaac.vision.extractors import is_monochrome, normalize_camera_mode  # 
 from sim_isaac.vision.unknown import UNAVAILABLE_MONOCHROME, AppearanceMatcher, calibrate  # noqa: E402
 
 SIDE_VIEWS = ("far", "near", "plus_x", "minus_x")
+_INSPECT_SKIP_RESULTS = ("집게가 닿아 가려짐", "그리퍼 쪽이라 보여 줄 수 없음", "보여 줄 자세 없음", "떨어뜨림")
 
 
 @dataclass(frozen=True)
@@ -479,26 +480,27 @@ def run_find_barcode(
                         if got:
                             far_code = got
                             known, known_face = got, far0
-                if far_code is None and hasattr(ops, "inspect_hint_face"):
-                    ins_code, ins_feat, ins_shown, ins_dropped = ops.inspect_hint_face(name, target)
+                if far_code is None and hasattr(ops, "show_at_inspect"):
+                    ins_code, ins_face, ins_shown, ins_dropped = ops.show_at_inspect(name)
                     shown.extend(ins_shown)
                     if ins_dropped:
                         return None, feature, shown, False
-                    photographed = (ins_code is not None) or any(
-                        s.get("face") == target and s.get("result") == "못 읽음" for s in ins_shown
-                    )
-                    if photographed:
-                        seen[target] = ins_code
+                    for item in ins_shown:
+                        face_i = item.get("face")
+                        res_i = item.get("result")
+                        if face_i in FACES and res_i not in _INSPECT_SKIP_RESULTS:
+                            seen[str(face_i)] = None if res_i == "못 읽음" else str(res_i)
                     if ins_code is not None:
-                        ops.inc_stat("end_reads")
+                        read_face = ins_face if ins_face in FACES else barcode_read_face(ins_shown, ins_code)
+                        if read_face is not None and read_face not in rollable0:
+                            ops.inc_stat("end_reads")
+                        label = f"{FACE_KO[read_face]}({read_face})" if read_face in FACE_KO else str(read_face)
                         ops.log_stage2(
                             name,
-                            f"{name}: 취급 카드 힌트로 검사 카메라에서 {FACE_KO[target]}({target}) 바코드 {ins_code}를 읽음 (정답 자세 사용)",
-                            face=target,
+                            f"{name}: 취급 카드 힌트로 검사 카메라에서 {label} 바코드 {ins_code}를 읽음 (정답 자세 사용)",
+                            face=read_face,
                             pose_source="정답 자세 사용",
                         )
-                        if ins_feat is not None:
-                            feature = ins_feat
                         return ins_code, feature, shown, False
 
     for _ in range(9):

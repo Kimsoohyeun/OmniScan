@@ -428,6 +428,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         self._box_rolls: list[tuple[str, float, bool]] = []
         self._box_top_feature: np.ndarray | None = None
         self._stage2_dropped = False
+        self._inspect_attempted: set[str] = set()
         if self.handling_cards_enabled:
             raw_cards_path = stage2_cfg.get("handling_cards_path")
             if raw_cards_path:
@@ -1452,6 +1453,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             return (None, None, [], False, None) if keep_held else (None, None, [], False)
         b = self.cell.box(name)
         seen = {f for f, _, _, _ in self.seen_flats[1]} if self.seen_flats and self.seen_flats[0] == name else set()
+        seen |= self._inspect_attempted
         bot = face_toward(b, (0, 0, -1))
         ends = [f for f in FACES if f not in rollable_faces(b)]
         unseen = [f for f in (bot, *ends) if f not in seen]
@@ -1506,6 +1508,10 @@ class LineFlow(Stage1Planning, flow.Flow):
         if lost:
             self.dropped(name, "검사 카메라에 면 보여 주기")
             return (None, None, shown, True, None) if keep_held else (None, None, shown, True)
+        for item in shown:
+            face_i = item.get("face")
+            if face_i in FACES and item.get("result") != "떨어뜨림":
+                self._inspect_attempted.add(str(face_i))
         if not keep_held:
             self._place_held_at_scan(name, box_in_grip, yaw0, turns)
         dt = (self.cell.ticks - t0) / 60
@@ -2534,49 +2540,6 @@ class LineFlow(Stage1Planning, flow.Flow):
             return None, rgb, None
         return self.features(rgb, inside), rgb, inside
 
-    def _inspect_hint_face(self, name: str, face: str) -> tuple[str | None, np.ndarray | None, list[dict], bool]:
-        """취급 카드 끝면 힌트: 예상 끝면을 검사 카메라에 먼저 보여 준 뒤 스캔 지점에 돌려놓는다."""
-        if "inspect" not in self.cfg["cameras"]:
-            return None, None, [], False
-        b = self.cell.box(name)
-        t0 = self.cell.ticks
-        arm = self.cell.arms["arm2"]
-        yaw0 = b.yaw
-        turns = tuple(k * math.pi / 2 for k in range(4)) if b.dims[0] - b.dims[1] < 1 else (0.0, math.pi)
-        tcp = self.grip_offset(b.dims[1])
-        options = [g for g in self.reachable("arm2", b, self.cell.pile())
-                   if any(arm.kin.solve_down([*self.scan_xy, self.z0 + self.held_dims(name)[1] + 1], g.finger_yaw + t, tcp) is not None
-                          for t in turns)]
-        box_in_grip = self.grasp_box(arm, name, options, record=False)
-        if box_in_grip is None:
-            log("검사 카메라", f"취급 카드 힌트: Arm 2가 {name}을 집지 못해 끝면 {face} 먼저 보기를 건너뛴다", box=name, face=face)
-            return None, None, [], False
-        prev_flats = len(self.seen_flats[1]) if self.seen_flats and self.seen_flats[0] == name else 0
-        code, shown, lost, box_in_grip = self.show_faces(name, box_in_grip, only_faces=[face], stop_on_code=True)
-        if lost:
-            self._stage2_dropped = True
-            self.dropped(name, "취급 카드 끝면 힌트 검사 카메라")
-            return None, None, shown, True
-        feat = None
-        if self.seen_flats and self.seen_flats[0] == name and len(self.seen_flats[1]) > prev_flats:
-            for idx in range(len(self.seen_flats[1]) - 1, prev_flats - 1, -1):
-                f, v, fl, _ = self.seen_flats[1][idx]
-                if f == face and v == "inspect":
-                    if code is not None:
-                        self.seen_flats[1][idx] = (f, v, fl, True)
-                    ins_mode = normalize_camera_mode(self.cfg["cameras"]["inspect"].get("color_mode", "color"))
-                    if self.features is not None and not is_monochrome(fl, camera_mode=ins_mode):
-                        feat = self.features(fl, np.ones(fl.shape[:2], bool))
-                    break
-        self._place_held_at_scan(name, box_in_grip, yaw0, turns, phase="취급 카드 끝면 힌트")
-        dt = (self.cell.ticks - t0) / 60
-        self.stats["inspect_boxes"] += 1
-        self.stats["inspect_s"] = round(self.stats["inspect_s"] + dt, 1)
-        log("검사 카메라", f"{name}: 취급 카드 힌트로 끝면 [{face}]을 먼저 보이고 스캔 지점에 놓음 ({dt:.1f}초, "
-                        f"{'바코드 ' + code if code else '바코드 없음'}, 정답 자세 사용)",
-            box=name, faces=[face], code=code, pose_source="정답 자세 사용", inspect_s=round(dt, 1))
-        return code, feat, shown, False
-
     def find_barcode(self, name: str, *, handling_plan=None) -> tuple[str | None, np.ndarray | None, list[dict]]:
         """손목 카메라로 윗면을 보고, 못 읽으면 다른 면을 보고, 바코드 면이 위로 올 때까지 굴린다. 반환: (바코드, 윗면 외관 특징, 본 면 목록)
 
@@ -2587,6 +2550,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         class _FindBarcodeOps:
             def reset_seen_flats(inner, n: str) -> None:
                 self.seen_flats = (n, [])
+                self._inspect_attempted = set()
 
             def box(inner, n: str) -> Box:
                 return self.cell.box(n)
@@ -2614,8 +2578,11 @@ class LineFlow(Stage1Planning, flow.Flow):
             def wrist_read(inner, n: str, which: str):
                 return self.wrist_read(n, which)
 
-            def inspect_hint_face(inner, n: str, face: str):
-                return self._inspect_hint_face(n, face)
+            def show_at_inspect(inner, n: str):
+                ins_code, ins_face, ins_shown, ins_dropped = self.show_at_inspect(n)
+                if ins_dropped:
+                    self._stage2_dropped = True
+                return ins_code, ins_face, ins_shown, ins_dropped
 
             def inc_stat(inner, key: str) -> None:
                 self.stats[key] += 1
@@ -2876,6 +2843,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         self._box_rolls = []
         self._box_top_feature = None
         self._stage2_dropped = False
+        self._inspect_attempted = set()
         m = self.cell.meta[name]
         handling_plan = None
         if self.handling_cards_enabled and self.top_guesser is not None:
@@ -2918,9 +2886,11 @@ class LineFlow(Stage1Planning, flow.Flow):
                 pid = self.db[code]
                 pre_damage, _, _ = self.check_flats_damage(name, pid, seen_now, save_imgs=False)
                 has_ins_refs = any(k[0] == pid and k[1] == "inspect" for k in self.ref_flats)
+                has_ins_flat = any(v == "inspect" for _, v, _, _ in seen_now)
                 if appearance[1] is None:
                     # 흑백 손목으로 아직 컬러 외관이 없으면 파손이 확정되지 않은 한 검사 카메라 컬러 촬영을 시도한다.
-                    need_inspect = (not (pre_damage > MIN_AREA)) and ("inspect" in self.cfg["cameras"])
+                    # 끝면 힌트로 이미 검사 카메라 촬영을 마쳤고 검사 등록 사진도 없으면 다시 집지 않는다.
+                    need_inspect = (not (pre_damage > MIN_AREA)) and ("inspect" in self.cfg["cameras"]) and (has_ins_refs or not has_ins_flat)
                 else:
                     pre_verdict = judge(code, self.db, appearance, MATCH_THRESHOLD, pre_damage > MIN_AREA)
                     need_inspect = pre_verdict["result"] == "normal" and has_ins_refs

@@ -41,6 +41,7 @@ from stage2_logic import (  # noqa: E402
     resolve_color_appearance,
     rollable_faces,
     run_find_barcode,
+    run_one_grip_flow,
     update_handling_cards,
 )
 from surface_check import MIN_AREA, damage_score  # noqa: E402
@@ -86,7 +87,9 @@ class FakeHandlingStage2Ops:
         self.scan_calls = 0
         self.wrist_side_calls = 0
         self.inspect_far_calls = 0
-        self.inspect_hint_calls: list[str] = []
+        self.inspect_calls = 0
+        self.inspect_boxes = 0
+        self.inspect_s = 0.0
         self.turn_around_calls = 0
         self.turn_quarter_calls = 0
         self.roll_calls = 0
@@ -94,9 +97,12 @@ class FakeHandlingStage2Ops:
         self.stats = {"end_reads": 0, "unrollable": 0}
         self.logs: list[str] = []
         self.dropped = False
+        self.dropped_calls = 0
+        self.seen_flats: set[str] = set()
         self.seen_by_inspect: set[str] = set()
 
     def reset_seen_flats(self, name: str) -> None:
+        self.seen_flats = set()
         self.events.append(("reset_seen_flats", name))
 
     def box(self, name: str) -> Box:
@@ -114,6 +120,7 @@ class FakeHandlingStage2Ops:
     def scan(self, name: str):
         self.scan_calls += 1
         up = face_toward(self._box, (0, 0, 1))
+        self.seen_flats.add(up)
         self.events.append(("scan", name, up))
         got = self.code if up == self.barcode_face else None
         feat = None if self.mono_wrist else np.array([1.0, 0.0, 0.0], dtype=np.float32)
@@ -124,6 +131,7 @@ class FakeHandlingStage2Ops:
 
     def inspect_far(self, name: str, code: str) -> None:
         self.inspect_far_calls += 1
+        self.seen_flats.add(face_toward(self._box, (0, -1, 0)))
         self.events.append(("inspect_far", name, code))
 
     def is_tracked(self, name: str) -> bool:
@@ -137,20 +145,42 @@ class FakeHandlingStage2Ops:
         if which not in self.wrist_can_see:
             return None, None, face
         self.wrist_side_calls += 1
+        self.seen_flats.add(face)
         self.events.append(("wrist_read", name, which, face))
         got = self.code if face == self.barcode_face else None
         return got, np.zeros((16, 16, 3), dtype=np.uint8), face
 
-    def inspect_hint_face(self, name: str, face: str):
-        self.inspect_hint_calls.append(face)
-        self.events.append(("inspect_hint_face", name, face))
+    def show_at_inspect(self, name: str, *, known_code=None, appearance=None, keep_held: bool = False):
+        b = self._box
+        bot = face_toward(b, (0, 0, -1))
+        ends = [f for f in ("top", "bottom", "front", "back", "side", "side2") if f not in rollable_faces(b)]
+        unseen = [f for f in (bot, *ends) if f not in self.seen_flats]
+        if not unseen:
+            return (None, None, [], False, None) if keep_held else (None, None, [], False)
+        self.inspect_calls += 1
+        self.events.append(("show_at_inspect", name, tuple(unseen), keep_held))
         if self.inspect_drops:
             self.dropped = True
-            return None, None, [{"face": face, "result": "떨어뜨림"}], True
-        self.seen_by_inspect.add(face)
-        got = self.code if face == self.barcode_face else None
-        feat = np.array([1.0, 0.0, 0.0], dtype=np.float32)
-        return got, feat, [{"face": face, "result": got or "못 읽음", "view": "inspect_hint"}], False
+            self.dropped_calls += 1
+            shown = [{"face": unseen[0], "result": "떨어뜨림"}]
+            return (None, None, shown, True, None) if keep_held else (None, None, shown, True)
+        self.inspect_boxes += 1
+        self.inspect_s += 27.0
+        found_code = None
+        found_face = None
+        shown = []
+        for f in unseen:
+            self.seen_flats.add(f)
+            self.seen_by_inspect.add(f)
+            got = self.code if f == self.barcode_face else None
+            if got is not None and found_code is None:
+                found_code = got
+                found_face = f
+            shown.append({"face": f, "result": got or "못 읽음", "view": "inspect"})
+        held = (np.eye(4), 0.0, (0.0, math.pi)) if keep_held else None
+        if keep_held:
+            return found_code, found_face, shown, False, held
+        return found_code, found_face, shown, False
 
     def inc_stat(self, key: str) -> None:
         self.stats[key] = self.stats.get(key, 0) + 1
@@ -250,11 +280,22 @@ class TestHandlingCardStage2Flow(unittest.TestCase):
                     self.assertEqual(ops.scan_calls, 2)  # 처음 윗면 + 두 번 굴린 뒤 bottom
                 else:  # front, back
                     self.assertFalse(on_top)
-                    self.assertEqual(ops.inspect_hint_calls, [face])
+                    self.assertEqual(ops.inspect_calls, 1)
+                    self.assertEqual(ops.inspect_boxes, 1)
+                    self.assertEqual(ops.seen_by_inspect, {"bottom", "front", "back"})
                     self.assertEqual(ops.roll_calls, 0)
                     self.assertEqual(ops.wrist_side_calls, 1)  # 집기 전 먼 옆면 확인
                     self.assertEqual(ops.scan_calls, 1)  # 처음 윗면
                     self.assertEqual(ops.stats["end_reads"], 1)
+                    # 판정 단계에서 show_at_inspect를 다시 불러도 못 본 면이 없어 상자를 다시 집지 않는다
+                    ic2, if2, sh2, drop2 = ops.show_at_inspect("pile0", known_code=code)
+                    self.assertIsNone(ic2)
+                    self.assertIsNone(if2)
+                    self.assertEqual(sh2, [])
+                    self.assertFalse(drop2)
+                    self.assertEqual(ops.inspect_calls, 1)
+                    self.assertEqual(ops.inspect_boxes, 1)
+                    self.assertEqual(ops.inspect_s, 27.0)
 
     def test_hint_early_read_on_initial_top_or_far_abandons_hint(self) -> None:
         # 힌트가 바닥/끝면이어도 처음 윗면에서 바코드를 읽으면 굴림·집기 없이 즉시 끝낸다
@@ -268,7 +309,7 @@ class TestHandlingCardStage2Flow(unittest.TestCase):
                 self.assertEqual(ops.scan_calls, 1)
                 self.assertEqual(ops.roll_calls, 0)
                 self.assertEqual(ops.wrist_side_calls, 0)
-                self.assertEqual(ops.inspect_hint_calls, [])
+                self.assertEqual(ops.inspect_calls, 0)
                 self.assertEqual(barcode_read_face(shown, code), "top")
                 self.assertIn(("record_first_pass", "pile0", ops.code), ops.events)
 
@@ -282,7 +323,7 @@ class TestHandlingCardStage2Flow(unittest.TestCase):
                 self.assertTrue(on_top)
                 self.assertEqual(ops.roll_calls, 1)
                 self.assertEqual(ops.turn_around_calls, 0)
-                self.assertEqual(ops.inspect_hint_calls, [])
+                self.assertEqual(ops.inspect_calls, 0)
                 self.assertEqual(barcode_read_face(shown, code), "side2")
 
     def test_all_six_faces_wrong_hint_always_finds_barcode_and_never_misses(self) -> None:
@@ -304,16 +345,27 @@ class TestHandlingCardStage2Flow(unittest.TestCase):
                         self.assertIn(wrong_hint, seen_faces)
                     if actual in ("top", "bottom", "side", "side2"):
                         self.assertEqual(code, ops.code)
-                        self.assertTrue(on_top)
+                        if actual == "bottom" and wrong_hint in ("front", "back"):
+                            # 끝면 힌트의 show_at_inspect가 바닥면까지 한 번에 보여 바코드를 읽는다
+                            self.assertFalse(on_top)
+                            self.assertEqual(ops.inspect_calls, 1)
+                            self.assertEqual(ops.stats["end_reads"], 0)
+                        else:
+                            self.assertTrue(on_top)
                         self.assertEqual(barcode_read_face(shown, code), actual)
                     else:
-                        # 끝면은 show_at_inspect에서 나머지 못 본 끝면을 보여 주며 찾아야 한다
-                        self.assertIsNone(code)
-                        final_code = ops.remaining_inspect_find(seen_faces)
-                        self.assertEqual(final_code, ops.code)
-                        # 이미 본 오답 끝면은 다시 보지 않는다
                         if wrong_hint in ("front", "back"):
-                            self.assertIn(wrong_hint, ops.seen_by_inspect)
+                            # 다른 끝면 힌트의 show_at_inspect가 반대쪽 끝면까지 한 번에 보여 바코드를 읽는다
+                            self.assertEqual(code, ops.code)
+                            self.assertFalse(on_top)
+                            self.assertEqual(ops.inspect_calls, 1)
+                            self.assertEqual(ops.stats["end_reads"], 1)
+                            self.assertEqual(barcode_read_face(shown, code), actual)
+                        else:
+                            # 끝면은 show_at_inspect에서 나머지 못 본 끝면을 보여 주며 찾아야 한다
+                            self.assertIsNone(code)
+                            final_code = ops.remaining_inspect_find(seen_faces)
+                            self.assertEqual(final_code, ops.code)
 
     def test_no_card_and_conflicting_card_use_no_hint(self) -> None:
         pose = BoxPose.from_rot(np.eye(3))
@@ -434,12 +486,109 @@ class TestHandlingCardStage2Flow(unittest.TestCase):
         plan = self._plan_for("front", ops.box("pile0"))
         code, _, shown, on_top = run_find_barcode(ops, "pile0", handling_plan=plan)
         self.assertTrue(ops.dropped)
+        self.assertEqual(ops.dropped_calls, 1)
+        self.assertEqual(ops.inspect_boxes, 0)
+        self.assertEqual(ops.inspect_s, 0.0)
         self.assertIsNone(code)
         self.assertFalse(on_top)
         self.assertEqual(ops.scan_calls, 1)
         self.assertEqual(ops.wrist_side_calls, 1)
         self.assertEqual(ops.roll_calls, 0)
         self.assertEqual(shown[-1]["result"], "떨어뜨림")
+
+    def test_end_face_hint_with_one_grip_never_double_picks_or_double_counts(self) -> None:
+        # 끝면 힌트로 show_at_inspect가 바닥·두 끝면을 한 번에 보인 뒤,
+        # 판정 단계의 one_grip 흐름은 못 본 면이 없어 다시 집지 않고 unheld 경로로 마무리해야 한다.
+        for actual, hint in (("front", "front"), ("side", "front")):
+            with self.subTest(actual=actual, hint=hint):
+                ops = FakeHandlingStage2Ops(barcode_face=actual)
+                plan = self._plan_for(hint, ops.box("pile0"))
+                code, feat, shown, on_top = run_find_barcode(ops, "pile0", handling_plan=plan)
+                self.assertEqual(code, ops.code)
+                self.assertEqual(ops.inspect_calls, 1)
+                self.assertEqual(ops.inspect_boxes, 1)
+                self.assertEqual(ops.inspect_s, 27.0)
+
+                calls: list[tuple] = []
+                db = {ops.code: 0}
+
+                class _OneGripAdapter:
+                    def show_at_inspect(self, n, **kw):
+                        return ops.show_at_inspect(n, **kw)
+
+                    def clear_seen_flats(self):
+                        calls.append(("clear_seen_flats",))
+
+                    def record_inspect_barcode(self, n, ic, iface):
+                        calls.append(("record_inspect_barcode", n, ic, iface))
+                        return True
+
+                    def check_held_dropped(self, n, bg, phase):
+                        calls.append(("check_held_dropped",))
+                        return False
+
+                    def dropped(self, n, phase):
+                        calls.append(("dropped", n, phase))
+
+                    def evaluate_and_record(self, n, c, app, sh, nt):
+                        verdict = judge(c, db, app, 0.7, damaged=False)
+                        calls.append(("evaluate_and_record", n, verdict["result"]))
+                        return verdict, feat, []
+
+                    def park_arm2(self):
+                        calls.append(("park_arm2",))
+
+                    def finish_unheld(self, n, verdict, f, flats):
+                        calls.append(("finish_unheld", n, verdict["result"]))
+
+                    def is_table_busy(self):
+                        return False
+
+                    def place_held_to_turntable(self, *a):
+                        calls.append(("place_held_to_turntable",))
+
+                    def place_held_to_tray(self, *a):
+                        calls.append(("place_held_to_tray",))
+
+                    def place_held_to_exit(self, *a):
+                        calls.append(("place_held_to_exit",))
+
+                    def place_held_to_scan(self, *a):
+                        calls.append(("place_held_to_scan",))
+
+                    def finish_normal_on_belt(self, n):
+                        calls.append(("finish_normal_on_belt", n))
+
+                    def stage3(self, *a):
+                        calls.append(("stage3",))
+
+                res = run_one_grip_flow(
+                    _OneGripAdapter(),
+                    "pile0",
+                    code=code,
+                    appearance=(0, 0.95),
+                    shown=shown,
+                    note="",
+                    code_on_top=on_top,
+                    dims=ops.box("pile0").dims,
+                    turntable_gap=69.0,
+                    reinducted=False,
+                    can_place_exit_fn=lambda *_: True,
+                )
+                self.assertFalse(res["dropped"])
+                self.assertIsNone(res["plan"])
+                self.assertEqual(res["verdict"]["result"], "normal")
+                self.assertEqual(ops.inspect_calls, 1)
+                self.assertEqual(ops.inspect_boxes, 1)
+                self.assertEqual(ops.inspect_s, 27.0)
+                self.assertIn(("finish_unheld", "pile0", "normal"), calls)
+                self.assertNotIn(("place_held_to_exit",), calls)
+                self.assertNotIn(("place_held_to_scan",), calls)
+
+    def test_inspect_hint_face_removed_from_flow_line(self) -> None:
+        source = (SIM_DIR / "flow_line.py").read_text(encoding="utf-8")
+        self.assertNotIn("_inspect_hint_face", source)
+        self.assertNotIn("def inspect_hint_face", source)
 
     def test_long_box_and_unrollable_flat_box_with_hints(self) -> None:
         # 긴 상자(150x40x40): 힌트 적중/오답 모두 정상 동작
