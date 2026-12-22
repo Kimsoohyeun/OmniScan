@@ -33,7 +33,9 @@
 | [cell_layout_top.png](cell_layout_top.png) | 위에서 본 셀 배치 개념도: Arm 1·Arm 2, 턴테이블, 격리 트레이 세 개, 12° 뒤집기 받침, 카메라 다섯 대의 자리와 보는 방향 (시뮬레이션 구성, 비율 무시) | 설명 페이지 SVG를 PNG로 렌더 ([셀 구조](../docs/셀_구조.md)) | 이 PR | 2026-12-21 | 207KB |
 | [backbone_dinov2_compare.png](backbone_dinov2_compare.png) | 저장 Stage 3 시뮬레이션의 외관 백본 4종 유사도 분포·마진·CPU 지연 비교 | `vision.compare_backbones`, seed 42, 평가 18 trial·216장 | 이 PR | 2026-12-21 | 176KB |
 | [stage3_gdino_sam2_audit.png](stage3_gdino_sam2_audit.png) | Stage 3 시뮬레이션 780장의 차이 마스크 독립 검산 분포와 대표 오버레이 4장 | `vision.label_audit`, 저장 65 trial | 이 PR | 2026-12-21 | 466 kB |
-| [real_workcell_stl_overview.png](real_workcell_stl_overview.png) | 실측 기반 파라메트릭 외주 부품 3D 등각 모음 | cad/generate.py | 이 변경 | 2026-12-21 | 1.5 MB 이하 |
+| [real_workcell_stl_overview.png](real_workcell_stl_overview.png) | 실측 기반 외주 부품 44종 등각 모음 | cad/generate.py | 이 변경 | 2026-12-22 | 69 KB |
+| [guide_mount.png](guide_mount.png) | 18번 가이드 설치 단면과 등각도, 벨트 위 +8 mm와 테이프 홈 | cad/assembly.py 명목 조립 | 이 변경 | 2026-12-22 | 121 KB |
 | [turntable_plate_color.png](turntable_plate_color.png) | 턴테이블 상판 색 합성에 따른 회색 상품 자동 라벨 비교. 48장 중 실패는 검정 48장, 흰색 36장, 민트 0장 | 저장 Stage 3 시뮬레이션 사진과 SAM 2 마스크 | 이 변경 | 2026-12-22 | 1.5 MB 이하 |
 | [sam2_primary_label.png](sam2_primary_label.png) | 저장한 시뮬레이션 사진에서 회색 면 누락과 그림자 혼입을 SAM 2 라벨과 비교. 회색 상품 084의 한 세션 등록 사례에서 독립 평가 19/36 → 36/36 | `vision.primary_labels`, 65세션·780장 | 이 변경 | 337 kB |
 | [unknown_reject.png](unknown_reject.png) | 턴테이블 시뮬레이션 사진의 최근접 점수 분포와 등록 1~9종별 최악 미등록 수용률 | `vision.eval_unknown`, 분할 42–44, 10종·65세션, 크기 필터 끔 | 이 변경 | 2026-12-22 | 160 KiB |
+| [stage2_flow_change.png](stage2_flow_change.png) | Stage 2 동작 순서 비교(기존 방식 vs one-grip + prescan)와 기존 시뮬레이션 판정 359회 기록 기반 추정 절감량 | `stage2_logic.py`, `prescan.py`, 기존 `flow_trial_*` 62 trial 원자료 | 이 변경 | 2026-12-22 | 462 KB |
