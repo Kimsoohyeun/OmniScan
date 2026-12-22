@@ -1,0 +1,80 @@
+# Stage 2 단축 시험용 겹침 설정 (base: workcell_line.yaml).
+#
+# - stage2.one_grip: 검사 카메라에 면을 보인 뒤 스캔 지점에 내려놓지 않고 든 채로 최종 판정해
+#   턴테이블/트레이/하류 배출 자리로 바로 옮긴다 (기본 workcell_line.yaml에서는 꺼짐).
+# - stage2.prescan: Arm 2가 움직이기 전에 고정 카메라(prescan)와 45도 거울 대칭 가상 카메라(prescan_mirror)로
+#   윗면과 Arm 2 쪽 가까운 옆면(+y) 바코드를 먼저 읽는다. 거울 가상 카메라 영상은 실물 거울처럼 좌우를 뒤집어 저장한 뒤
+#   prescan.py의 같은 좌우 뒤집기 경로로 판독한다.
+#
+# 실물 3MP 1/2.5" 12mm 협각 카메라(2048x1536, 수평 화각 27.0도, 벨트 위 460mm) + 45도 거울 배치 계산 결과:
+#   - 물리 거울 자리: 중심 (125, 96, +16)mm, 45도 평면 z - y = -80 (y 77~115mm, z -3~35mm, 폭 150mm)
+#     * 벨트 +y 가장자리(75mm) 바깥 2mm, 150mm 긴 상자 90도 회전(±75mm) 여유 2mm
+#     * Arm 2 받침 앞면(y=118.8mm) 여유 3.8mm, Arm 2 전 자세 최소 간섭 여유 15.2mm (충돌 0건)
+#     * 상부 카메라(z_rel=460, z=520mm)는 Arm 2 최대 높이(364.4mm)보다 155.6mm 위
+#   - 해상도·시야 (7종 박스 전체 통과, 기준 >= 2.0 px/bar):
+#     * 윗면: 표준 3.22~3.33 px/bar, tiny 80% 2.57 px/bar, 7종 전부 시야 안
+#     * 거울(+y): 표준 2.67~2.70 px/bar (비스듬한 각 5.2~6.0도), tiny 80% 2.14 px/bar, 7종 전부 거울·시야 안
+#   - 시뮬레이션 대칭 가상 카메라(prescan_mirror): 거울 평면 대칭 eye=[125, 540, -35], target=[125, 100, -35].
+#     거울 뒤쪽 Arm 2 받침(y>=118.8)과 대기 팔이 가상 광선을 가리지 않도록 clip_near=0.425m(y=115mm 앞부터 렌더)를 둔다.
+#
+# 주의: config.load_config는 최상위 키 단위로 덮어쓰므로 cameras는 workcell_line.yaml의 기존 5대를 함께 적는다.
+
+base: workcell_line.yaml
+
+stage2:
+  one_grip: true
+  prescan: true
+  prescan_min_px_per_bar: 2.0
+  prescan_camera: prescan
+  prescan_mirror_camera: prescan_mirror
+  prescan_mirror_flip_x: true
+
+cameras:
+  top:
+    eye: [0, 60, 600]
+    target: [0, 60, 0]
+    up: [0, 1, 0]
+    hfov: 60
+    resolution: [640, 480]
+    mount_xy: [-50, -300]
+  wrist:
+    mount: arm2
+    eye: [2.5, 73.4, 6.6]
+    target: [2.5, 9.8, -129.3]
+    up: [0, 0, 1]
+    hfov: 66
+    resolution: [2592, 1944]
+  table:
+    eye: [0, 320, 250]
+    target: [0, 170, 20]
+    hfov: 45
+    resolution: [2592, 1944]
+    mount_xy: [0, 360]
+  assist:
+    eye: [-125, -291, 284]
+    target: [-125, 0, 40]
+    hfov: 70
+    resolution: [1920, 1080]
+    mount_xy: [-125, -330]
+  inspect:
+    eye: [280, 30, -45]
+    target: [280, 30, 100]
+    up: [0, 1, 0]
+    hfov: 66
+    resolution: [2592, 1944]
+    plate_size: [70, 70, 3]
+    plate_z: -10
+  prescan:                  # 보유 3MP 1/2.5" 12mm 협각 고정 카메라 (벨트 위 460mm, 정지 촬영)
+    eye: [125, 45, 460]
+    target: [125, 45, 20]
+    up: [0, 1, 0]
+    hfov: 27.0
+    resolution: [2048, 1536]
+    mount_xy: [125, -300]
+  prescan_mirror:           # 45도 거울(y=77~115, z_rel=-3~35)에 대칭인 가상 카메라 (영상은 좌우 뒤집어 저장)
+    eye: [125, 540, -35]
+    target: [125, 100, -35]
+    up: [0, 0, 1]
+    hfov: 27.0
+    resolution: [2048, 1536]
+    clip_near: 0.425        # 거울 뒤쪽(y>=115) Arm 2 받침·팔 클리핑
