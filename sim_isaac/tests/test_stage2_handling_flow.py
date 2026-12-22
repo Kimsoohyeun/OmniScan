@@ -225,6 +225,7 @@ class TestHandlingCardStage2Flow(unittest.TestCase):
                 self.assertEqual(barcode_read_face(shown, code), face)
                 self.assertTrue(any("정답 자세 사용" in msg for msg in ops.logs))
 
+                self.assertTrue(any(ev[0] == "record_first_pass" for ev in ops.events))
                 if face == "top":
                     self.assertTrue(on_top)
                     self.assertEqual(ops.scan_calls, 1)
@@ -235,25 +236,54 @@ class TestHandlingCardStage2Flow(unittest.TestCase):
                     self.assertEqual(ops.roll_calls, 1)
                     self.assertEqual(ops.turn_around_calls, 0)
                     self.assertEqual(ops.wrist_side_calls, 0)
-                    self.assertEqual(ops.scan_calls, 1)
+                    self.assertEqual(ops.scan_calls, 2)  # 처음 윗면 + 굴린 뒤 side2
                 elif face == "side":  # near
                     self.assertTrue(on_top)
                     self.assertEqual(ops.turn_around_calls, 1)
                     self.assertEqual(ops.roll_calls, 1)
                     self.assertEqual(ops.wrist_side_calls, 0)
-                    self.assertEqual(ops.scan_calls, 1)
+                    self.assertEqual(ops.scan_calls, 2)  # 처음 윗면 + 굴린 뒤 side
                 elif face == "bottom":
                     self.assertTrue(on_top)
-                    self.assertEqual(ops.wrist_side_calls, 0)
+                    self.assertEqual(ops.wrist_side_calls, 1)  # 굴리기 전 먼 옆면 확인
                     self.assertEqual(ops.roll_calls, 2)
-                    self.assertEqual(ops.scan_calls, 1)
+                    self.assertEqual(ops.scan_calls, 2)  # 처음 윗면 + 두 번 굴린 뒤 bottom
                 else:  # front, back
                     self.assertFalse(on_top)
                     self.assertEqual(ops.inspect_hint_calls, [face])
                     self.assertEqual(ops.roll_calls, 0)
-                    self.assertEqual(ops.wrist_side_calls, 0)
-                    self.assertEqual(ops.scan_calls, 0)
+                    self.assertEqual(ops.wrist_side_calls, 1)  # 집기 전 먼 옆면 확인
+                    self.assertEqual(ops.scan_calls, 1)  # 처음 윗면
                     self.assertEqual(ops.stats["end_reads"], 1)
+
+    def test_hint_early_read_on_initial_top_or_far_abandons_hint(self) -> None:
+        # 힌트가 바닥/끝면이어도 처음 윗면에서 바코드를 읽으면 굴림·집기 없이 즉시 끝낸다
+        for hint_face in ("bottom", "front", "side2", "side"):
+            with self.subTest(actual="top", hint=hint_face):
+                ops = FakeHandlingStage2Ops(barcode_face="top")
+                plan = self._plan_for(hint_face, ops.box("pile0"))
+                code, _, shown, on_top = run_find_barcode(ops, "pile0", handling_plan=plan)
+                self.assertEqual(code, ops.code)
+                self.assertTrue(on_top)
+                self.assertEqual(ops.scan_calls, 1)
+                self.assertEqual(ops.roll_calls, 0)
+                self.assertEqual(ops.wrist_side_calls, 0)
+                self.assertEqual(ops.inspect_hint_calls, [])
+                self.assertEqual(barcode_read_face(shown, code), "top")
+                self.assertIn(("record_first_pass", "pile0", ops.code), ops.events)
+
+        # 힌트가 바닥/끝면이고 먼 옆면(side2)에 바코드가 있으면 힌트를 버리고 기존 흐름대로 1회 굴려 올린다
+        for hint_face in ("bottom", "front"):
+            with self.subTest(actual="side2", hint=hint_face):
+                ops = FakeHandlingStage2Ops(barcode_face="side2")
+                plan = self._plan_for(hint_face, ops.box("pile0"))
+                code, _, shown, on_top = run_find_barcode(ops, "pile0", handling_plan=plan)
+                self.assertEqual(code, ops.code)
+                self.assertTrue(on_top)
+                self.assertEqual(ops.roll_calls, 1)
+                self.assertEqual(ops.turn_around_calls, 0)
+                self.assertEqual(ops.inspect_hint_calls, [])
+                self.assertEqual(barcode_read_face(shown, code), "side2")
 
     def test_all_six_faces_wrong_hint_always_finds_barcode_and_never_misses(self) -> None:
         # 6개 실제 바코드 면 × 다른 5개 오답 힌트 = 30가지 전수 확인
@@ -266,8 +296,12 @@ class TestHandlingCardStage2Flow(unittest.TestCase):
                     plan = self._plan_for(wrong_hint, ops.box("pile0"))
                     code, feat, shown, on_top = run_find_barcode(ops, "pile0", handling_plan=plan)
                     seen_faces = {s["face"] for s in shown if s.get("result") != "떨어뜨림"}
-                    # 틀린 힌트 면은 본 면으로 표시돼 있어야 한다
-                    self.assertIn(wrong_hint, seen_faces)
+                    # 모든 힌트 경로에서 처음 윗면은 반드시 확인한다
+                    self.assertIn("top", seen_faces)
+                    # 처음 윗면·사전 먼 옆면에서 바코드를 먼저 읽어 힌트를 버린 경우가 아니면 틀린 힌트 면도 본 면으로 남는다
+                    early_stop = actual == "top" or (actual == "side2" and wrong_hint in ("bottom", "front", "back"))
+                    if not early_stop:
+                        self.assertIn(wrong_hint, seen_faces)
                     if actual in ("top", "bottom", "side", "side2"):
                         self.assertEqual(code, ops.code)
                         self.assertTrue(on_top)
@@ -402,7 +436,8 @@ class TestHandlingCardStage2Flow(unittest.TestCase):
         self.assertTrue(ops.dropped)
         self.assertIsNone(code)
         self.assertFalse(on_top)
-        self.assertEqual(ops.scan_calls, 0)
+        self.assertEqual(ops.scan_calls, 1)
+        self.assertEqual(ops.wrist_side_calls, 1)
         self.assertEqual(ops.roll_calls, 0)
         self.assertEqual(shown[-1]["result"], "떨어뜨림")
 
@@ -414,7 +449,7 @@ class TestHandlingCardStage2Flow(unittest.TestCase):
         self.assertEqual(code, long_ok.code)
         self.assertTrue(on_top)
         self.assertEqual(long_ok.roll_calls, 2)
-        self.assertEqual(long_ok.wrist_side_calls, 0)
+        self.assertEqual(long_ok.wrist_side_calls, 1)
 
         long_wrong = FakeHandlingStage2Ops(barcode_face="side", size=(150.0, 40.0, 40.0))
         code_w, _, _, on_top_w = run_find_barcode(long_wrong, "pile0", handling_plan=plan_b)

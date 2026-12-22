@@ -296,10 +296,11 @@ def run_find_barcode(
       - 가까운 옆면(+y)을 화질 충족 상태로 이미 봤으면 확인만 하려는 180도 돌리기를 건너뛴다.
       - 화질 미달로 못 읽은 면은 seen에 넣지 않아 기존 탐색이 이어지게 한다.
     handling_plan이 use_hint=True이면 시뮬레이션 정답 자세(정답 자세 사용)를 기준으로:
+      - 모든 힌트 경로에서 파손 확인 면과 첫 판독 통계를 유지하기 위해 처음 윗면을 손목으로 먼저 찍는다.
       - 예상 면이 위면 그대로 읽기
-      - 옆면이면 그 방향을 먼저 올리기 (굴릴 수 없으면 먼 쪽에서 확인)
-      - 바닥이면 옆면 확인을 건너뛰고 두 번 굴리기
-      - 끝면이면 검사 카메라에 그 끝을 먼저 보여 주기
+      - 옆면이면 그 방향을 먼저 올리기 (굴릴 수 없으면 기존 탐색으로 먼 쪽부터 확인)
+      - 바닥이면 먼 옆면을 먼저 손목으로 확인한 뒤, 바코드가 없으면 두 번 굴리기
+      - 끝면이면 먼 옆면을 먼저 손목으로 확인한 뒤, 바코드가 없으면 검사 카메라에 먼저 보여 주기
       그 면에서 바코드가 안 나오면 본 면으로 표시하고 기존 탐색을 이어 간다.
     반환: (바코드, 외관 특징, 본 면 목록, code_on_top)
     """
@@ -362,10 +363,43 @@ def run_find_barcode(
             elif target in (far0, near0) and target in rollable0:
                 ops.log_stage2(
                     name,
-                    f"{name}: 취급 카드 힌트(정답 자세 사용) — 예상 면 {FACE_KO[target]}({target})이 옆면이라 그 방향을 먼저 올린다",
+                    f"{name}: 취급 카드 힌트(정답 자세 사용) — 예상 면 {FACE_KO[target]}({target})이 옆면이라 처음 윗면 확인 뒤 그 방향을 먼저 올린다",
                     hint_face=target,
                     pose_source="정답 자세 사용",
                 )
+            elif target == down0 and target in rollable0:
+                ops.log_stage2(
+                    name,
+                    f"{name}: 취급 카드 힌트(정답 자세 사용) — 예상 면 {FACE_KO[target]}({target})이 바닥면이라 처음 윗면·먼 옆면 확인 뒤 두 번 굴린다",
+                    hint_face=target,
+                    pose_source="정답 자세 사용",
+                )
+            elif target not in rollable0:
+                ops.log_stage2(
+                    name,
+                    f"{name}: 취급 카드 힌트(정답 자세 사용) — 예상 면 {FACE_KO[target]}({target})이 끝면이라 처음 윗면·먼 옆면 확인 뒤 검사 카메라에 먼저 보여 준다",
+                    hint_face=target,
+                    pose_source="정답 자세 사용",
+                )
+
+            # 파손 확인 면과 첫 판독 통계(record_first_pass)가 빠지지 않게 처음 윗면을 손목으로 먼저 찍는다.
+            code, feature = ops.scan(name)
+            scanned_once = True
+            ops.record_first_pass(name, code)
+            seen[up0] = code
+            shown.append({"face": up0, "rolls": rolled, "result": code or "못 읽음"})
+            rescan = False
+            if code:
+                code_on_top = True
+                ops.inspect_far(name, code)
+                return code, feature, shown, code_on_top
+            if ops.is_tracked(name):
+                ops.log_stage2(name, f"{name}: 턴테이블에서 읽어 붙여 둔 바코드 {ops.tracked_code(name)}가 있어 다른 면은 찾지 않는다")
+                return None, feature, shown, code_on_top
+
+            if target == up0:
+                pass
+            elif target in (far0, near0) and target in rollable0:
                 if _can_roll_box(ops, b0, roll_margin):
                     ready = True
                     if target == near0:
@@ -375,7 +409,6 @@ def run_find_barcode(
                         ok = ops.roll_up(name, target)
                         if ok and face_toward(ops.box(name), (0, 0, 1)) == target:
                             code, feature = ops.scan(name)
-                            scanned_once = True
                             seen[target] = code
                             shown.append({"face": target, "rolls": rolled, "result": code or "못 읽음", "view": "hint"})
                             if code:
@@ -383,9 +416,15 @@ def run_find_barcode(
                                 ops.inspect_far(name, code)
                                 return code, feature, shown, code_on_top
                             rescan = False
-                else:
-                    if target == near0:
-                        ops.turn_around(name)
+                        elif not ok and face_toward(ops.box(name), (0, 0, 1)) == up0:
+                            # 굴림이 실패해 제자리로 돌아왔으면 이미 먼 쪽에 있는 예상 면을 손목으로 읽어 중복 굴림을 막는다.
+                            got, flat, _ = ops.wrist_read(name, "far")
+                            if flat is not None:
+                                seen[target] = got
+                                shown.append({"face": target, "rolls": rolled, "result": got or "못 읽음", "view": "hint_far"})
+                                if got:
+                                    return got, feature, shown, False
+                elif target == far0:
                     if face_toward(ops.box(name), (0, -1, 0)) == target:
                         got, flat, _ = ops.wrist_read(name, "far")
                         if flat is not None:
@@ -393,46 +432,54 @@ def run_find_barcode(
                             shown.append({"face": target, "rolls": rolled, "result": got or "못 읽음", "view": "hint_far"})
                             if got:
                                 known, known_face = got, target
+                # target == near0이고 굴릴 수 없으면(roll_limit 부족) 180도 돌리기 전에 먼 옆면(far0)을
+                # 보도록 기존 탐색으로 넘겨 파손 확인 면이 줄지 않게 한다.
             elif target == down0 and target in rollable0:
-                ops.log_stage2(
-                    name,
-                    f"{name}: 취급 카드 힌트(정답 자세 사용) — 예상 면 {FACE_KO[target]}({target})이 바닥면이라 옆면 확인을 건너뛰고 두 번 굴린다",
-                    hint_face=target,
-                    pose_source="정답 자세 사용",
-                )
-                first = (
-                    handling_plan.roll_order[0]
-                    if len(handling_plan.roll_order) >= 2 and handling_plan.roll_order[0] in (far0, near0)
-                    else far0
-                )
-                if _can_roll_box(ops, b0, roll_margin):
-                    if first == near0 and not ops.turn_around(name):
-                        first = far0
-                    if face_toward(ops.box(name), (0, -1, 0)) == first:
-                        rolled += 1
-                        ok1 = ops.roll_up(name, first)
-                        b1 = ops.box(name)
-                        if ok1 and face_toward(b1, (0, -1, 0)) == target and _can_roll_box(ops, b1, roll_margin):
+                far_code = None
+                if far0 not in seen:
+                    got, flat, _ = ops.wrist_read(name, "far")
+                    if flat is not None:
+                        seen[far0] = got
+                        shown.append({"face": far0, "rolls": rolled, "result": got or "못 읽음", "view": "far"})
+                        if got:
+                            far_code = got
+                            known, known_face = got, far0
+                if far_code is None:
+                    first = (
+                        handling_plan.roll_order[0]
+                        if len(handling_plan.roll_order) >= 2 and handling_plan.roll_order[0] in (far0, near0)
+                        else far0
+                    )
+                    if _can_roll_box(ops, b0, roll_margin):
+                        if first == near0 and not ops.turn_around(name):
+                            first = far0
+                        if face_toward(ops.box(name), (0, -1, 0)) == first:
                             rolled += 1
-                            ok2 = ops.roll_up(name, target)
-                            if ok2 and face_toward(ops.box(name), (0, 0, 1)) == target:
-                                code, feature = ops.scan(name)
-                                scanned_once = True
-                                seen[target] = code
-                                shown.append({"face": target, "rolls": rolled, "result": code or "못 읽음", "view": "hint"})
-                                if code:
-                                    code_on_top = True
-                                    ops.inspect_far(name, code)
-                                    return code, feature, shown, code_on_top
-                                rescan = False
+                            ok1 = ops.roll_up(name, first)
+                            b1 = ops.box(name)
+                            if ok1 and face_toward(b1, (0, -1, 0)) == target and _can_roll_box(ops, b1, roll_margin):
+                                rolled += 1
+                                ok2 = ops.roll_up(name, target)
+                                if ok2 and face_toward(ops.box(name), (0, 0, 1)) == target:
+                                    code, feature = ops.scan(name)
+                                    seen[target] = code
+                                    shown.append({"face": target, "rolls": rolled, "result": code or "못 읽음", "view": "hint"})
+                                    if code:
+                                        code_on_top = True
+                                        ops.inspect_far(name, code)
+                                        return code, feature, shown, code_on_top
+                                    rescan = False
             elif target not in rollable0:
-                ops.log_stage2(
-                    name,
-                    f"{name}: 취급 카드 힌트(정답 자세 사용) — 예상 면 {FACE_KO[target]}({target})이 끝면이라 검사 카메라에 먼저 보여 준다",
-                    hint_face=target,
-                    pose_source="정답 자세 사용",
-                )
-                if hasattr(ops, "inspect_hint_face"):
+                far_code = None
+                if far0 not in seen:
+                    got, flat, _ = ops.wrist_read(name, "far")
+                    if flat is not None:
+                        seen[far0] = got
+                        shown.append({"face": far0, "rolls": rolled, "result": got or "못 읽음", "view": "far"})
+                        if got:
+                            far_code = got
+                            known, known_face = got, far0
+                if far_code is None and hasattr(ops, "inspect_hint_face"):
                     ins_code, ins_feat, ins_shown, ins_dropped = ops.inspect_hint_face(name, target)
                     shown.extend(ins_shown)
                     if ins_dropped:
