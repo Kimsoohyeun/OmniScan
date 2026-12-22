@@ -1,9 +1,11 @@
+import contextlib
 import itertools
 import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 
@@ -17,6 +19,7 @@ from replay_rgbd import Replay
 from so101 import (FIXED_FINGER_X, JAW_CLOSED, JAW_ORIGIN_RPY, JAW_ORIGIN_XYZ, So101, finger_spec, hand_parts,
                    load_joints, model_dir, rpy_matrix)
 from stage1_plan import FORK_HEIGHT, Stage1Planning, stall_action
+from test_reference_photos import load_flow_line
 
 
 class BeltGuardTest(unittest.TestCase):
@@ -40,11 +43,61 @@ class StallActionTest(unittest.TestCase):
         for human, last in ((True, "human"), (False, "give_up")):
             self.assertEqual([stall_action(n, human, True) for n in (3, 2, 1, 0)], ["ready_first"] * 3 + [last])
 
+    def test_finished_boxes_go_before_human_only_when_retry_is_on(self):
+        self.assertEqual(stall_action(1, True, True, done_left=True), "ready_first")
+        self.assertEqual(stall_action(0, True, True, done_left=True), "exit_done")
+        self.assertEqual(stall_action(0, True, False, done_left=True), "human")
+
     def test_only_real_setup_turns_it_on(self):
         root = Path(__file__).resolve().parents[1]
         line, real = (load_config(root / f"workcell_{n}.yaml") for n in ("line", "real_setup"))
         self.assertFalse(line.get("stage1", {}).get("retry_after_ready", False))
         self.assertTrue(real["stage1"]["retry_after_ready"])
+
+
+class StallExitTest(unittest.TestCase):
+    def test_run_line_replans_only_after_discharge(self):
+        module = load_flow_line()
+        for safe, dx, exited in ((True, 2., True), (True, 0., False), (False, 0., False)):
+            with self.subTest(safe=safe, dx=dx, exited=exited):
+                line = module.LineFlow.__new__(module.LineFlow)
+                line.cfg = {"stage1": {"retry_after_ready": True}}
+                line.basic = line.stage1_only = line.sensor_plan = False
+                line.human_remove = True
+                line.perception = "gt"
+                line.cell = SimpleNamespace(ticks=0)
+                line.done, line.finished = {"done"}, set()
+                line.table_job, line.buffered = None, []
+                line.box_pick_fails, line._stage1_ticks = {}, 0
+                todo = Box("todo", 0, np.array([-43., 0., 20.]), np.eye(3), (50, 40, 40))
+                done = replace(todo, id="done", center=np.array([184.7, 0., 20.]))
+                line.film = Mock(return_value=contextlib.nullcontext())
+                line.check_lost = Mock()
+                line.reinduct_buffered = Mock(return_value=False)
+                line.belt_boxes = lambda: [b for b in (todo, done) if b.id not in line.finished]
+                line.lined_up = lambda boxes: dict.fromkeys((b.id for b in boxes), False)
+                line.stage1_step = Mock(side_effect=["stuck", "stuck"])
+                line._todo_safe_after_belt = Mock(return_value=safe)
+                line.clear_scan = Mock(side_effect=AssertionError("배출을 다시 시도함"))
+                line.human_remove_one = Mock(side_effect=lambda *_: line.finished.update(("todo", "done")))
+
+                def run_belt(stop, reason, ref, *, distance_mm):
+                    self.assertEqual(ref, "todo")
+                    self.assertAlmostEqual(distance_mm, 7.3)
+                    self.assertFalse(stop())
+                    if exited:
+                        line.finished.add("done")
+                        self.assertTrue(stop())
+                    return dx
+
+                line.run_belt = Mock(side_effect=run_belt)
+                with patch.object(module.args, "boxes", 1, create=True):
+                    line.run_line()
+                self.assertEqual(line.run_belt.call_count, int(safe))
+                self.assertEqual(line.stage1_step.call_count, 1 + int(exited))
+                if exited:
+                    self.assertEqual([b.id for b in line.stage1_step.call_args.args[0]], ["todo"])
+                line.human_remove_one.assert_called_once()
 
 
 class TouchingPushTest(unittest.TestCase):
