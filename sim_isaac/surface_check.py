@@ -18,6 +18,7 @@ SHIFT_PX = 3  # 어긋남을 넘겨 주는 범위
 EDGE_PX = 12  # 면 가장자리(모서리 선, 펼 때 어긋나는 곳)는 보지 않는다
 EDGE_PX_SIDE = 32  # 비스듬히(42도) 본 옆면은 가장자리 4mm를 뺀다. 그늘과 펼 때의 어긋남이 가장자리에 몰려 정상 면을 2%로 잰 일이 있었다
 MIN_AREA = 0.01  # 바뀐 자리가 면의 이 비율을 넘으면 파손으로 본다. 작은 면은 바코드가 대부분을 덮어 파손이 보이는 자리가 좁다
+MIN_AREA_MONO = 0.005  # 흑백 면의 기준. 찢겨 드러난 골판지와 노란 바탕이 비슷한 회색이라 줄무늬 자리만 0.7%로 잡혀 1%를 못 넘은 일이 있었다. 그린 파손으로 흔든 시험(mono_damage_study)에서 정상 오검 5/1600, 파손 검출 95% (1%일 때 0/1600, 93%). 시뮬레이션 값이라 실물 사진으로 다시 정한다
 
 
 def _is_monochrome(img: np.ndarray) -> bool:
@@ -27,6 +28,36 @@ def _is_monochrome(img: np.ndarray) -> bool:
     if img.ndim == 3 and img.shape[2] >= 3:
         return bool(np.array_equal(img[..., 0], img[..., 1]) and np.array_equal(img[..., 0], img[..., 2]))
     raise ValueError(f"영상 형식이 올바르지 않습니다: shape={img.shape}")
+
+
+def area_limit(img: np.ndarray) -> float:
+    """면 영상이 흑백이면 MIN_AREA_MONO(0.5%), 컬러이면 MIN_AREA(1%)를 돌려준다."""
+    return MIN_AREA_MONO if _is_monochrome(img) else MIN_AREA
+
+
+def is_damaged(score: float, img: np.ndarray) -> bool:
+    """면 하나의 바뀐 자리 비율(score)이 그 면의 기준(흑백 0.5%, 컬러 1%)을 넘는지 판정한다."""
+    return bool(score > area_limit(img))
+
+
+def summarize_faces_damage(
+    results: list[tuple[str, float, np.ndarray]],
+) -> tuple[float, str | None, bool]:
+    """면별 (면 이름, score, 면 영상) 목록을 면별 기준으로 합쳐 (대표 비율, 대표 면, 파손 여부)를 돌려준다.
+
+    흑백 면(0.5%)과 컬러 면(1%)이 섞일 수 있으므로 면마다 자기 기준과 비교해 파손 여부를 정하고,
+    대표 면은 기준 대비 비율(score / 기준)이 가장 큰 면으로 고른다.
+    """
+    damage, damage_face, damaged = 0.0, None, False
+    best_ratio = 0.0
+    for face, score, flat in results:
+        limit = area_limit(flat)
+        if score > limit:
+            damaged = True
+        ratio = score / limit
+        if ratio > best_ratio:
+            best_ratio, damage, damage_face = ratio, score, face
+    return damage, damage_face, damaged
 
 
 def _as_3ch_gray(img: np.ndarray) -> np.ndarray:

@@ -44,7 +44,17 @@ from stage2_logic import (  # noqa: E402
     run_one_grip_flow,
     update_handling_cards,
 )
-from surface_check import DIFF_LAB, DIFF_LAB_MONO, EDGE_PX, MIN_AREA, changed_mask, damage_score  # noqa: E402
+from surface_check import (  # noqa: E402
+    DIFF_LAB,
+    DIFF_LAB_MONO,
+    EDGE_PX,
+    MIN_AREA,
+    MIN_AREA_MONO,
+    changed_mask,
+    damage_score,
+    is_damaged,
+    summarize_faces_damage,
+)
 import trials  # noqa: E402
 
 
@@ -763,6 +773,7 @@ class TestMonoWristCamera(unittest.TestCase):
 
         self.assertEqual(DIFF_LAB, 28.0)
         self.assertEqual(DIFF_LAB_MONO, 18.0)
+        self.assertEqual((MIN_AREA, MIN_AREA_MONO), (0.01, 0.005))
 
         # 컬러·흑백 경계값(평균 보정 후 Lab L* 차이 ~23): 둘 다 컬러면 기준 28로 0.0, 둘 다 흑백이면 기준 18로 검출
         col_ref = np.full((64, 64, 3), (120, 125, 130), dtype=np.uint8)
@@ -820,17 +831,89 @@ class TestMonoWristCamera(unittest.TestCase):
             q_normal = to_grayscale_rgb(degrade(_draw_face(product, w_mm, h_mm, True), w_mm, h_mm))
             n_score = damage_score(q_normal, [ref_mono])[0]
             worst_normal = max(worst_normal, n_score)
-            if n_score > MIN_AREA:
+            if is_damaged(n_score, q_normal):
                 normal_false_positives += 1
             for kind in DAMAGES:
                 q_dmg = to_grayscale_rgb(
                     degrade(_draw_face(product, w_mm, h_mm, True, kind, product * 7 + 3), w_mm, h_mm)
                 )
-                if damage_score(q_dmg, [ref_mono])[0] > MIN_AREA:
+                if is_damaged(damage_score(q_dmg, [ref_mono])[0], q_dmg):
                     mono_hits += 1
 
         self.assertGreaterEqual(mono_hits, 28, f"흑백 파손 검출 {mono_hits}/30건 (< 28)")
         self.assertEqual(normal_false_positives, 0, f"흑백 정상 오탐 {normal_false_positives}건 (최대 {worst_normal:.4f})")
+
+    def test_mono_brightness_gradient_normal_not_flagged_and_product6_torn_detected(self) -> None:
+        import cv2
+
+        # 밝기 기울기(방향마다 ±8%)·어긋남·잡음이 들어간 흑백 정상 면은 파손으로 잡히지 않는다.
+        # 모서리에서 ±26%까지 기울면 상품 9가 0.72%로 걸린다. 실물에서는 조명과 노출을 고정해야 한다
+        rng = np.random.default_rng(1001)
+        for product, (w_mm, h_mm) in enumerate(((80, 40), (150, 40), (50, 40), (80, 40), (40, 40), (60, 40), (45, 30), (40, 30), (50, 40), (40, 30))):
+            ref_mono = to_grayscale_rgb(
+                cv2.resize(np.asarray(_draw_face(product, w_mm, h_mm, True)), (w_mm * 8, h_mm * 8), interpolation=cv2.INTER_AREA)
+            )
+            h, w = ref_mono.shape[:2]
+            gx = np.linspace(-1.0, 1.0, w, dtype=np.float32)[None, :] * 0.08 + np.linspace(-1.0, 1.0, h, dtype=np.float32)[:, None] * -0.08
+            shifted = cv2.warpAffine(
+                ref_mono.astype(np.float32),
+                np.float32([[1, 0, 1.5], [0, 1, -1.2]]),
+                (w, h),
+                borderMode=cv2.BORDER_REPLICATE,
+            )
+            shaded = cv2.GaussianBlur(shifted, (5, 5), 1.0) * (0.9 * (1.0 + gx))[..., None]
+            shaded = np.clip(shaded + rng.normal(0.0, 3.0, (h, w, 1)), 0, 255).astype(np.uint8)
+            q_mono = to_grayscale_rgb(shaded)
+            score, _ = damage_score(q_mono, [ref_mono], edge=EDGE_PX)
+            self.assertFalse(is_damaged(score, q_mono), f"정상 기울기 면 오검: product={product}, score={score:.4f}")
+
+        # 문제 사례였던 상품 6 torn(바코드 면, 45x30mm) 흑백이 새 기준으로 잡힌다
+        ref6 = to_grayscale_rgb(
+            cv2.resize(np.asarray(_draw_face(6, 45, 30, True)), (45 * 8, 30 * 8), interpolation=cv2.INTER_AREA)
+        )
+        for dmg_seed in (0, 3, 13, 26, 39):
+            q6 = to_grayscale_rgb(
+                cv2.resize(
+                    np.asarray(_draw_face(6, 45, 30, True, "torn", dmg_seed)),
+                    (45 * 8, 30 * 8),
+                    interpolation=cv2.INTER_AREA,
+                )
+            )
+            score6, _ = damage_score(q6, [ref6], edge=EDGE_PX)
+            self.assertTrue(
+                is_damaged(score6, q6),
+                f"상품 6 torn 바코드 면 누락: seed={dmg_seed}, score={score6:.4f} (기준 {MIN_AREA_MONO:.4f})",
+            )
+
+    def test_mixed_mono_and_color_faces_use_per_face_limit_and_ratio(self) -> None:
+        # 흑백 면(0.5%)과 컬러 면(1%)이 섞였을 때 면별 기준으로 판정하고, 대표 면은 score/기준이 가장 큰 면이다
+        mono = np.full((32, 32, 3), 120, dtype=np.uint8)
+        color = np.zeros((32, 32, 3), dtype=np.uint8)
+        color[..., 0] = 200
+        color[..., 2] = 40
+
+        # 흑백 0.7%(기준 대비 1.4x, 파손) + 컬러 0.9%(기준 대비 0.9x, 정상) → 파손 True, 대표 면은 흑백 면
+        dmg, face, is_dmg = summarize_faces_damage([("top", 0.007, mono), ("bottom", 0.009, color)])
+        self.assertTrue(is_dmg)
+        self.assertEqual(face, "top")
+        self.assertAlmostEqual(dmg, 0.007)
+
+        # 흑백 0.4%(0.8x, 정상) + 컬러 0.6%(0.6x, 정상) → 파손 False, 대표 면은 기준 대비 비율이 큰 흑백 면
+        dmg2, face2, is_dmg2 = summarize_faces_damage([("top", 0.004, mono), ("bottom", 0.006, color)])
+        self.assertFalse(is_dmg2)
+        self.assertEqual(face2, "top")
+        self.assertAlmostEqual(dmg2, 0.004)
+
+        # 흑백 0.3%(0.6x, 정상) + 컬러 1.2%(1.2x, 파손) → 파손 True, 대표 면은 컬러 면
+        dmg3, face3, is_dmg3 = summarize_faces_damage([("top", 0.003, mono), ("bottom", 0.012, color)])
+        self.assertTrue(is_dmg3)
+        self.assertEqual(face3, "bottom")
+        self.assertAlmostEqual(dmg3, 0.012)
+
+        # flow_line.py에서 MIN_AREA를 직접 비교하는 코드가 남아 있지 않은지 확인 (주석 제외)
+        src_lines = (SIM_DIR / "flow_line.py").read_text(encoding="utf-8").splitlines()
+        code_refs = [line for line in src_lines if "MIN_AREA" in line.split("#", 1)[0]]
+        self.assertEqual(code_refs, [], f"flow_line.py에 MIN_AREA 직접 참조가 남음: {code_refs}")
 
     def test_resolve_color_appearance_skips_mono_and_uses_color_fallback_or_unavailable(self) -> None:
         gal = Gallery()

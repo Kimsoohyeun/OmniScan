@@ -26,7 +26,7 @@
            빈자리에 다시 올린다. 다시 줄을 따라 스캔 지점에 와서 판정을 받는다 (등록이 됐는지 흐름 안에서 확인된다).
            나머지(파손, 바코드 훼손, 보류)는 유형별 트레이로 옮긴다. 다시 올린 박스가 또 예외면 트레이로 보낸다 (되풀이하지 않는다)
   파손     손목 카메라와 고정 검사 카메라로 본 면을 편 영상을 같은 상품, 같은 면 크기, 같은 보는 방향(up/side/inspect)의
-           등록 사진과 자리별로 비교해 바뀐 자리가 면의 1%를 넘으면 파손으로 본다 (surface_check)
+           등록 사진과 자리별로 비교해 바뀐 자리가 컬러 면은 1%, 흑백 면은 0.5%를 넘으면 파손으로 본다 (surface_check)
 
 가정 (flow.py의 가정에 더해)
   - 두 팔은 차례로 움직인다. 실물에서는 Arm 2가 스캔 지점을 처리하는 동안 Arm 1이 다음 더미를 풀 수 있다
@@ -92,7 +92,7 @@ from stage2_logic import (  # noqa: E402
     run_one_grip_flow,
     update_handling_cards,
 )
-from surface_check import EDGE_PX, EDGE_PX_SIDE, MIN_AREA, damage_score  # noqa: E402
+from surface_check import EDGE_PX, EDGE_PX_SIDE, area_limit, damage_score, is_damaged, summarize_faces_damage  # noqa: E402
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
@@ -1426,9 +1426,13 @@ class LineFlow(Stage1Planning, flow.Flow):
         r1 = self.ref_flats.get((product_id, view, shape, True), [])
         return r0 + r1 if (r0 and r1) else []
 
-    def check_flats_damage(self, name: str, product_id: int, flats: list, save_imgs: bool = True) -> tuple[float, list[str], str | None]:
-        """본 면(flats)을 상품 product_id의 같은 크기·방향·바코드 유무 등록 사진과 비교해 (최대 바뀐 자리 비율, 면별 기록, 가장 큰 면)을 돌려준다."""
-        damage, faces_checked, damage_face = 0.0, [], None
+    def check_flats_damage(self, name: str, product_id: int, flats: list, save_imgs: bool = True) -> tuple[float, list[str], str | None, bool]:
+        """본 면(flats)을 상품 product_id의 같은 크기·방향·바코드 유무 등록 사진과 비교해
+        (대표 면의 바뀐 자리 비율, 면별 기록, 대표 면, 파손 여부)를 돌려준다.
+        흑백 면(0.5%)과 컬러 면(1%)이 섞일 수 있으므로 면마다 자기 기준으로 파손 여부를 정하고,
+        대표 면은 기준 대비 비율(score / 기준)이 가장 큰 면으로 고른다."""
+        faces_checked: list[str] = []
+        scored: list[tuple[str, float, np.ndarray]] = []
         barcode_faces = {f for f, _, _, hb in flats if hb}
         for face, view, flat, _ in flats:
             want_bar = (face in barcode_faces) if barcode_faces else None
@@ -1436,14 +1440,15 @@ class LineFlow(Stage1Planning, flow.Flow):
             if not refs:
                 continue
             score, dmask = damage_score(flat, refs, EDGE_PX_SIDE if view == "side" else EDGE_PX)
+            limit = area_limit(flat)
             faces_checked.append(f"{face}/{view} {score:.1%}")
-            if save_imgs and score > MIN_AREA / 4:
+            if save_imgs and score > limit / 4:
                 shown_damage = flat.copy()
                 shown_damage[dmask] = (0.4 * shown_damage[dmask] + [153, 0, 0]).astype(np.uint8)
                 save(f"damage/{name}_{self.stats['scanned']:02d}_{face}_{view}.png", shown_damage)
-            if score > damage:
-                damage, damage_face = score, face
-        return damage, faces_checked, damage_face
+            scored.append((face, score, flat))
+        damage, damage_face, damaged = summarize_faces_damage(scored)
+        return damage, faces_checked, damage_face, damaged
 
     def _place_held_at_scan(self, name: str, box_in_grip: np.ndarray, yaw0: float, turns: tuple[float, ...],
                             phase: str = "검사 카메라 후") -> None:
@@ -1514,11 +1519,11 @@ class LineFlow(Stage1Planning, flow.Flow):
             cropped = flat[FLAT_MARGIN:-FLAT_MARGIN, FLAT_MARGIN:-FLAT_MARGIN]
             want_bar = True if read_code is not None else (False if found_ref[0] is not None else None)
             refs = self._refs_for(pid, "inspect", cropped.shape[:2], want_bar)
-            if refs and damage_score(cropped, refs, EDGE_PX)[0] > MIN_AREA:
+            if refs and is_damaged(damage_score(cropped, refs, EDGE_PX)[0], cropped):
                 return True  # 이 면에서 이미 파손 확인
             if known_code is None and read_code is not None and self.seen_flats and self.seen_flats[0] == name:
-                dmg, _, _ = self.check_flats_damage(name, pid, self.seen_flats[1], save_imgs=False)
-                if dmg > MIN_AREA:
+                _, _, _, seen_damaged = self.check_flats_damage(name, pid, self.seen_flats[1], save_imgs=False)
+                if seen_damaged:
                     return True
             return False
 
@@ -1879,8 +1884,8 @@ class LineFlow(Stage1Planning, flow.Flow):
         known = [c for c in codes if c in self.db and self.db[c] == verdict.get("product")]
         if verdict["result"] in ("barcode_damage", "hold") and known:
             # 턴테이블에서 바코드를 읽어 상품을 알았으니, 첫 판정 때 못 했던 파손 검사를 먼저 돌린다 (seed 5 pile4)
-            dmg, checked, dface = self.check_flats_damage(name, self.db[known[0]], job.flats)
-            if dmg > MIN_AREA:
+            dmg, checked, dface, damaged = self.check_flats_damage(name, self.db[known[0]], job.flats)
+            if damaged:
                 log("판정", f"{name}: 턴테이블에서 바코드 {known[0]}를 읽었으나 앞서 본 면에서 파손 확인 "
                            f"({dface} {dmg:.1%}, {', '.join(checked)}) → item_damage", box=name, code=known[0], damage=dmg, damage_face=dface)
                 self.isolate(name, "item_damage")
@@ -2665,7 +2670,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                              shown: list[dict], note: str) -> tuple[dict, list]:
         """최종 파손 검사, 판정, 통계·판정 로그 기록을 수행한다 (기존 경로와 one-grip 경로 공용)."""
         m = self.cell.meta[name]
-        damage, faces_checked, damage_face = 0.0, [], None
+        damage, faces_checked, damage_face, damaged = 0.0, [], None, False
         seen_for_table = list(self.seen_flats[1]) if self.seen_flats is not None and self.seen_flats[0] == name else []
         appearance_unavailable = appearance[1] is None
         appearance_source = "wrist" if not appearance_unavailable else None
@@ -2695,7 +2700,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             elif appearance_source:
                 note += f" 외관 컬러 대체({appearance_source})"
         if code in self.db and seen_for_table:
-            damage, faces_checked, damage_face = self.check_flats_damage(name, self.db[code], seen_for_table, save_imgs=True)
+            damage, faces_checked, damage_face, damaged = self.check_flats_damage(name, self.db[code], seen_for_table, save_imgs=True)
             if faces_checked:
                 self.stats["damage_checked"] += 1
                 self.stats["damage_faces"] += len(faces_checked)
@@ -2712,7 +2717,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             self.db,
             appearance,
             appearance_threshold,
-            damage > MIN_AREA,
+            damaged,
             appearance_unavailable=appearance_unavailable,
         )
         hurt = f"파손 {m['damage']}({m['damage_face']})" if m.get("damage") else "파손 없음"
@@ -2776,7 +2781,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                 product=verdict.get("product"),
                 barcode=code,
                 verdict=verdict["result"],
-                damaged=(damage > MIN_AREA or verdict["result"] == "item_damage"),
+                damaged=(damaged or verdict["result"] == "item_damage"),
             )
         return verdict, seen_for_table
 
@@ -2925,15 +2930,15 @@ class LineFlow(Stage1Planning, flow.Flow):
                 need_inspect = False  # 신상품은 어차피 턴테이블로 가서 12방향을 찍는다
             else:
                 pid = self.db[code]
-                pre_damage, _, _ = self.check_flats_damage(name, pid, seen_now, save_imgs=False)
+                _, _, _, pre_damaged = self.check_flats_damage(name, pid, seen_now, save_imgs=False)
                 has_ins_refs = any(k[0] == pid and k[1] == "inspect" for k in self.ref_flats)
                 has_ins_flat = any(v == "inspect" for _, v, _, _ in seen_now)
                 if appearance[1] is None and self.wrist_color_mode == "mono":
                     # 흑백 손목으로 아직 컬러 외관이 없으면 파손이 확정되지 않은 한 검사 카메라 컬러 촬영을 시도한다.
                     # 끝면 힌트로 이미 검사 카메라 촬영을 마쳤고 검사 등록 사진도 없으면 다시 집지 않는다.
-                    need_inspect = (not (pre_damage > MIN_AREA)) and ("inspect" in self.cfg["cameras"]) and (has_ins_refs or not has_ins_flat)
+                    need_inspect = (not pre_damaged) and ("inspect" in self.cfg["cameras"]) and (has_ins_refs or not has_ins_flat)
                 else:
-                    pre_verdict = judge(code, self.db, appearance, MATCH_THRESHOLD, pre_damage > MIN_AREA)
+                    pre_verdict = judge(code, self.db, appearance, MATCH_THRESHOLD, pre_damaged)
                     need_inspect = pre_verdict["result"] == "normal" and has_ins_refs
         if need_inspect and self.one_grip:
             b_pre = self.cell.box(name)
