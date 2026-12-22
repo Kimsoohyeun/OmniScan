@@ -51,7 +51,7 @@ parser.add_argument("--config", default="workcell.yaml", help="작업 셀 설정
 parser.add_argument("--out", default="", help="결과 폴더 (비우면 설정 이름으로 정한다)")
 args, _ = parser.parse_known_args()
 
-OUT = Path(args.out) if args.out else ws.OUT / ("flow" if args.config == "workcell.yaml" else "flow_" + Path(args.config).stem.removeprefix("workcell_"))
+OUT = Path(args.out).resolve() if args.out else ws.OUT / ("flow" if args.config == "workcell.yaml" else "flow_" + Path(args.config).stem.removeprefix("workcell_"))
 KNOWN = (0, 1, 2)  # DB에 등록된 상품 (설정에 products 표가 없을 때)
 CLOSED = math.radians(-10)  # 그리퍼를 끝까지 닫는 목표. 토크 제한에 걸려 박스를 쥔 채 멈춘다
 SHOW_HUB_XY = (-80.0, 40.0)  # Stage 2를 시작하고 마치는 자리 (트레이 위, 운반 높이). 검사 카메라 쪽 자세와 가깝다
@@ -350,7 +350,7 @@ def save(name: str, rgb: np.ndarray) -> str:
     path = OUT / name
     path.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(path), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
-    return str(path.relative_to(ws.HERE))
+    return str(path.relative_to(ws.HERE) if path.is_relative_to(ws.HERE) else path)
 
 
 # ---- 학습 데이터 (계획서 6.2: 손목·상부 카메라, 관절값, 집을 박스를 색으로 표시한 상부 영상) ----
