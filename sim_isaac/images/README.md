@@ -35,3 +35,4 @@
 | [stage3_gdino_sam2_audit.png](stage3_gdino_sam2_audit.png) | Stage 3 시뮬레이션 780장의 차이 마스크 독립 검산 분포와 대표 오버레이 4장 | `vision.label_audit`, 저장 65 trial | 이 PR | 2026-12-21 | 466 kB |
 | [real_workcell_stl_overview.png](real_workcell_stl_overview.png) | 실측 기반 파라메트릭 외주 부품 3D 등각 모음 | cad/generate.py | 이 변경 | 2026-12-21 | 1.5 MB 이하 |
 | [turntable_plate_color.png](turntable_plate_color.png) | 턴테이블 상판 색 합성에 따른 회색 상품 자동 라벨 비교. 48장 중 실패는 검정 48장, 흰색 36장, 민트 0장 | 저장 Stage 3 시뮬레이션 사진과 SAM 2 마스크 | 이 변경 | 2026-12-22 | 1.5 MB 이하 |
+| [sam2_primary_label.png](sam2_primary_label.png) | 저장한 시뮬레이션 사진에서 회색 면 누락과 그림자 혼입을 SAM 2 라벨과 비교. 회색 상품 084의 한 세션 등록 사례에서 독립 평가 19/36 → 36/36 | `vision.primary_labels`, 65세션·780장 | 이 변경 | 337 kB |
