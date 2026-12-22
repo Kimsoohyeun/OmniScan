@@ -308,6 +308,24 @@ class LineCell(flow.Cell):
         self.bodies[name].set_world_poses(positions=[list(np.asarray(xyz, float) / 1000)], orientations=[q])
         self.bodies[name].set_velocities(np.zeros((1, 3)), np.zeros((1, 3)))
 
+    @contextlib.contextmanager
+    def clear_pile_for_reference_photos(self):
+        """등록 사진 촬영 중 더미를 셀 밖에 두고, 끝나면 쌓인 자세 그대로 복원한다."""
+        poses = {name: self.box(name) for name in self.meta if name.startswith("pile")}
+        gravities = {name: self.bodies[name].get_enabled_gravities().numpy().item() for name in poses}
+        try:
+            for name, box in poses.items():
+                self.bodies[name].set_enabled_gravities(False)
+                # 눈에 띄지 않고 팔과도 닿지 않도록 상판 아래 셀 밖으로 옮긴다.
+                self.teleport_pose(name, box.center + np.array([2000.0, 0.0, -1000.0]), box.rot)
+            yield
+        finally:
+            # 중간에 물리를 진행하지 않고 위층까지 한꺼번에 되돌린다.
+            for name, box in poses.items():
+                self.teleport_pose(name, box.center, box.rot)
+                self.bodies[name].set_enabled_gravities(gravities[name])
+            self.wait(1.0)
+
     def tick(self) -> None:
         super().tick()
         self.ticks = getattr(self, "ticks", 0) + 1  # 시뮬레이션 시간 (60틱이 1초)
@@ -1555,6 +1573,17 @@ class LineFlow(Stage1Planning, flow.Flow):
             log("DB", f"정상 사진 등록: 상품 {list(self.known)}, 앞 실행에서 찍어 둔 사진 (파손 검사용 {sum(map(len, self.ref_flats.values()))}장, "
                       f"{cache.name})", products=list(self.known))
             return
+        with self.cell.clear_pile_for_reference_photos():
+            shots, entries = self.capture_reference_photos()
+        self.gallery_start = self.gallery.copy()
+        cache.parent.mkdir(parents=True, exist_ok=True)
+        tmp = cache.with_suffix(f".{os.getpid()}.tmp")  # 두 실행이 함께 써도 깨지지 않게 다른 이름으로 쓰고 바꾼다
+        tmp.write_bytes(pickle.dumps({"gallery": entries, "refs": self.ref_flats}))
+        os.replace(tmp, cache)
+        log("DB", f"정상 사진 등록: 상품 {list(self.known)}, 파손 검사용 {shots}장 (손목 카메라 + 검사 카메라)",
+            products=list(self.known))
+
+    def capture_reference_photos(self) -> tuple[int, list]:
         sx, sy = self.scan_xy
         shots, entries = 0, []
         for p in self.known:
@@ -1615,13 +1644,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                     shots += 1
                     self.cell.teleport(name, self.cell.parking(self.cell.park_slot[name]), math.radians(self.cell.parking_yaw))
         self.cell.wait(0.3)
-        self.gallery_start = self.gallery.copy()
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        tmp = cache.with_suffix(f".{os.getpid()}.tmp")  # 두 실행이 함께 써도 깨지지 않게 다른 이름으로 쓰고 바꾼다
-        tmp.write_bytes(pickle.dumps({"gallery": entries, "refs": self.ref_flats}))
-        os.replace(tmp, cache)
-        log("DB", f"정상 사진 등록: 상품 {list(self.known)}, 파손 검사용 {shots}장 (손목 카메라 + 검사 카메라)",
-            products=list(self.known))
+        return shots, entries
 
     def db_cache_path(self):
         """등록 사진 캐시 파일. 더미(pile)와 속 물건만 다른 설정은 같은 파일을 쓴다. 텍스처를 그리는 코드가 바뀌면 새로 찍는다."""
