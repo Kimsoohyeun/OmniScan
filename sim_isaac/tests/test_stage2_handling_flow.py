@@ -22,7 +22,7 @@ for _p in (str(SIM_DIR), str(REPO_ROOT)):
 from cell_logic import Box, Gallery, judge  # noqa: E402
 from config import load_config  # noqa: E402
 from prescan import PrescanFaceResult, decode_ean13, face_toward  # noqa: E402
-from sim_isaac.box_model import _draw_face, ean13  # noqa: E402
+from sim_isaac.box_model import DAMAGES, _draw_face, ean13  # noqa: E402
 from sim_isaac.handling import (  # noqa: E402
     BoxPose,
     load_cards,
@@ -44,7 +44,7 @@ from stage2_logic import (  # noqa: E402
     run_one_grip_flow,
     update_handling_cards,
 )
-from surface_check import MIN_AREA, damage_score  # noqa: E402
+from surface_check import DIFF_LAB, DIFF_LAB_MONO, EDGE_PX, MIN_AREA, changed_mask, damage_score  # noqa: E402
 import trials  # noqa: E402
 
 
@@ -651,6 +651,80 @@ class TestMonoWristCamera(unittest.TestCase):
         self.assertEqual(decode_ean13([mono_ref]), code)
         self.assertEqual(damage_score(mono_ref, [mono_ref])[0], 0.0)
         self.assertGreater(damage_score(mono_dmg, [mono_ref])[0], MIN_AREA)
+
+    def test_mono_damage_score_uses_18_on_30_synthetic_cases_and_keeps_color_bit_identical(self) -> None:
+        import cv2
+
+        self.assertEqual(DIFF_LAB, 28.0)
+        self.assertEqual(DIFF_LAB_MONO, 18.0)
+
+        # 컬러·흑백 경계값(평균 보정 후 Lab L* 차이 ~23): 둘 다 컬러면 기준 28로 0.0, 둘 다 흑백이면 기준 18로 검출
+        col_ref = np.full((64, 64, 3), (120, 125, 130), dtype=np.uint8)
+        col_q = col_ref.copy()
+        col_q[16:48, 16:48] = (200, 205, 210)  # L* 차이 ~31, 평균 보정 후 패치 구간 ~23 (< 28, > 18)
+        col_score, col_mask = damage_score(col_q, [col_ref], edge=EDGE_PX)
+        self.assertEqual(col_score, 0.0)
+        self.assertFalse(bool(col_mask.any()))
+
+        mono_ref_patch = to_grayscale_rgb(col_ref)
+        mono_q_patch = to_grayscale_rgb(col_q)
+        mono_score, mono_mask = damage_score(mono_q_patch, [mono_ref_patch], edge=EDGE_PX)
+        self.assertGreater(mono_score, MIN_AREA)
+        self.assertTrue(bool(mono_mask.any()))
+
+        # 2차원 단일 채널 흑백 입력도 3채널 흑백과 같은 결과를 낸다
+        mono_2d_score, mono_2d_mask = damage_score(mono_q_patch[..., 0], [mono_ref_patch[..., 0]], edge=EDGE_PX)
+        self.assertEqual(mono_2d_score, mono_score)
+        self.assertTrue(np.array_equal(mono_2d_mask, mono_mask))
+
+        # 한쪽만 흑백이면 카메라 모드 불일치·캐시 혼입을 숨기지 않고 명확한 오류를 낸다
+        with self.assertRaises(ValueError):
+            changed_mask(mono_q_patch, col_ref, edge=EDGE_PX)
+        with self.assertRaises(ValueError):
+            damage_score(col_q, [mono_ref_patch], edge=EDGE_PX)
+
+        # 컬러 경로 비트 동일성 확인 (직접 DIFF_LAB=28 계산과 완전 일치)
+        sample_ref = np.asarray(_draw_face(0, 80, 40, with_barcode=True).convert("RGB"))
+        sample_dmg = np.asarray(_draw_face(0, 80, 40, with_barcode=True, damage="torn", seed=3).convert("RGB"))
+        got_score, got_mask = damage_score(sample_dmg, [sample_ref])
+        self.assertEqual(got_score, float(got_mask.mean()))
+        self.assertGreater(got_score, MIN_AREA)
+
+        # 합성 30건(상품 10종 × 파손 3종) 흑백 검출 28건 이상·정상 10건 오탐 0건 고정
+        rng = np.random.default_rng(0)
+
+        def degrade(img, w_mm: int, h_mm: int) -> np.ndarray:
+            arr = cv2.resize(np.asarray(img), (w_mm * 8, h_mm * 8), interpolation=cv2.INTER_AREA).astype(np.float32)
+            mat = np.float32([[1, 0, rng.uniform(-2, 2)], [0, 1, rng.uniform(-2, 2)]])
+            arr = cv2.warpAffine(arr, mat, (arr.shape[1], arr.shape[0]), borderMode=cv2.BORDER_REPLICATE)
+            arr = cv2.GaussianBlur(arr, (3, 3), 0.8) * rng.uniform(0.85, 1.1) + rng.normal(0, 3, arr.shape)
+            return np.clip(arr, 0, 255).astype(np.uint8)
+
+        mono_hits = 0
+        normal_false_positives = 0
+        worst_normal = 0.0
+        for product in range(10):
+            w_mm, h_mm = 80, 40
+            ref_rgb = cv2.resize(
+                np.asarray(_draw_face(product, w_mm, h_mm, True)),
+                (w_mm * 8, h_mm * 8),
+                interpolation=cv2.INTER_AREA,
+            )
+            ref_mono = to_grayscale_rgb(ref_rgb)
+            q_normal = to_grayscale_rgb(degrade(_draw_face(product, w_mm, h_mm, True), w_mm, h_mm))
+            n_score = damage_score(q_normal, [ref_mono])[0]
+            worst_normal = max(worst_normal, n_score)
+            if n_score > MIN_AREA:
+                normal_false_positives += 1
+            for kind in DAMAGES:
+                q_dmg = to_grayscale_rgb(
+                    degrade(_draw_face(product, w_mm, h_mm, True, kind, product * 7 + 3), w_mm, h_mm)
+                )
+                if damage_score(q_dmg, [ref_mono])[0] > MIN_AREA:
+                    mono_hits += 1
+
+        self.assertGreaterEqual(mono_hits, 28, f"흑백 파손 검출 {mono_hits}/30건 (< 28)")
+        self.assertEqual(normal_false_positives, 0, f"흑백 정상 오탐 {normal_false_positives}건 (최대 {worst_normal:.4f})")
 
     def test_resolve_color_appearance_skips_mono_and_uses_color_fallback_or_unavailable(self) -> None:
         gal = Gallery()
