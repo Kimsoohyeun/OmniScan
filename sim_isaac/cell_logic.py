@@ -492,21 +492,30 @@ def view_pose(arm, cam: dict, point, normal, corners, body: dict, keep_out: list
 
 
 # ---- 판정 (계획서 3.1) ----
-def judge(code: str | None, db: dict[str, int], appearance: tuple[int | None, float], normal_threshold: float,
-          damaged: bool = False) -> dict:
+def judge(code: str | None, db: dict[str, int], appearance: tuple[int | None, float | None], normal_threshold: float,
+          damaged: bool = False, *, appearance_unavailable: bool = False) -> dict:
     """바코드 결과와 외관 비교로 판정한다.
 
     appearance: (외관이 가장 비슷한 등록 상품, 유사도). 유사도가 normal_threshold 이상이면 '비슷함'으로 본다.
     damaged: 바코드 면을 등록 사진과 자리별로 비교해 파손 자국을 찾았는가 (surface_check). 전체 유사도로는 파손이 드러나지 않는다.
+    appearance_unavailable: 흑백 입력 등으로 외관 비교 자체가 불가능한가. 참이거나 유사도가 None이면
+      조용히 normal이나 item_damage로 바꾸지 않고 hold로 남긴다(확인된 파손은 item_damage, 미등록 바코드는 new_product).
     """
     similar, score = appearance
+    unavailable = appearance_unavailable or score is None
     if code is not None and code in db:
         product = db[code]
-        if similar == product and score >= normal_threshold and not damaged:
+        if damaged:
+            return {"result": "item_damage", "product": product}
+        if unavailable:
+            return {"result": "hold", "product": product, "reason": "appearance_unavailable"}
+        if similar == product and score >= normal_threshold:
             return {"result": "normal", "product": product}
         return {"result": "item_damage", "product": product}
     if code is not None:
         return {"result": "new_product", "product": None, "code": code}
+    if unavailable:
+        return {"result": "hold", "product": None, "reason": "appearance_unavailable"}
     if similar is not None and score >= normal_threshold:
         return {"result": "barcode_damage", "product": similar}
     return {"result": "hold", "product": None}
@@ -584,6 +593,11 @@ def self_test() -> None:
     assert judge(None, {"1": 1}, (1, 0.9), 0.8)["result"] == "barcode_damage"
     assert judge(None, {"1": 1}, (None, 0.0), 0.8)["result"] == "hold"
     assert judge("1", {"1": 1}, (1, 0.9), 0.8, damaged=True)["result"] == "item_damage"
+    assert judge("1", {"1": 1}, (None, None), 0.8)["result"] == "hold"
+    assert judge("1", {"1": 1}, (1, 0.9), 0.8, appearance_unavailable=True)["result"] == "hold"
+    assert judge("1", {"1": 1}, (None, None), 0.8, damaged=True)["result"] == "item_damage"
+    assert judge("9", {"1": 1}, (None, None), 0.8)["result"] == "new_product"
+    assert judge(None, {"1": 1}, (None, None), 0.8)["result"] == "hold"
     gal = Gallery()
     gal.add(np.array([1.0, 0]), 1, (80, 40, 40))
     gal.add(np.array([0.9, 0.1]), 2, (60, 40, 25))

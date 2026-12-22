@@ -30,7 +30,7 @@ from sim_isaac.handling import (  # noqa: E402
     record_roll,
     save_cards,
 )
-from sim_isaac.vision.extractors import normalize_camera_mode  # noqa: E402
+from sim_isaac.vision.extractors import is_monochrome, normalize_camera_mode  # noqa: E402
 from sim_isaac.vision.unknown import UNAVAILABLE_MONOCHROME, AppearanceMatcher, calibrate  # noqa: E402
 
 LOOK = {
@@ -157,6 +157,56 @@ class TopCameraGuesser:
         if self.count_for(decision.label) < self.min_refs:
             return TopGuess(None, decision.score, decision.threshold, decision.nearest, reason="insufficient_refs")
         return TopGuess(decision.label, decision.score, decision.threshold, decision.nearest, reason=None)
+
+
+@dataclass(frozen=True)
+class AppearanceResolution:
+    """외관 비교 결과와 출처. 흑백 영상만 있으면 unavailable=True(판정 불가)로 남긴다."""
+
+    appearance: tuple[int | None, float | None]
+    unavailable: bool
+    source: str | None = None
+    reason: str | None = None
+
+
+def _parse_product_int(label: str | None) -> int | None:
+    if not label:
+        return None
+    text = label[len("product:"):] if label.startswith("product:") else label
+    return int(text) if text.isdigit() else None
+
+
+def resolve_color_appearance(
+    color_candidates: list[tuple[str, np.ndarray, np.ndarray | None, str]],
+    gallery,
+    size_mm: tuple[float, float, float] | None,
+    *,
+    feature_fn,
+    top_guesser: TopCameraGuesser | None = None,
+    top_feature: np.ndarray | None = None,
+    top_camera_mode: str = "color",
+) -> AppearanceResolution:
+    """컬러 영상(검사·턴테이블·손목 컬러·top)으로 외관을 비교한다. 흑백 영상은 쓰지 않는다.
+
+    color_candidates: [(camera_name, image, mask, camera_mode), ...] 우선순위 순.
+    """
+    if gallery is not None and getattr(gallery, "features", None) and feature_fn is not None:
+        for cam, image, mask, mode in color_candidates:
+            if image is None:
+                continue
+            if is_monochrome(image, camera_mode=mode):
+                continue
+            m = mask if mask is not None else np.ones(image.shape[:2], dtype=bool)
+            feat = feature_fn(image, m)
+            nearest, score = gallery.nearest(feat, size_mm)
+            return AppearanceResolution((nearest, score), unavailable=False, source=cam)
+    if top_guesser is not None and top_feature is not None:
+        guess = top_guesser.guess(top_feature, size_mm, camera="top", camera_mode=top_camera_mode)
+        if guess.accepted and guess.score is not None:
+            pid = _parse_product_int(guess.product)
+            if pid is not None:
+                return AppearanceResolution((pid, guess.score), unavailable=False, source="top")
+    return AppearanceResolution((None, None), unavailable=True, source=None, reason=UNAVAILABLE_MONOCHROME)
 
 
 def barcode_read_face(shown: list[dict], code: str | None) -> str | None:

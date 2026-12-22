@@ -16,9 +16,10 @@ for _p in (str(SIM_DIR), str(REPO_ROOT)):
     if _p not in sys.path:
         sys.path.insert(0, _p)
 
-from cell_logic import Box, judge  # noqa: E402
+from cell_logic import Box, Gallery, judge  # noqa: E402
 from config import load_config  # noqa: E402
-from prescan import PrescanFaceResult, face_toward  # noqa: E402
+from prescan import PrescanFaceResult, decode_ean13, face_toward  # noqa: E402
+from sim_isaac.box_model import _draw_face, ean13  # noqa: E402
 from sim_isaac.handling import (  # noqa: E402
     BoxPose,
     load_cards,
@@ -27,14 +28,17 @@ from sim_isaac.handling import (  # noqa: E402
     record_barcode,
     record_roll,
 )
+from sim_isaac.vision.extractors import is_monochrome, to_grayscale_rgb  # noqa: E402
 from stage2_logic import (  # noqa: E402
     LOOK,
     TopCameraGuesser,
     barcode_read_face,
+    resolve_color_appearance,
     rollable_faces,
     run_find_barcode,
     update_handling_cards,
 )
+from surface_check import MIN_AREA, damage_score  # noqa: E402
 
 
 def _rot_x(deg: float) -> np.ndarray:
@@ -438,6 +442,115 @@ class TestHandlingCardStage2Flow(unittest.TestCase):
         fast_cfg = load_config("workcell_stage2_fast.yaml")
         self.assertFalse((base_cfg.get("stage2") or {}).get("handling_cards", False))
         self.assertTrue(fast_cfg["stage2"]["handling_cards"])
+
+
+class TestMonoWristCamera(unittest.TestCase):
+    def test_mono_conversion_barcode_and_damage_check_on_synthetic_face(self) -> None:
+        code, _ = ean13(0)
+        color_ref = np.asarray(_draw_face(0, 80, 40, with_barcode=True).convert("RGB"))
+        color_dmg = np.asarray(_draw_face(0, 80, 40, with_barcode=True, damage="wet", seed=3).convert("RGB"))
+        mono_ref = to_grayscale_rgb(color_ref)
+        mono_dmg = to_grayscale_rgb(color_dmg)
+
+        self.assertEqual(mono_ref.shape, color_ref.shape)
+        self.assertTrue(is_monochrome(mono_ref))
+        self.assertTrue(np.array_equal(mono_ref[..., 0], mono_ref[..., 1]))
+        self.assertTrue(np.array_equal(mono_ref[..., 0], mono_ref[..., 2]))
+
+        # 흑백 3채널 영상에서 바코드 판독과 파손 확인이 동작한다
+        self.assertEqual(decode_ean13([mono_ref]), code)
+        self.assertEqual(damage_score(mono_ref, [mono_ref])[0], 0.0)
+        self.assertGreater(damage_score(mono_dmg, [mono_ref])[0], MIN_AREA)
+
+    def test_resolve_color_appearance_skips_mono_and_uses_color_fallback_or_unavailable(self) -> None:
+        gal = Gallery()
+        gal.add(np.array([1.0, 0.0], dtype=np.float32), 0, (80, 40, 40))
+        color_img = np.zeros((16, 16, 3), dtype=np.uint8)
+        color_img[:, :, 0] = 200
+        color_img[:, :, 2] = 40
+        mono_img = to_grayscale_rgb(color_img)
+
+        extract_calls = []
+
+        def fake_feat(img, mask):
+            extract_calls.append(img.shape)
+            return np.array([1.0, 0.0], dtype=np.float32)
+
+        # 흑백 입력만 있으면 특징 추출기를 부르지 않고 판정 불가로 남긴다
+        res_mono = resolve_color_appearance(
+            [("wrist", mono_img, None, "mono"), ("inspect", color_img, None, "mono")],
+            gal,
+            (80, 40, 40),
+            feature_fn=fake_feat,
+        )
+        self.assertTrue(res_mono.unavailable)
+        self.assertEqual(res_mono.appearance, (None, None))
+        self.assertEqual(len(extract_calls), 0)
+
+        # 컬러 inspect 영상이 있으면 흑백 wrist를 건너뛰고 컬러 inspect로 비교한다
+        res_ins = resolve_color_appearance(
+            [("wrist", mono_img, None, "mono"), ("inspect", color_img, None, "color")],
+            gal,
+            (80, 40, 40),
+            feature_fn=fake_feat,
+        )
+        self.assertFalse(res_ins.unavailable)
+        self.assertEqual(res_ins.source, "inspect")
+        self.assertEqual(res_ins.appearance[0], 0)
+        self.assertAlmostEqual(res_ins.appearance[1], 1.0)
+        self.assertEqual(len(extract_calls), 1)
+
+        # 5MP 컬러가 없고 top 컬러 등록 영상이 충분하면 top으로 대체한다
+        top_g = TopCameraGuesser(min_refs=2)
+        top_vec = np.array([1.0, 0.0], dtype=np.float32)
+        top_g.add_normal(top_vec, "product:0", (80, 40, 40))
+        top_g.add_normal(np.array([0.99, 0.14], dtype=np.float32), "product:0", (80, 40, 40))
+        res_top = resolve_color_appearance(
+            [("wrist", mono_img, None, "mono")],
+            Gallery(),
+            (80, 40, 40),
+            feature_fn=fake_feat,
+            top_guesser=top_g,
+            top_feature=top_vec,
+        )
+        self.assertFalse(res_top.unavailable)
+        self.assertEqual(res_top.source, "top")
+        self.assertEqual(res_top.appearance[0], 0)
+
+    def test_judge_handles_appearance_unavailable_without_silent_normal_or_damage(self) -> None:
+        db = {"2000000000008": 0}
+        # 등록 바코드 + 파손 없음 + 외관 판정 불가 → normal이나 item_damage가 아닌 hold
+        v_hold = judge("2000000000008", db, (None, None), 0.7, damaged=False)
+        self.assertEqual(v_hold["result"], "hold")
+        self.assertEqual(v_hold["product"], 0)
+        self.assertEqual(v_hold.get("reason"), "appearance_unavailable")
+
+        # 등록 바코드 + 파손 확인 + 외관 판정 불가 → item_damage 유지
+        v_dmg = judge("2000000000008", db, (None, None), 0.7, damaged=True)
+        self.assertEqual(v_dmg["result"], "item_damage")
+
+        # 미등록 바코드 + 외관 판정 불가 → new_product 유지
+        v_new = judge("2000000000099", db, (None, None), 0.7, damaged=False)
+        self.assertEqual(v_new["result"], "new_product")
+
+        # 바코드 없음 + 외관 판정 불가 → hold
+        v_none = judge(None, db, (None, None), 0.7, damaged=False)
+        self.assertEqual(v_none["result"], "hold")
+
+    def test_run_find_barcode_with_mono_wrist_does_not_repeat_scans(self) -> None:
+        # mono 손목은 feature=None을 반환하지만 중복 윗면 촬영 없이 정상 종료해야 한다
+        ops = FakeHandlingStage2Ops(barcode_face="bottom", mono_wrist=True)
+        code, feat, shown, on_top = run_find_barcode(ops, "pile0")
+        self.assertEqual(code, ops.code)
+        self.assertIsNone(feat)
+        self.assertTrue(on_top)
+        self.assertLessEqual(ops.scan_calls, 3)
+
+    def test_config_wrist_color_mode_default_color_and_fast_mono(self) -> None:
+        base_cfg = load_config("workcell_line.yaml")
+        fast_cfg = load_config("workcell_stage2_fast.yaml")
+        self.assertEqual(base_cfg["cameras"]["wrist"].get("color_mode", "color"), "color")
+        self.assertEqual(fast_cfg["cameras"]["wrist"]["color_mode"], "mono")
 
 
 if __name__ == "__main__":

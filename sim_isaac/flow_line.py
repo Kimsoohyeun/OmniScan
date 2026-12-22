@@ -85,6 +85,7 @@ from stage2_logic import (  # noqa: E402
     TopCameraGuesser,
     barcode_read_face,
     exit_place_x,
+    resolve_color_appearance,
     run_find_barcode,
     run_one_grip_flow,
     update_handling_cards,
@@ -95,7 +96,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
     sys.path.append(_REPO_ROOT)
 from sim_isaac.handling import BoxPose, load_cards, plan_handling  # noqa: E402
-from sim_isaac.vision.extractors import is_monochrome, normalize_camera_mode  # noqa: E402
+from sim_isaac.vision.extractors import is_monochrome, normalize_camera_mode, to_grayscale_rgb  # noqa: E402
 from sim_isaac.vision.harvest import format_product_label  # noqa: E402
 
 _extra = argparse.ArgumentParser()
@@ -409,8 +410,10 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.views: dict = {}
         self._hidden = None
         self.roll_limits: dict = {}
+        self.wrist_color_mode = "color"
         if not self.basic:
             self.wrist = cfg["cameras"]["wrist"]
+            self.wrist_color_mode = normalize_camera_mode(self.wrist.get("color_mode", "color")) or "color"
             self.body, self.own, self.riser = self.arm2_body()
             self.roll_limit(40.0, 40.0)
         self.cell.movies = []
@@ -778,6 +781,8 @@ class LineFlow(Stage1Planning, flow.Flow):
         arm.move(pose.q, 0.7)
         arm.wait(0.4)
         rgb = self.cell.shoot("wrist", subframes=24)["rgb"]
+        if self.wrist_color_mode == "mono":
+            rgb = to_grayscale_rgb(rgb)
         cam = self.cell.camera_model("wrist")
         b = self.cell.box(name)
         c, n, u, size_uv = face_frame(face, b.size)
@@ -1492,7 +1497,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             if c_eff not in self.db:
                 return True  # 신상품 바코드를 읽었다: 어차피 턴테이블로 가므로 남은 면은 건너뛴다
             pid = self.db[c_eff]
-            if appearance is not None and (appearance[0] != pid or appearance[1] < MATCH_THRESHOLD):
+            if appearance is not None and appearance[1] is not None and (appearance[0] != pid or appearance[1] < MATCH_THRESHOLD):
                 return True  # 외관 불일치로 이미 item_damage
             if not any(k[0] == pid and k[1] == "inspect" for k in self.ref_flats):
                 return True  # 검사 카메라 등록 사진이 없는 상품 (방금 등록한 신상품 등)
@@ -1525,12 +1530,17 @@ class LineFlow(Stage1Planning, flow.Flow):
             return code, code_face, shown, False, (box_in_grip, yaw0, turns)
         return code, code_face, shown, False
 
-    def scan(self, name: str) -> tuple[str | None, np.ndarray]:
-        """Arm 2 손목 카메라로 스캔 지점 박스의 윗면을 찍어, 알고 있는 박스 자세로 펴서 바코드를 읽고 외관 특징을 낸다."""
+    def scan(self, name: str) -> tuple[str | None, np.ndarray | None]:
+        """Arm 2 손목 카메라로 스캔 지점 박스의 윗면을 찍어, 알고 있는 박스 자세로 펴서 바코드를 읽고 외관 특징을 낸다.
+
+        cameras.wrist.color_mode가 mono면 바코드 판독·파손 확인은 흑백으로 하고 외관 특징은 뽑지 않는다(None).
+        """
         code, flat, _ = self.wrist_read(name, "up")
         if flat is None:
             raise RuntimeError(f"손목 카메라로 {name} 윗면을 볼 자세가 없다")
         self.last_flat = flat[FLAT_MARGIN:-FLAT_MARGIN, FLAT_MARGIN:-FLAT_MARGIN].copy()
+        if self.wrist_color_mode == "mono":
+            return code, None
         return code, self.features(flat, np.ones(flat.shape[:2], bool))
 
     def setup_db(self) -> None:
@@ -1564,7 +1574,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                 self.cell.wait(0.4)
                 self.seen_flats = (name, [])
                 _, feature = self.scan(name)
-                if gallery:
+                if gallery and feature is not None:
                     self.gallery.add(feature, p, size)
                     entries.append((feature, p, size))
                 self.wrist_read(name, "far")
@@ -1601,6 +1611,12 @@ class LineFlow(Stage1Planning, flow.Flow):
                     flat = flatten_face(rgb, cam, b.rot @ c + b.center, b.rot @ u, b.rot @ v, size_uv)
                     cropped = flat[FLAT_MARGIN:-FLAT_MARGIN, FLAT_MARGIN:-FLAT_MARGIN].copy()
                     self.ref_flats.setdefault((p, "inspect", cropped.shape[:2], face == self.cell.meta[name]["barcode"]), []).append(cropped)
+                    if self.wrist_color_mode == "mono" and self.features is not None:
+                        ins_mode = normalize_camera_mode(self.cfg["cameras"]["inspect"].get("color_mode", "color")) or "color"
+                        if not is_monochrome(flat, camera_mode=ins_mode):
+                            ins_feat = self.features(flat, np.ones(flat.shape[:2], bool))
+                            self.gallery.add(ins_feat, p, size)
+                            entries.append((ins_feat, p, size))
                     shots += 1
                     self.cell.teleport(name, self.cell.parking(self.cell.park_slot[name]), math.radians(self.cell.parking_yaw))
         self.cell.wait(0.3)
@@ -1815,7 +1831,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             for view in views:
                 if view["bbox"]:
                     self.gallery.add(self.features(view["rgb"], view["mask"]), new_id, size)
-            self.gallery.add(job.feature, new_id, size)
+            if job.feature is not None:
+                self.gallery.add(job.feature, new_id, size)
             barcode_faces = {f for f, _, _, hb in job.flats if hb}
             added_refs = 0
             if barcode_faces:
@@ -2652,12 +2669,38 @@ class LineFlow(Stage1Planning, flow.Flow):
                            f"읽은 값으로 판정한다", box=name, face=ins_face)
         return unrollable
 
-    def _evaluate_and_record(self, name: str, code: str | None, appearance: tuple[int | None, float],
+    def _evaluate_and_record(self, name: str, code: str | None, appearance: tuple[int | None, float | None],
                              shown: list[dict], note: str) -> tuple[dict, list]:
         """최종 파손 검사, 판정, 통계·판정 로그 기록을 수행한다 (기존 경로와 one-grip 경로 공용)."""
         m = self.cell.meta[name]
         damage, faces_checked, damage_face = 0.0, [], None
         seen_for_table = list(self.seen_flats[1]) if self.seen_flats is not None and self.seen_flats[0] == name else []
+        appearance_unavailable = appearance[1] is None
+        appearance_source = None
+        if appearance_unavailable:
+            ins_mode = normalize_camera_mode((self.cfg.get("cameras") or {}).get("inspect", {}).get("color_mode", "color")) or "color"
+            color_candidates = [
+                ("inspect", fl, None, ins_mode)
+                for _, v, fl, _ in seen_for_table
+                if v == "inspect"
+            ]
+            top_mode = normalize_camera_mode((self.cfg.get("cameras") or {}).get("top", {}).get("color_mode", "color")) or "color"
+            resolved = resolve_color_appearance(
+                color_candidates,
+                self.gallery,
+                m["size"],
+                feature_fn=self.features,
+                top_guesser=self.top_guesser,
+                top_feature=self._box_top_feature,
+                top_camera_mode=top_mode,
+            )
+            appearance = resolved.appearance
+            appearance_unavailable = resolved.unavailable
+            appearance_source = resolved.source
+            if appearance_unavailable:
+                note += " 외관 판정 불가(흑백 손목·컬러 영상 없음)"
+            elif appearance_source:
+                note += f" 외관 컬러 대체({appearance_source})"
         if code in self.db and seen_for_table:
             damage, faces_checked, damage_face = self.check_flats_damage(name, self.db[code], seen_for_table, save_imgs=True)
             if faces_checked:
@@ -2670,15 +2713,25 @@ class LineFlow(Stage1Planning, flow.Flow):
             self.final_barcode_reads[name] = True
         else:
             self.final_barcode_reads.setdefault(name, False)
-        verdict = judge(code, self.db, appearance, MATCH_THRESHOLD, damage > MIN_AREA)
+        verdict = judge(
+            code,
+            self.db,
+            appearance,
+            MATCH_THRESHOLD,
+            damage > MIN_AREA,
+            appearance_unavailable=appearance_unavailable,
+        )
         hurt = f"파손 {m['damage']}({m['damage_face']})" if m.get("damage") else "파손 없음"
+        app_txt = f"{appearance[0]} ({appearance[1]:.3f})" if appearance[1] is not None else "판정 불가"
+        extra_log = {"appearance_unavailable": True} if appearance_unavailable else {}
         log("판정", f"{name}(상품 {m['product']}, 바코드 {m['barcode']}, {hurt}): "
-                   f"{[s['face'] + ' ' + s['result'] for s in shown]}, 외관 {appearance[0]} ({appearance[1]:.3f}), "
+                   f"{[s['face'] + ' ' + s['result'] for s in shown]}, 외관 {app_txt}, "
                    f"바뀐 자리 {damage:.1%} → {verdict['result']}" + (f" ({note.strip()})" if note else ""),
-            box=name, verdict=verdict, shown=shown, appearance=appearance, damage=damage, damage_face=damage_face,
+            box=name, verdict=verdict, shown=shown, appearance=appearance,
+            damage=damage, damage_face=damage_face,
             faces_checked=faces_checked, again=self.reinducted.get(name, 0),
             first_pass_read=self.first_pass_reads.get(name, False),
-            final_read=self.final_barcode_reads.get(name, False))
+            final_read=self.final_barcode_reads.get(name, False), **extra_log)
         if self.handling_cards_enabled:
             card_product = (
                 format_product_label(verdict["product"])
@@ -2841,7 +2894,9 @@ class LineFlow(Stage1Planning, flow.Flow):
         if self.handling_cards_enabled and handling_plan is not None and handling_plan.use_hint:
             if barcode_read_face(shown, code) == handling_plan.target_face:
                 self.stats["handling_hint_hits"] += 1
-        appearance = self.gallery.nearest(feature, m["size"])  # 위 카메라로 잰 크기가 맞는 상품끼리 (크기는 정답값)
+        appearance: tuple[int | None, float | None] = (
+            self.gallery.nearest(feature, m["size"]) if feature is not None else (None, None)
+        )  # 위 카메라로 잰 크기가 맞는 상품끼리 (크기는 정답값). 흑백 손목이면 None(판정 불가)
         note = ""
         if code is None and name in self.tracked:
             code, note = self.tracked[name], f"바코드는 턴테이블에서 읽어 붙여 둔 {self.tracked[name]}"
@@ -2853,9 +2908,13 @@ class LineFlow(Stage1Planning, flow.Flow):
             else:
                 pid = self.db[code]
                 pre_damage, _, _ = self.check_flats_damage(name, pid, seen_now, save_imgs=False)
-                pre_verdict = judge(code, self.db, appearance, MATCH_THRESHOLD, pre_damage > MIN_AREA)
                 has_ins_refs = any(k[0] == pid and k[1] == "inspect" for k in self.ref_flats)
-                need_inspect = pre_verdict["result"] == "normal" and has_ins_refs
+                if appearance[1] is None:
+                    # 흑백 손목으로 아직 컬러 외관이 없으면 파손이 확정되지 않은 한 검사 카메라 컬러 촬영을 시도한다.
+                    need_inspect = (not (pre_damage > MIN_AREA)) and ("inspect" in self.cfg["cameras"])
+                else:
+                    pre_verdict = judge(code, self.db, appearance, MATCH_THRESHOLD, pre_damage > MIN_AREA)
+                    need_inspect = pre_verdict["result"] == "normal" and has_ins_refs
         if need_inspect and self.one_grip:
             b_pre = self.cell.box(name)
             gap = abs(self.cfg["turntable"]["center_xy"][0] - self.riser[0][0]) - 56
@@ -3478,12 +3537,16 @@ class LineFlow(Stage1Planning, flow.Flow):
             self.cell.teleport(name, (sx, sy, self.z0 + m["size"][2] / 2 + 1), self.scan_yaw + 0.3)
             self.cell.wait(0.5)
             _, f = self.scan(name)
-            for tag, gallery in (("처음 DB", self.gallery_start), ("끝난 뒤 DB", self.gallery)):
-                product, score = gallery.nearest(f, m["size"])
-                found = product if score >= MATCH_THRESHOLD else None
-                log("재인식", f"바코드를 가린 {name}(상품 {m['product']}, DB 번호 {answer}), {tag}: 가장 비슷한 상품 {product} "
-                             f"(유사도 {score:.3f}) → {'상품 ' + str(found) if found is not None else '모름'}",
-                    box=name, stage=tag, nearest=product, score=score, answer=answer, correct=found == answer)
+            if f is None:
+                log("재인식", f"바코드를 가린 {name}(상품 {m['product']}): 손목 카메라가 흑백이라 외관 판정 불가",
+                    box=name, answer=answer, appearance_unavailable=True)
+            else:
+                for tag, gallery in (("처음 DB", self.gallery_start), ("끝난 뒤 DB", self.gallery)):
+                    product, score = gallery.nearest(f, m["size"])
+                    found = product if score >= MATCH_THRESHOLD else None
+                    log("재인식", f"바코드를 가린 {name}(상품 {m['product']}, DB 번호 {answer}), {tag}: 가장 비슷한 상품 {product} "
+                                 f"(유사도 {score:.3f}) → {'상품 ' + str(found) if found is not None else '모름'}",
+                        box=name, stage=tag, nearest=product, score=score, answer=answer, correct=found == answer)
             self.cell.teleport(name, self.cell.parking(self.cell.park_slot[name]), math.radians(self.cell.parking_yaw))
             self.cell.wait(0.3)
         self.cell.arms["arm2"].park()
