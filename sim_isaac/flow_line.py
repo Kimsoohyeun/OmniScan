@@ -3372,6 +3372,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    exit_code = 0
     try:
         main()
     except Exception:
@@ -3380,6 +3381,7 @@ if __name__ == "__main__":
         traceback.print_exc()
         sys.stdout.flush()
         sys.stderr.flush()
+        exit_code = 1
         raise
     finally:
-        flow.ws.simulation_app.close()
+        flow.ws.simulation_app.close(exit_code=exit_code)

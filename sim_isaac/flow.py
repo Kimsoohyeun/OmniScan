@@ -1195,6 +1195,7 @@ def main() -> None:
 
 
 if __name__ == "__main__":
+    exit_code = 0
     try:
         main()
     except Exception:
@@ -1203,6 +1204,7 @@ if __name__ == "__main__":
         traceback.print_exc()  # 종료 과정에서 오류 내용이 사라지지 않게 먼저 출력한다
         sys.stdout.flush()
         sys.stderr.flush()
+        exit_code = 1
         raise
     finally:
-        ws.simulation_app.close()
+        ws.simulation_app.close(exit_code=exit_code)

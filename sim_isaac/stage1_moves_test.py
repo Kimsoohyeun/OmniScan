@@ -168,7 +168,14 @@ def main():
 
 
 if __name__ == "__main__":
+    exit_code = 0
     try:
         main()
+    except Exception:
+        import traceback
+
+        traceback.print_exc()
+        exit_code = 1
+        raise
     finally:
-        line.flow.ws.simulation_app.close()
+        line.flow.ws.simulation_app.close(exit_code=exit_code)
