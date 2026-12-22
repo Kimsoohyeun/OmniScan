@@ -9,6 +9,7 @@
 | [line_layout.png](line_layout.png) | 일렬 배치와 카메라 화면: 전체, 상부 카메라, 보조 카메라, Arm 2 손목 카메라 (턴테이블 카메라를 넣기 전) | workcell_scene.py --config workcell_line.yaml | 1b3a976 | 2026-12-14 | 727KB |
 | [overview.png](overview.png) | 작업 셀 전체 모습 (트레이 배치) | workcell_scene.py | 1b3a976 | 2026-12-14 | 373KB |
 | [stage2_bottom.png](stage2_bottom.png) | Stage 2: 든 박스의 바닥면을 검사 카메라에 보이고(왼쪽) 면을 펴서 읽음(오른쪽) | flow.py | 1b3a976 | 2026-12-14 | 462KB |
+| [stage1_new_moves.png](stage1_new_moves.png) | 같은 막힌 장면에서 기존 계획, 끝면 집기, 벨트 분리 전후를 위에서 본 그림. 손은 충돌 모양의 윤곽 (진한 색 손끝, 옅은 색 그 위의 손가락과 턱) | 밀집도 중간 시드 176의 시뮬레이션 자세 기록과 150mm 벨트 기하 계산 (실물 결과 아님) | 이 변경 | 2026-12-22 | 130KB |
 | [line_cell_overview.jpg](line_cell_overview.jpg) | 일렬 배치 셀 전체: Arm 1(노랑), Arm 2(주황), 턴테이블, 12° 경사 뒤집기 받침, 검사 카메라 받침, 짧은 손가락 | flow_line.py 기본 더미, 턱 충돌 상자 수정 코드(8cebc2c) | 84f7481+수정 | 2026-12-15 | 49KB |
 | [line_lined_up_top.jpg](line_lined_up_top.jpg) | Arm 1이 더미를 벨트 위에 한 줄로 늘어놓은 뒤 위에서 본 모습 | flow_line.py 기본 더미, 8cebc2c | 84f7481+수정 | 2026-12-15 | 40KB |
 | [inspect_wet_stain_found.jpg](inspect_wet_stain_found.jpg) | 검사 카메라로 본 끝면에서 얼룩 파손을 찾은 결과. 빨간 곳이 등록 사진과 다른 자리(32.4%) | trials seed 8 pile1, 8cebc2c | 84f7481+수정 | 2026-12-15 | 11KB |

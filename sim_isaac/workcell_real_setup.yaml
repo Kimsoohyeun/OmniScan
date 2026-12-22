@@ -2,7 +2,30 @@
 # basic --workcell sim_isaac/workcell_real_setup.yaml --prepare-only로 적용 장비와 입력을 확인한다.
 base: workcell_line.yaml
 
-# 실측 뒤 arm_riser, arm1.axis_xy/facing, 벨트 길이·폭·속도·downhill_deg를 기록한다.
+# 설치 뒤 arm_riser, arm1.axis_xy/facing, 벨트 속도·downhill_deg를 기록한다.
 # cameras.top의 eye/target/up은 벨트 좌표로 보정하고, 같은 해상도의 RGB-D 내부 행렬을 기록한다.
 # 측면 RGB-D를 추가하면 cameras.support도 별도로 보정한다.
 # base의 항목은 같은 최상위 키 단위로 덮어쓰므로 belt, arm1, cameras는 기존 항목을 함께 복사한다.
+
+belt:
+  center_x: 0
+  length: 455
+  width: 85
+  speed: 70  # Isaac 기준. 실물 속도는 별도 측정한다.
+  side_ledge_mm: 7  # 벨트 분리에서 상자가 고무면 옆 강재 턱(폭 약 7.5~8.5mm) 위로 나와도 되는 폭
+  guide_mm: [7.5, 8]  # 옆 가이드: 벨트 가장자리에서 떨어진 거리, 벨트 윗면 위 높이. Arm 1 손끝이 이보다 낮게 넘어가는 집기를 뺀다
+
+arm1:
+  axis_xy: [-125, 150]  # 설치 전 시뮬레이션 기준
+  facing: -90
+  park_pan: 90
+  pusher: null
+  fork: [24, 8]  # 손끝 폭, 손가락 한 판의 두께 (mm)
+
+stage1:
+  belt_split: true  # 10분 실물 시험을 통과하지 못하면 끈다.
+  end_grasp_max_mm: 50
+  end_grasp_clear_mm: 20
+  finger_span_mm: 24
+  retry_after_ready: true  # 막히면 사람을 부르기 전에 줄 선 상자부터 처리하고 다시 시도한다.
+  push_edge_margin_mm: 0  # 고무면 옆에 8.5mm 강재 턱. 가이드 윗면은 고무면 위 8mm.
