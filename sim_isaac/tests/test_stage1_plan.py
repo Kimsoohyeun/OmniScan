@@ -301,6 +301,24 @@ class HandClearTest(unittest.TestCase):
             target = self.box("a", 20, 0, (50, 40, height))
             self.assertEqual(self.plan.fork_push(self.push(target), [target]) is not None, allowed)
 
+    def test_open_jaw_of_end_grasp_misses_the_neighbors(self):
+        target = self.box("a", 20, 0)
+
+        def yaws(gap):  # 끝면에서 앞(+x)으로 gap만큼 떨어진 이웃이 있을 때의 끝면 집기 방향
+            ahead = self.box("ahead", 20 + 50 + gap, 0)
+            return {round(float(np.cos(g.finger_yaw))) for g in self.plan.arm1_grasps(target, [target, ahead]) if g.end_width}
+
+        self.assertEqual(yaws(32), {1, -1})
+        self.assertEqual(yaws(22), {-1})  # 벌린 턱은 끝면에서 30mm까지 나와 고정 손가락만 이웃 쪽에 둘 수 있다
+
+    def test_place_of_end_grasp_leaves_room_for_the_open_jaw(self):
+        target = self.box("a", -120, 0)
+        grasps = [g for g in self.plan.arm1_grasps(target, [target]) if g.end_width]
+        self.assertTrue(grasps)
+        for gap, allowed in ((22, False), (32, True)):
+            around = [self.box("ahead", 20 + 50 + gap, 0), self.box("behind", 20 - 50 - gap, 0)]
+            self.assertEqual(bool(self.plan.placement_grasps(target, grasps, [target, *around], 20)), allowed)
+
     def test_low_fingers_stay_inside_the_belt_guide(self):
         self.cfg["belt"].update(width=85, guide_mm=self.guide)
         target = self.box("a", -120, 20)

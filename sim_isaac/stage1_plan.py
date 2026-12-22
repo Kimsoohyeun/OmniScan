@@ -11,9 +11,9 @@ import perception as perc
 from belt_split import split_options
 from cell_logic import (FINGER_SPAN, FIXED_CLEAR, MAX_TILT, MOVING_CLEAR, PUSH_GAP, Box, Push, Tray,
                         _blocked, _sep_axis_overlap, covered, grasps, grip_depth, moved, pushes, rect)
-from hand_clear import LIFT, NEIGHBOR_TOL, TARGET_TOL, overlap, place_hand
+from hand_clear import LIFT, NEIGHBOR_TOL, TARGET_TOL, overlap, place_hand, worst_overlap
 from place_path import BELT_CLEAR, CLEAR_ABOVE, high_place_candidates, release_offset
-from so101 import FIXED_GAP, GRIP_DEPTH, JAW_CLOSED, OPEN_GAP, finger_spec, hand_parts, jaw_angle, jaw_gap_limits, pusher_tcp, rot_z
+from so101 import FIXED_GAP, GRIP_DEPTH, JAW_CLOSED, OPEN_GAP, end_open_gap, finger_spec, hand_parts, jaw_angle, jaw_gap_limits, pusher_tcp, rot_z
 
 LINE_GAP = 20.0  # 늘어놓을 때 앞뒤 박스 사이 (벨트 방향)
 LINE_GAP_TIGHT = 10.0  # LINE_GAP으로 놓을 자리가 없을 때의 간격
@@ -254,6 +254,15 @@ class Stage1Planning:
             total += self._poly_overlap_area(fixed_poly, fp) + self._poly_overlap_area(moving_poly, fp)
         return total
 
+    def _end_hand_free(self, width: float, point, finger_yaw: float, others: list[Box], picking: bool) -> bool:
+        """끝면을 잡거나 놓으려고 벌린 손이 다른 상자를 치지 않는가. 집을 때는 고정 손가락을 FIXED_GAP만큼 띄우고 내려와 붙이고,
+        놓을 때는 붙인 채로 벌리고 올라온다. 벌린 턱은 끝면에서 약 30mm까지 나온다."""
+        spec = finger_spec(self.cfg)
+        parts = hand_parts(jaw_angle(end_open_gap(width, spec[0]), spec[0]), *spec)
+        shift = np.array([math.cos(finger_yaw), math.sin(finger_yaw), 0.0]) * (FIXED_GAP if picking else 0.0)
+        hand = place_hand(parts, np.asarray(point, float) - shift, finger_yaw, self.grip_offset(width))
+        return worst_overlap(hand, [(b, motion) for b in others for motion in (np.array([0, 0, -LIFT]), -shift)]) <= NEIGHBOR_TOL
+
     def arm1_grasps(self, b: Box, boxes: list[Box], max_tilt: float = MAX_TILT) -> list:
         """Arm 1이 닿고 푸셔 판 자리까지 빈 집기. 기본 깊이로 막히면 얕은 깊이로 다시 찾는다. --no-push면 푸셔 판 자리 확인을 끈다."""
         side, end = [], []
@@ -265,7 +274,8 @@ class Stage1Planning:
             if not side:
                 side = [g for g in out if g.end_width is None]
             if not end:
-                end = [g for g in out if g.end_width is not None]
+                end = [g for g in out if g.end_width is not None
+                       and self._end_hand_free(g.end_width, g.point, g.finger_yaw, [o for o in boxes if o.id != b.id], True)]
             if side and (end or not self.cfg.get("stage1", {}).get("end_grasp_max_mm")):
                 break
         return side + end
@@ -541,7 +551,10 @@ class Stage1Planning:
                 lift_goal -= 5
             start[2] = max(start[2], lift_goal)
             release = lambda p, fy: release_offset(kin, self.grip_offset, p, fy, width)  # noqa: E731
-            if high_place_candidates(kin, tcp, release, start, g.finger_yaw, goal, 0.0, held, offset, turns, want):
+            ways = high_place_candidates(kin, tcp, release, start, g.finger_yaw, goal, 0.0, held, offset, turns, want)
+            others = [o for o in boxes if o.id != b.id]
+            # 놓는 방향은 실행할 때 다시 고르므로 가능한 방향 모두에서 손을 벌릴 자리가 있어야 한다.
+            if ways and (g.end_width is None or all(self._end_hand_free(width, way[1], way[0], others, False) for way in ways)):
                 valid.append(g)
         return valid
 

@@ -142,6 +142,11 @@ def jaw_gap_limits(trim: float = 0.0) -> tuple[float, float]:
     return float(gaps[0]), float(gaps[-1])
 
 
+def end_open_gap(width: float, trim: float = 0.0) -> float:
+    """끝면 집기에서 내려갈 때와 놓을 때 벌리는 간격 (mm)."""
+    return min(width + 2 * FIXED_GAP, jaw_gap_limits(trim)[1])
+
+
 @dataclass(frozen=True)
 class UrdfJoint:
     name: str

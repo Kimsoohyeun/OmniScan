@@ -35,3 +35,8 @@ def overlap(part, box, motion=(0.0, 0.0, 0.0)) -> float:
     axes = axes[:, norm > 1e-6] / norm[norm > 1e-6]
     reach = half @ np.abs(rot.T @ axes) + b_half @ np.abs(b_rot.T @ axes) + np.abs(motion @ axes) / 2
     return float((reach - np.abs((box.center + motion / 2 - center) @ axes)).min())
+
+
+def worst_overlap(hand, moves) -> float:
+    """moves: [(상자, 상자가 손에 대해 움직이는 거리)]. 상자가 없으면 -inf."""
+    return max((overlap(part, box, motion) for box, motion in moves for part in hand), default=-np.inf)

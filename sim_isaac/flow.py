@@ -42,7 +42,7 @@ from isaacsim.core.experimental.prims import RigidPrim
 from pxr import Gf, PhysxSchema, UsdPhysics
 from scan_test import flatten_top
 from place_path import CLEAR_ABOVE, arc_points, high_place_candidates, release_offset
-from so101 import FIXED_GAP, GRIP_DEPTH, OPEN_GAP, collision_boxes, finger_spec, grip_offset, jaw_angle, jaw_gap_limits, pusher_tcp, rot_z
+from so101 import FIXED_GAP, GRIP_DEPTH, OPEN_GAP, collision_boxes, end_open_gap, finger_spec, grip_offset, jaw_angle, pusher_tcp, rot_z
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--boxes", type=int, default=99, help="이 개수만큼 집으면 멈춘다")
@@ -447,7 +447,7 @@ class Flow:
         return OPEN_GAP
 
     def end_open_gap(self, width: float) -> float:
-        return min(width + 2 * FIXED_GAP, jaw_gap_limits(self.finger_trim)[1])
+        return end_open_gap(width, self.finger_trim)
 
     def tcp_of(self, name: str) -> np.ndarray:
         return self.grip_offset(self.held_dims(name)[0])
