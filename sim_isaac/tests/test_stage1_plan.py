@@ -9,6 +9,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from belt_split import split_options
 from cell_logic import Box, Grasp, Tray, pushes
 from config import load_config
+from replay_rgbd import Replay
+from so101 import (JAW_ORIGIN_RPY, JAW_ORIGIN_XYZ, So101, finger_spec, hand_parts, load_joints, model_dir,
+                   rpy_matrix)
 from stage1_plan import Stage1Planning, stall_action
 
 
@@ -150,3 +153,62 @@ class NarrowBeltTest(unittest.TestCase):
         # 뒤에 닿는 상자가 예상 통과 영역에 있으면 손가락을 내릴 수 없다.
         rear = self.box("rear", -56, -17.5)
         self.assertFalse(plans([target, side, rear]))
+
+
+class ForkPoseTest(unittest.TestCase):
+    """계획한 손가락 자리와 순기구학으로 구한 실제 손가락 자리를 비교한다. 시험용 URDF에는 턱이 없어 턱은 so101의 상수로 본다."""
+
+    AT = np.array([-200.0, 20.0])  # 네 방향 모두 팔이 닿는 자리
+
+    def setUp(self):
+        self.cfg = load_config(Path(__file__).resolve().parents[1] / "workcell_real_setup.yaml")
+        self.cfg["equipment_profile"] = "basic"
+        arm = self.cfg["arm1"]
+        trim, _ = finger_spec(self.cfg)
+        self.kin = So101(arm["axis_xy"], arm["facing"], self.cfg["plane_height"] + self.cfg["arm_riser"],
+                         urdf=Path(__file__).parent / "fixtures/so101_new_calib.urdf", finger_trim=trim)
+        self.plan = Replay(self.cfg, self.kin)
+
+    def extents(self, direction, gap):
+        """손을 이루는 상자마다 기준점에서 본 (미는 방향 최소, 최대, 옆 방향 최소, 최대)."""
+        point = np.array([*self.AT, self.plan.z0 + 13])
+        yaw, tcp = self.plan.fork_pose(direction, gap)
+        q = self.kin.solve_down(point, yaw, tcp)
+        self.assertIsNotNone(q)
+        hand = self.kin.links(q)["gripper_link"]
+        out = {}
+        for name, center, rot, half in hand_parts(self.plan.fork_jaw(gap), *finger_spec(self.cfg)):
+            mid = (hand[:3, :3] @ center + hand[:3, 3] - point)[:2]
+            axes = (hand[:3, :3] @ rot)[:2]
+            side = np.array([-direction[1], direction[0]])
+            out[name] = [mid @ axis + sign * np.abs(axis @ axes) @ half for axis in (direction, side) for sign in (-1, 1)]
+        return out
+
+    def test_fingers_stay_behind_the_contact_face(self):
+        depth, thickness = self.cfg["arm1"]["fork"]
+        cases = [(d, gap) for d in ((1, 0), (-1, 0), (0, 1), (0, -1)) for gap in (14.0, 24.0, 40.0)]
+        cases += [((1, 0), 0.0), ((-1, 0), 0.0)]  # 벨트 분리: 손가락을 닫고 ±x로 받친다
+        for direction, gap in cases:
+            with self.subTest(direction=direction, gap=gap):
+                parts = self.extents(np.array(direction, float), gap)
+                self.assertAlmostEqual(max(v[1] for k, v in parts.items() if k not in ("palm", "jaw_root")), 0.0, delta=0.1)
+                for name in ("pad", "finger", "jaw_pad", "jaw"):
+                    back, front, _, _ = parts[name]
+                    self.assertGreater(front, -2.5, name)  # 손끝 패드는 턱보다 2mm 들어가 있다
+                    self.assertLess(front, 0.1, name)
+                    self.assertGreater(back, -depth, name)
+                # 고정 손가락은 계획한 손가락 한 판의 자리 안에 있다.
+                _, _, right, left = parts["pad"]
+                near, far = sorted((abs(right), abs(left)))
+                self.assertGreater(near, gap / 2 - 0.1)
+                self.assertLess(far, gap / 2 + thickness)
+
+    def test_jaw_constant_matches_model(self):
+        try:
+            joint = load_joints(model_dir() / "so101_new_calib.urdf").get("moving_jaw_so101_v1_link")
+        except FileNotFoundError:
+            joint = None
+        if joint is None:
+            self.skipTest("턱이 있는 SO-101 모델이 없다")
+        np.testing.assert_allclose(joint.origin[:3, 3], JAW_ORIGIN_XYZ, atol=1e-6)
+        np.testing.assert_allclose(joint.origin[:3, :3], rpy_matrix(*JAW_ORIGIN_RPY), atol=1e-9)

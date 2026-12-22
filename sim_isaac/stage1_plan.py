@@ -11,7 +11,7 @@ from belt_split import split_options
 from cell_logic import (FINGER_SPAN, FIXED_CLEAR, MAX_TILT, MOVING_CLEAR, PUSH_GAP, Box, Push, Tray,
                         _blocked, _sep_axis_overlap, covered, grasps, grip_depth, moved, pushes, rect)
 from place_path import BELT_CLEAR, CLEAR_ABOVE, high_place_candidates, release_offset
-from so101 import FIXED_GAP, GRIP_DEPTH, OPEN_GAP, pusher_tcp, rot_z
+from so101 import FIXED_GAP, GRIP_DEPTH, JAW_CLOSED, OPEN_GAP, finger_spec, hand_parts, jaw_angle, jaw_gap_limits, pusher_tcp, rot_z
 
 LINE_GAP = 20.0  # 늘어놓을 때 앞뒤 박스 사이 (벨트 방향)
 LINE_GAP_TIGHT = 10.0  # LINE_GAP으로 놓을 자리가 없을 때의 간격
@@ -280,12 +280,19 @@ class Stage1Planning:
         sweep = rect(center, d, side, (span - b0 + b1) / 2, half_w)
         return not _blocked(sweep, low_z, boxes, p.box_id, self.tray)
 
+    def fork_jaw(self, gap: float) -> float:
+        """두 손가락을 gap(mm)만큼 벌리는 그리퍼 관절각. 만들 수 있는 가장 좁은 간격보다 좁으면 끝까지 닫는다."""
+        trim, _ = finger_spec(self.cfg)
+        return jaw_angle(gap, trim) if gap > jaw_gap_limits(trim)[0] else JAW_CLOSED
+
     def fork_pose(self, direction, gap):
-        """나란히 선 두 손가락의 앞면 가운데를 TCP로 쓴다."""
-        span, _ = self.cfg["arm1"]["fork"]
-        yaw = math.atan2(direction[1], direction[0]) + math.pi / 2
+        """나란히 선 두 손가락의 앞면(미는 쪽) 가운데를 TCP로 쓴다. 손의 나머지는 미는 방향의 반대쪽에 있다."""
+        yaw = math.atan2(direction[1], direction[0]) + math.pi / 2  # gripper_link의 -y가 미는 방향이 된다
         tcp = self.grip_offset(gap).copy()
-        tcp[1] += span / 2
+        # 가장 앞으로 나온 손가락 면. 턱이 손끝 패드보다 2mm 앞서 나온다
+        tcp[1] = min(center[1] - np.abs(rot[1]) @ half
+                     for name, center, rot, half in hand_parts(self.fork_jaw(gap), *finger_spec(self.cfg))
+                     if name not in ("palm", "jaw_root"))
         tcp[2] += 4 - GRIP_DEPTH
         return yaw, tcp
 
@@ -401,7 +408,7 @@ class Stage1Planning:
         kin = self.kinematics["arm1"]
 
         def reaches_gate(point, direction):
-            # 밀 때와 반대로 막대의 뒤쪽 면이 상자와 맞닿는다.
+            # 상자가 벨트를 타고 오는 쪽(-direction)이 손가락 앞면이다.
             yaw, tcp = self.fork_pose(np.array([-direction, 0.0]), 0.0)
             return all(kin.solve_down([*point, self.z0 + 12 + up], yaw, tcp) is not None
                        for up in range(0, 71, 5))

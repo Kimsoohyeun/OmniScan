@@ -21,6 +21,7 @@ import math
 import os
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 
 import numpy as np
@@ -42,6 +43,10 @@ GRIP_DEPTH = 14.3  # 손가락 끝에서 잡는 점까지. 40mm 박스를 잡을
 JAW_ANGLE_DEG = (-10, 0, 10, 20, 30, 40)
 JAW_CLEAR_MM = (1.9, 15.8, 28.5, 37.8, 47.8, 59.8)
 _JAW_TABLE_CACHE: dict[float, tuple[np.ndarray, np.ndarray]] = {}
+JAW_CLOSED = math.radians(-10)  # 그리퍼를 끝까지 닫는 목표각 (관절 하한)
+# gripper_link에서 본 움직이는 턱 관절의 자리 (공식 URDF의 값, mm와 rad). 턱 링크를 뺀 모델(CI의 시험용 URDF)에서 쓴다
+JAW_ORIGIN_XYZ = (20.2, 18.8, -23.4)
+JAW_ORIGIN_RPY = (1.5708, -5.24284e-08, -1.41553e-15)
 
 
 def finger_spec(cfg: dict) -> tuple[float, float | None]:
@@ -86,11 +91,25 @@ def wrap(a: float) -> float:
     return math.pi - (math.pi - a) % (2 * math.pi)
 
 
+def jaw_origin() -> np.ndarray:
+    """gripper_link에서 본 움직이는 턱 관절의 자세 (4, 4). 모델에 턱이 있으면 그 값, 없으면 위 상수."""
+    try:
+        joint = load_joints(model_dir() / "so101_new_calib.urdf").get("moving_jaw_so101_v1_link")
+    except FileNotFoundError:
+        joint = None
+    if joint is not None:
+        return joint.origin
+    origin = np.eye(4)
+    origin[:3, :3] = rpy_matrix(*JAW_ORIGIN_RPY)
+    origin[:3, 3] = JAW_ORIGIN_XYZ
+    return origin
+
+
 def _jaw_table(trim: float) -> tuple[np.ndarray, np.ndarray]:
     """움직이는 턱을 trim만큼 줄였을 때 관절각(도) -> 두 손가락 사이 간격(mm) 표."""
     key = round(float(trim), 3)
     if key not in _JAW_TABLE_CACHE:
-        joint = load_joints(model_dir() / "so101_new_calib.urdf")["moving_jaw_so101_v1_link"]
+        origin = jaw_origin()
         _, center, size, _ = next(b for b in collision_boxes(trim)["moving_jaw_so101_v1_link"] if b[0] == "jaw_pad")
         corners = np.array([[x, y, z] for x in (-0.5, 0.5) for y in (-0.5, 0.5) for z in (-0.5, 0.5)]) * size + center
         degs = np.arange(-10.0, 81.0, 2.0)
@@ -98,7 +117,7 @@ def _jaw_table(trim: float) -> tuple[np.ndarray, np.ndarray]:
         for deg in degs:
             turn = np.eye(4)
             turn[:3, :3] = rot_z(math.radians(float(deg)))
-            jaw = joint.origin @ turn
+            jaw = origin @ turn
             g = corners @ jaw[:3, :3].T + jaw[:3, 3]
             clears.append(float(g[:, 0].min() - FIXED_FINGER_X))
         _JAW_TABLE_CACHE[key] = (degs, np.array(clears))
@@ -327,6 +346,18 @@ def collision_boxes(trim: float = 0.0, thickness: float | None = None) -> dict[s
             ("jaw_pad", (-8.3, -74.0 + trim, 19.0), (8.0, 16.0, 13.0), True),
         ]
     return out
+
+
+@lru_cache(maxsize=256)
+def hand_parts(jaw: float, trim: float = 0.0, thickness: float | None = None) -> list[tuple[str, np.ndarray, np.ndarray, np.ndarray]]:
+    """그리퍼 관절각이 jaw일 때 손을 이루는 충돌 상자 [(이름, 중심, 회전, 반 크기)]. gripper_link 좌표, mm.
+    손끝 쐐기 패드(wedge_pad)는 두 손가락 사이에 있어 넣지 않는다."""
+    turn = np.eye(4)
+    turn[:3, :3] = rot_z(jaw)
+    boxes = collision_boxes(trim, thickness)
+    return [(name, pose[:3, :3] @ np.array(center) + pose[:3, 3], pose[:3, :3], np.array(size) / 2)
+            for link, pose in (("gripper_link", np.eye(4)), ("moving_jaw_so101_v1_link", jaw_origin() @ turn))
+            for name, center, size, _ in boxes[link]]
 
 
 def wedge_pad(width: float, thick: float = 8.0, trim: float = 0.0) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
