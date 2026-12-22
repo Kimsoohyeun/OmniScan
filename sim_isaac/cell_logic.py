@@ -24,6 +24,9 @@ MAX_TILT = math.radians(15)
 GRASP_SHIFTS = (0, 5, -5, 10, -10, 15, -15, 20, -20, 25, -25)  # 박스 가운데에서 벗어나 잡는 거리 후보
 PUSH_DISTANCES = (30.0, 45.0)  # 계획서 6.2의 5번: 3~5cm만 밀고 다시 본다
 PUSH_GAP = 8.0  # 박스 면에서 이만큼 떨어진 곳에 푸셔를 내린다
+PUSH_OVERLAP_BASE = 1.0  # 떨어져 있던 이웃에 대한 기존 겹침 한도 (mm)
+PUSH_OVERLAP_SLACK = 0.5  # 맞닿은 이웃을 따라 밀 때 인지 오차 여유 (mm)
+PUSH_OVERLAP_LIMIT = 3.0  # 처음부터 많이 겹쳐 보여도 이 이상 파고든 채로 밀지 않는다 (mm)
 WALL_MARGIN = 3.0
 WALL_PUSH_CLEAR = 7.0  # 트레이 벽 위로 밀 때 벽 윗면에서 푸셔 기준점까지 높이 (기준점이 바닥보다 4mm 위라 벽 위로 3mm 뜸)
 MIN_PUSH_CONTACT = 10.0  # 벽 위로 밀 때 푸셔 기준점이 박스 윗면보다 최소 이만큼 아래여야 한다 (접촉 높이 14mm 이상)
@@ -140,6 +143,14 @@ def _sep_axis_overlap(p: np.ndarray, q: np.ndarray, margin: float = 0.0) -> bool
     return True
 
 
+def _overlap_depth(p: np.ndarray, q: np.ndarray) -> float:
+    """모든 분리축 중 가장 작은 겹침 깊이. 음수면 떨어져 있다."""
+    edges = np.concatenate([np.roll(poly, -1, axis=0) - poly for poly in (p, q)])
+    axes = np.column_stack((-edges[:, 1], edges[:, 0])) / (np.linalg.norm(edges, axis=1)[:, None] + 1e-12)
+    a, b = p @ axes.T, q @ axes.T
+    return float(np.minimum(a.max(axis=0) - b.min(axis=0), b.max(axis=0) - a.min(axis=0)).min())
+
+
 def rect(center, along, across, half_along: float, half_across: float) -> np.ndarray:
     c = np.asarray(center, float)
     return np.array([c + along * x + across * y for x, y in
@@ -228,6 +239,13 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
             continue
         if any(o.bottom > box.top - 8 and _sep_axis_overlap(box.footprint(), o.footprint(), -2) for o in boxes if o.id != box.id):
             continue
+        fp_before = box.footprint()
+        neighbors = []
+        for o in boxes:
+            if o.id != box.id and o.bottom < box.top - 8:
+                fp_other = o.footprint()
+                allowed = max(PUSH_OVERLAP_BASE, min(_overlap_depth(fp_before, fp_other) + PUSH_OVERLAP_SLACK, PUSH_OVERLAP_LIMIT))
+                neighbors.append((fp_other, allowed))
         along, across = box.axes()
         length, width, _ = box.dims
         heights = [push_height]
@@ -258,9 +276,7 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
                         fp = after.footprint()
                         outside = (np.abs(fp) > tray.half - WALL_MARGIN).any() if bounds is None else \
                             (fp[:, 0] < bounds[0]).any() or (fp[:, 0] > bounds[1]).any() or (fp[:, 1] < bounds[2]).any() or (fp[:, 1] > bounds[3]).any()
-                        if outside or \
-                                any(o.id != box.id and o.bottom < box.top - 8 and _sep_axis_overlap(fp, o.footprint(), -1)
-                                    for o in boxes):
+                        if outside or any(_sep_axis_overlap(fp, other, -allowed) for other, allowed in neighbors):
                             continue
                         sweep = rect(behind + d * (dist + PUSH_GAP) / 2, d, side, (dist + PUSH_GAP + blade_t) / 2, blade_w / 2)
                         clear_heights = [h for h in heights if not _blocked(sweep, h - 4 if fork_thickness else h, boxes, box.id, tray)]

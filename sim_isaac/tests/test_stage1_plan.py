@@ -12,6 +12,7 @@ from belt_split import split_options
 from cell_logic import PUSH_GAP, Box, Grasp, Push, Tray, pushes
 from config import load_config
 from hand_clear import overlap
+from push_learn import PlanSim
 from replay_rgbd import Replay
 from so101 import (FIXED_FINGER_X, JAW_CLOSED, JAW_ORIGIN_RPY, JAW_ORIGIN_XYZ, So101, finger_spec, hand_parts,
                    load_joints, model_dir, rpy_matrix)
@@ -44,6 +45,40 @@ class StallActionTest(unittest.TestCase):
         line, real = (load_config(root / f"workcell_{n}.yaml") for n in ("line", "real_setup"))
         self.assertFalse(line.get("stage1", {}).get("retry_after_ready", False))
         self.assertTrue(real["stage1"]["retry_after_ready"])
+
+
+class TouchingPushTest(unittest.TestCase):
+    def test_push_along_neighbor_respects_initial_overlap(self):
+        target = Box("target", 0, np.array([0., 0., 20.]), np.eye(3), (50, 40, 40))
+
+        def allowed(x, y):
+            side = replace(target, id="side", center=np.array([x, y, 20.]))
+            return bool(pushes([target, side], Tray(200., 0., 0.), 22., 14.3, (16, 24), 16.,
+                               graspable=lambda b, _: b.id == "target" and b.center[0] >= 19,
+                               distances=(20,), fork_thickness=8))
+
+        self.assertTrue(allowed(0, 38.8))  # 시작부터 1.2mm 겹친 옆면을 따라 민다
+        self.assertTrue(allowed(52, 39.2))  # 처음에는 떨어져 있고 민 뒤에도 겹침 허용 한도 이내
+        self.assertFalse(allowed(52, 38.0))  # 떨어진 이웃에 새로 2mm 파고든다
+        self.assertFalse(allowed(49.25, 38.5))  # 처음엔 0.75mm, 민 뒤엔 1.5mm
+        self.assertFalse(allowed(0, 36.9))  # 옆면을 따라 밀어도 3mm 넘는 겹침은 금지
+
+    def test_finished_box_blocks_push_in_recorded_stall(self):
+        cfg = load_config("workcell_stage2_fast.yaml")
+        real = load_config("workcell_real_setup.yaml")
+        cfg["stage1"] = dict(real["stage1"])
+        cfg["arm1"] = dict(real["arm1"], park_pan=90, pusher=None)
+        cfg["belt"] = dict(real["belt"], length=450, width=150, downhill_deg=2.7)
+        plan = PlanSim(cfg, lookahead=1)
+        plan.cfg = cfg
+        todo = [
+            Box("pile1", 1, np.array([-43.4, -9.6, 83.]),
+                np.array([[.9992, .0393, 0.], [-.0393, .9992, 0.], [0., 0., 1.]]), (150, 40, 40)),
+            Box("pile2", 3, np.array([-26.3, 30.2, 83.]), np.eye(3), (80, 40, 40)),
+        ]
+        done = Box("pile4", 2, np.array([184.7, .5, 83.]), rpy_matrix(0., 0., np.radians(1.64)), (50, 40, 40))
+        self.assertFalse(plan.push_options([*todo, done], todo))
+        self.assertEqual({p.box_id for p in plan.push_options(todo, todo)}, {"pile1"})
 
 
 class NarrowBeltTest(unittest.TestCase):
