@@ -72,6 +72,7 @@ class FakeHandlingStage2Ops:
         fail_first_roll: bool = False,
         inspect_drops: bool = False,
         mono_wrist: bool = False,
+        rot: np.ndarray | None = None,
     ) -> None:
         self.barcode_face = barcode_face
         self.code = code
@@ -80,8 +81,9 @@ class FakeHandlingStage2Ops:
         self.fail_first_roll = fail_first_roll
         self.inspect_drops = inspect_drops
         self.mono_wrist = mono_wrist
+        init_rot = np.eye(3) if rot is None else np.asarray(rot, dtype=float)
         self._box = Box(
-            "pile0", 0, np.array([125.0, 0.0, 60.0 + size[2] / 2.0]), np.eye(3), size, barcode=barcode_face or "none"
+            "pile0", 0, np.array([125.0, 0.0, 60.0 + size[2] / 2.0]), init_rot, size, barcode=barcode_face or "none"
         )
         self.events: list[tuple] = []
         self.scan_calls = 0
@@ -589,6 +591,110 @@ class TestHandlingCardStage2Flow(unittest.TestCase):
         source = (SIM_DIR / "flow_line.py").read_text(encoding="utf-8")
         self.assertNotIn("_inspect_hint_face", source)
         self.assertNotIn("def inspect_hint_face", source)
+
+    def test_exhaustive_hint_sweep_no_miss_coverage_and_no_extra_work(self) -> None:
+        # 바코드 6면 × 힌트 6면 × 상자 자세 8가지 × prescan 켬/끔 × 굴림 실패 유무 (1,152건)
+        # + 굴림 불가(roll_limit=40도) 6 × 6 × 8 × 2 (576건) 전수 검증
+        rots = [a @ b for a in (_rot_x(0), _rot_x(90), _rot_x(180), _rot_x(270)) for b in (np.eye(3), _rot_z(180))]
+
+        def run_case(
+            *,
+            bar: str,
+            hint: str | None,
+            rot: np.ndarray,
+            prescan: bool,
+            fail_first_roll: bool,
+            roll_limit_deg: float,
+        ) -> dict:
+            ops = FakeHandlingStage2Ops(
+                barcode_face=bar,
+                rot=rot,
+                fail_first_roll=fail_first_roll,
+                roll_limit_deg=roll_limit_deg,
+                mono_wrist=True,
+            )
+            plan = self._plan_for(hint, ops.box("pile0")) if hint is not None else None
+            code, _, shown, _ = run_find_barcode(ops, "pile0", prescan_enabled=prescan, handling_plan=plan)
+            ins_code, _, ins_shown, dropped = ops.show_at_inspect("pile0", known_code=code)
+            self.assertFalse(dropped)
+            final_code = code if code is not None else ins_code
+            return {
+                "found": final_code == ops.code,
+                "cov": frozenset(ops.seen_flats),
+                "total_views": len(shown) + len(ins_shown),
+                "rolls": ops.roll_calls,
+                "turns": ops.turn_around_calls,
+                "inspect_calls": ops.inspect_calls,
+                "current_near": face_toward(ops.box("pile0"), (0, 1, 0)),
+            }
+
+        for rot_idx, rot in enumerate(rots):
+            init_box = Box("pile0", 0, np.array([125.0, 0.0, 80.0]), rot, (80.0, 40.0, 40.0))
+            init_near = face_toward(init_box, (0, 1, 0))
+            for prescan in (False, True):
+                for fail_first_roll, roll_limit_deg in ((False, 66.0), (True, 66.0), (False, 40.0)):
+                    for bar in self.ALL_FACES:
+                        base = run_case(
+                            bar=bar,
+                            hint=None,
+                            rot=rot,
+                            prescan=prescan,
+                            fail_first_roll=fail_first_roll,
+                            roll_limit_deg=roll_limit_deg,
+                        )
+                        for hint in self.ALL_FACES:
+                            got = run_case(
+                                bar=bar,
+                                hint=hint,
+                                rot=rot,
+                                prescan=prescan,
+                                fail_first_roll=fail_first_roll,
+                                roll_limit_deg=roll_limit_deg,
+                            )
+                            ctx = dict(
+                                rot=rot_idx,
+                                prescan=prescan,
+                                fail_first_roll=fail_first_roll,
+                                roll_limit=roll_limit_deg,
+                                bar=bar,
+                                hint=hint,
+                            )
+                            # (가) 기존 탐색이 찾은 바코드를 힌트 때문에 놓치지 않는다
+                            if base["found"]:
+                                self.assertTrue(got["found"], f"바코드 누락: {ctx}")
+                            # 검사 카메라 중복 집기가 일어나지 않는다
+                            self.assertLessEqual(got["inspect_calls"], 1, f"검사 카메라 중복 집기: {ctx}")
+
+                            if hint == bar:
+                                # (나) 할 일 1의 파손 확인 면 조건
+                                missing = set(self.ALL_FACES) - set(got["cov"])
+                                if roll_limit_deg >= 60.0 and not fail_first_roll:
+                                    self.assertGreaterEqual(len(got["cov"]), 5, f"확인 면 부족: {ctx}, cov={got['cov']}")
+                                    self.assertTrue(
+                                        missing <= {init_near},
+                                        f"가까운 옆면 외 누락: {ctx}, missing={missing}, init_near={init_near}",
+                                    )
+                                else:
+                                    # 굴림 불가(roll_limit=40도) 또는 굴림 실패 시 힌트 없을 때보다 적게 보지 않거나
+                                    # 5면 이상(빠지는 면은 가까운 옆면 1개 이하)을 유지한다
+                                    ok_degraded = (len(got["cov"]) >= len(base["cov"])) or (
+                                        len(got["cov"]) >= 5 and len(missing) <= 1 and missing <= {init_near, got["current_near"]}
+                                    )
+                                    self.assertTrue(
+                                        ok_degraded,
+                                        f"굴림 불가·실패 확인 면 부족: {ctx}, got={len(got['cov'])}, base={len(base['cov'])}, missing={missing}",
+                                    )
+
+                                # (다) 힌트가 맞으면 본 면·굴림·돌리기가 기존보다 많지 않다
+                                self.assertLessEqual(
+                                    got["total_views"], base["total_views"], f"본 면 증가: {ctx}, {got} vs {base}"
+                                )
+                                self.assertLessEqual(
+                                    got["rolls"], base["rolls"], f"굴림 증가: {ctx}, {got} vs {base}"
+                                )
+                                self.assertLessEqual(
+                                    got["turns"], base["turns"], f"돌리기 증가: {ctx}, {got} vs {base}"
+                                )
 
     def test_long_box_and_unrollable_flat_box_with_hints(self) -> None:
         # 긴 상자(150x40x40): 힌트 적중/오답 모두 정상 동작
