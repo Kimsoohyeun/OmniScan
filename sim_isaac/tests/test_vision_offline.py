@@ -138,6 +138,38 @@ class OfflineVisionTest(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "백본"):
             load_cache(cache, extractor)
 
+    def test_embed_grayscale_converts_query_images_to_monochrome_rgb(self):
+        from sim_isaac.vision.extractors import embed_grayscale, is_monochrome
+
+        seen_mono = []
+
+        class ColorCheckExtractor:
+            name = "fixture"
+            dim = 2
+            spec_hash = "fixture-v1"
+
+            def extract(self, rgb, mask):
+                seen_mono.append(is_monochrome(rgb))
+                return np.array([float(rgb[..., 0].mean()), float(rgb[..., 2].mean())], dtype=np.float32)
+
+        trial = self.root / "rgb_run" / "stage3" / "pile1"
+        trial.mkdir(parents=True)
+        rgb = np.zeros((8, 9, 3), dtype=np.uint8)
+        rgb[:, :, 2] = 200  # BGR 기준 빨강 채널
+        mask = np.full(rgb.shape[:2], 255, dtype=np.uint8)
+        self.assertTrue(cv2.imwrite(str(trial / "view00.png"), rgb))
+        self.assertTrue(cv2.imwrite(str(trial / "view00_mask.png"), mask))
+        (trial / "label.json").write_text(json.dumps({
+            "box": "pile1", "result": "item_damage", "product": 1, "code": None,
+            "labeler": "빈 턴테이블과의 색 차이",
+            "views": [{"angle": 0, "image": "out/rgb_run/stage3/pile1/view00.png",
+                       "bbox": [0, 0, 8, 7], "iou": 0.9, "iou_depth": 0.9, "code": None}],
+        }), encoding="utf-8")
+        trials = load_dataset(self.root).trials
+        emb = embed_grayscale(trials, ColorCheckExtractor())
+        self.assertEqual(seen_mono, [True])
+        self.assertAlmostEqual(float(emb.vectors[0, 0]), float(emb.vectors[0, 1]))
+
     def test_gallery_reports_size_filter_and_cross_split_similarity(self):
         from sim_isaac.vision.dataset import TrialSplit
         from sim_isaac.vision.eval_baseline import evaluate

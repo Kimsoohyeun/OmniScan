@@ -28,6 +28,7 @@ class FeatureExtractor(Protocol):
 
 
 DEFAULT_BACKBONE = "resnet18-hsv"
+CAMERA_COLOR_MODES = ("color", "mono")
 _IMAGE_SIZE = 224
 _CROP_SPEC = (
     "inclusive bbox;empty mask=full;background=128;RGB224x224 INTER_AREA;"
@@ -37,6 +38,44 @@ _HSV_SPEC = (
     "masked HSV on original crop 12x4x4 [0,180)x[0,256)x[0,256);sqrt L1;"
     "L2 each;concat deep then HSV;scale 1/sqrt(2)"
 )
+
+
+def normalize_camera_mode(camera_mode: str | None) -> str | None:
+    """카메라 색상 설정을 검증하고 소문자로 정규화한다."""
+    if camera_mode is None:
+        return None
+    if not isinstance(camera_mode, str) or camera_mode.lower() not in CAMERA_COLOR_MODES:
+        raise ValueError(f"camera_mode는 {CAMERA_COLOR_MODES} 중 하나여야 합니다: {camera_mode!r}")
+    return camera_mode.lower()
+
+
+def is_monochrome(image: np.ndarray, *, camera_mode: str | None = None) -> bool:
+    """단일 채널, 세 채널이 모두 같은 영상, 또는 mono 카메라 설정이면 참이다."""
+    mode = normalize_camera_mode(camera_mode)
+    arr = np.asarray(image)
+    if arr.ndim == 2:
+        return True
+    if arr.ndim == 3 and arr.shape[2] == 1:
+        return True
+    if arr.ndim == 3 and arr.shape[2] >= 3:
+        if mode == "mono":
+            return True
+        return bool(np.array_equal(arr[..., 0], arr[..., 1]) and np.array_equal(arr[..., 0], arr[..., 2]))
+    raise ValueError(f"영상 형식이 올바르지 않습니다: shape={arr.shape}")
+
+
+def to_grayscale_rgb(image: np.ndarray) -> np.ndarray:
+    """오프라인 흑백 질의 평가를 위해 영상을 3채널 흑백(R=G=B)으로 바꾼다."""
+    arr = np.asarray(image)
+    if arr.ndim == 2:
+        gray = arr
+    elif arr.ndim == 3 and arr.shape[2] == 1:
+        gray = arr[..., 0]
+    elif arr.ndim == 3 and arr.shape[2] == 3:
+        gray = cv2.cvtColor(arr, cv2.COLOR_RGB2GRAY)
+    else:
+        raise ValueError(f"영상 형식이 올바르지 않습니다: shape={arr.shape}")
+    return np.repeat(gray[..., None], 3, axis=2)
 
 
 def _masked_crop(rgb: np.ndarray, mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -61,6 +100,8 @@ def _with_hsv(deep: np.ndarray, box: np.ndarray, inside: np.ndarray) -> np.ndarr
 
 
 class _ImageExtractor:
+    uses_color: bool = True
+
     def __init__(self) -> None:
         import torch
 
@@ -183,6 +224,10 @@ def create_extractor(name: str) -> FeatureExtractor:
     return get_extractor_class(name)()
 
 
+def backbone_uses_color(name: str) -> bool:
+    return bool(getattr(get_extractor_class(name), "uses_color", True))
+
+
 @dataclass(frozen=True)
 class ExtractorSpec:
     name: str
@@ -226,6 +271,17 @@ def sample_metadata(trials: tuple[Trial, ...]) -> tuple[EmbeddingSample, ...]:
 
 def embed(trials: tuple[Trial, ...], extractor: FeatureExtractor) -> Embeddings:
     vectors = [extractor.extract(*read_pixels(v.image, v.mask)) for t in trials for v in t.views]
+    matrix = np.stack(vectors).astype(np.float32) if vectors else np.empty((0, extractor.dim), np.float32)
+    return Embeddings(ExtractorSpec.from_extractor(extractor), sample_metadata(trials), matrix)
+
+
+def embed_grayscale(trials: tuple[Trial, ...], extractor: FeatureExtractor) -> Embeddings:
+    """평가 영상을 흑백 3채널로 변환해 임베딩한다."""
+    vectors = []
+    for trial in trials:
+        for view in trial.views:
+            rgb, mask = read_pixels(view.image, view.mask)
+            vectors.append(extractor.extract(to_grayscale_rgb(rgb), mask))
     matrix = np.stack(vectors).astype(np.float32) if vectors else np.empty((0, extractor.dim), np.float32)
     return Embeddings(ExtractorSpec.from_extractor(extractor), sample_metadata(trials), matrix)
 
