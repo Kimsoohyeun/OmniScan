@@ -11,6 +11,11 @@ import numpy as np
 
 from ..cell_logic import SIZE_TOL
 from .deploy import APPEARANCE_FILENAME, validate_bundle
+from .extractors import (BACKBONE_NAMES, FeatureExtractor, backbone_uses_color, is_monochrome,
+                         normalize_camera_mode)
+
+
+UNAVAILABLE_MONOCHROME = "monochrome_input"
 
 
 @dataclass(frozen=True)
@@ -19,6 +24,11 @@ class AppearanceDecision:
     score: float | None
     threshold: float | None
     nearest: str | None
+    reason: str | None = None
+
+    @property
+    def unavailable(self) -> bool:
+        return self.reason is not None
 
 
 def _normalize(features):
@@ -53,7 +63,8 @@ def calibrate(features: np.ndarray, class_ids: np.ndarray, groups: np.ndarray) -
 class AppearanceMatcher:
     """한 장 또는 여러 장을 받고 같은 1장 규칙으로 각각 판정한다."""
 
-    def __init__(self, features, class_ids, classes, sizes_mm, threshold):
+    def __init__(self, features, class_ids, classes, sizes_mm, threshold, *,
+                 uses_color: bool = True, backbone_name: str | None = None):
         self._features = _normalize(features)
         self._classes = tuple(classes)
         self._class_ids = np.array(class_ids, copy=True)
@@ -69,11 +80,24 @@ class AppearanceMatcher:
             raise ValueError("저장된 규격은 모두 미측정이거나 세 변이 양의 유한값이어야 합니다.")
         self._sizes_mm = np.sort(sizes, axis=1)
         self._threshold = threshold
+        self._uses_color = bool(uses_color)
+        self._backbone_name = backbone_name
 
-    def predict(self, features, size=None) -> AppearanceDecision | tuple[AppearanceDecision, ...]:
+    @property
+    def uses_color(self) -> bool:
+        return self._uses_color
+
+    def predict(self, features, size=None, *, camera_mode: str | None = None) -> AppearanceDecision | tuple[AppearanceDecision, ...]:
         """크기는 mm 단위 세 변이며, 여러 장을 한 번에 판정할 때 같은 크기를 적용한다."""
+        mode = normalize_camera_mode(camera_mode)
         matrix = np.asarray(features, dtype=np.float32)
         single = matrix.ndim == 1
+        if self._uses_color and mode == "mono":
+            count = 1 if single else (matrix.shape[0] if matrix.ndim == 2 else 0)
+            if count == 0:
+                raise ValueError("외관 특징은 비어 있지 않은 행렬이어야 합니다.")
+            unavailable = AppearanceDecision(None, None, self._threshold, None, reason=UNAVAILABLE_MONOCHROME)
+            return unavailable if single else (unavailable,) * count
         vectors = _normalize(np.atleast_2d(matrix))
         if vectors.shape[1] != self._features.shape[1]:
             raise ValueError("입력 외관 특징의 차원이 갤러리와 다릅니다.")
@@ -93,6 +117,19 @@ class AppearanceMatcher:
             decisions = (AppearanceDecision(None, None, self._threshold, None),) * len(vectors)
         return decisions[0] if single else decisions
 
+    def predict_image(self, image: np.ndarray, mask: np.ndarray, extractor: FeatureExtractor, *,
+                      size=None, camera_mode: str | None = None) -> AppearanceDecision:
+        """영상과 마스크로 외관을 판정한다. 색을 쓰는 특징에 흑백 입력이 오면 판정 불가로 돌려준다."""
+        needs_color = self._uses_color or bool(getattr(extractor, "uses_color", True))
+        if is_monochrome(image, camera_mode=camera_mode) and needs_color:
+            return AppearanceDecision(None, None, self._threshold, None, reason=UNAVAILABLE_MONOCHROME)
+        if self._backbone_name is not None and extractor.name != self._backbone_name:
+            raise ValueError(f"추출기 백본({extractor.name})이 판정기 백본({self._backbone_name})과 다릅니다.")
+        if extractor.dim != self._features.shape[1]:
+            raise ValueError("추출기 특징 차원이 판정기 갤러리와 다릅니다.")
+        feature = extractor.extract(image, mask)
+        return self.predict(feature, size=size)
+
     def _decision(self, nearest, score):
         label = self._classes[nearest]
         accepted = self._threshold is not None and score >= self._threshold
@@ -103,6 +140,8 @@ def load_matcher(bundle: Path) -> AppearanceMatcher:
     """검증된 학습·배포 묶음에서 판정용 참조와 기준값을 읽는다."""
     manifest = validate_bundle(bundle)
     policy = manifest["appearance_reject"]
+    backbone_name = manifest["backbone"]["name"]
+    uses_color = backbone_uses_color(backbone_name) if backbone_name in BACKBONE_NAMES else True
     payload = (bundle / APPEARANCE_FILENAME).read_bytes()
     if hashlib.sha256(payload).hexdigest() != policy["sha256"]:
         raise ValueError("읽는 동안 외관 참조의 SHA256이 변경됐습니다.")
@@ -111,4 +150,5 @@ def load_matcher(bundle: Path) -> AppearanceMatcher:
         if features.ndim != 2 or features.shape[1] != manifest["backbone"]["dim"]:
             raise ValueError("외관 참조 특징의 차원이 백본과 다릅니다.")
         return AppearanceMatcher(features, data["class_ids"], manifest["classes"],
-                                 data["sizes_mm"], policy["threshold"])
+                                 data["sizes_mm"], policy["threshold"],
+                                 uses_color=uses_color, backbone_name=backbone_name)
