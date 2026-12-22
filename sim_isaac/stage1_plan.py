@@ -10,7 +10,7 @@ import perception as perc
 from cell_logic import (FINGER_SPAN, FIXED_CLEAR, MAX_TILT, MOVING_CLEAR, PUSH_GAP, Box, Push, Tray,
                         _blocked, _sep_axis_overlap, covered, grasps, grip_depth, moved, pushes, rect)
 from place_path import BELT_CLEAR, CLEAR_ABOVE, high_place_candidates, release_offset
-from so101 import FIXED_GAP, GRIP_DEPTH, pusher_tcp, rot_z
+from so101 import FIXED_GAP, GRIP_DEPTH, OPEN_GAP, pusher_tcp, rot_z
 
 LINE_GAP = 20.0  # 늘어놓을 때 앞뒤 박스 사이 (벨트 방향)
 LINE_GAP_TIGHT = 10.0  # LINE_GAP으로 놓을 자리가 없을 때의 간격
@@ -259,12 +259,32 @@ class Stage1Planning:
         sweep = rect(center, d, side, (span - b0 + b1) / 2, half_w)
         return not _blocked(sweep, low_z, boxes, p.box_id, self.tray)
 
+    def fork_pose(self, direction, gap):
+        """나란히 선 두 손가락의 앞면 가운데를 TCP로 쓴다."""
+        span, _ = self.cfg["arm1"]["fork"]
+        yaw = math.atan2(direction[1], direction[0]) + math.pi / 2
+        tcp = self.grip_offset(gap).copy()
+        tcp[1] += span / 2
+        tcp[2] += 4 - GRIP_DEPTH
+        return yaw, tcp
+
+    def push_pose(self, p):
+        if p.fork_gap is not None:
+            return self.fork_pose(p.direction, p.fork_gap)
+        return math.atan2(-p.direction[1], -p.direction[0]), pusher_tcp(self.blade, self.finger_trim)
+
     def push_finger_free(self, p, boxes: list[Box]) -> bool:
         """밀 때 푸셔 판 앞면 뒤쪽(미는 반대 방향)으로 뻗은 고정 손가락과 닫은 움직이는 턱이 이웃 박스를 건드리지 않는가 (seed 10, 17)."""
+        if p.fork_gap is not None:
+            return True  # 손끝 전체를 pushes()의 통과 영역에서 검사한다.
         return self._push_back_free(p, boxes, PUSH_FINGER_BACK, PUSH_FINGER_HALF_W, self.z0 + 6.0)
 
     def push_root_free(self, p, boxes: list[Box]) -> bool:
         """밀 때 움직이는 턱 뿌리(z0+37mm 이상)가 이웃의 키 큰 박스를 건드리지 않는가."""
+        if p.fork_gap is not None:
+            span, thickness = self.cfg["arm1"]["fork"]
+            return self._push_back_free(p, boxes, (-6.0, span + 10.0),
+                                        p.fork_gap / 2 + thickness + 10.0, self.z0 + 37.0)
         return self._push_back_free(p, boxes, PUSH_ROOT_BACK, PUSH_ROOT_HALF_W, self.z0 + 37.0)
 
     def push_options(self, boxes: list[Box], todo: list[Box], allow_hit_ready: bool = True, *, correcting=False,
@@ -273,10 +293,14 @@ class Stage1Planning:
         푸셔 뒤쪽 손가락·턱이 이웃을 건드리지 않는 후보를 우선 고르되, 그런 후보가 전혀 없으면(seed 5, 8) 남은 후보를 쓴다.
         단, 이미 줄 선 박스(ready)를 뒤쪽 손가락·턱으로 치는 후보는 하류(+x)나 벨트 옆으로 밀어 Arm 1 범위 밖으로 보내므로(seed 16),
         하류(+x)로 밀면서 치는 대상이 미는 박스보다 상류이고 도달 여유가 충분한 경우만 예외로 허용한다."""
-        if self.blade is None:
+        fork = self.cfg["arm1"].get("fork") if self.blade is None else None
+        if self.blade is None and not fork:
             return []
-        half_w = self.cfg["belt"]["width"] / 2 - 3
-        bounds = (self.belt_start - self.cfg.get("feed_stage_mm", 0) + 3,
+        blade = (OPEN_GAP, fork[0]) if fork else self.blade[:2]
+        fork_thickness = fork[1] if fork else 0.0
+        margin = self.cfg.get("stage1", {}).get("push_edge_margin_mm", 3.0)
+        half_w = self.cfg["belt"]["width"] / 2 - margin
+        bounds = (self.belt_start - self.cfg.get("feed_stage_mm", 0) + margin,
                   max(self.slot_xs) + 40, -half_w, half_w)
         # 밀어서 늘어나는지는 푸셔 판 자리까지 빈 집기로 센다. 집기 후보는 있는데 판 자리가 막힌 박스(seed 17)를 그냥 두면
         # 밀기 후보가 없어 멈췄다 (팔이 닿는지는 계산이 무거워 여기서는 보지 않는다)
@@ -288,24 +312,27 @@ class Stage1Planning:
             # 집기 여유가 있어도 관절이 닿지 않는 경우 중앙으로 밀어 정렬한다.
             def centered(b, layout):
                 return abs(b.center[1]) <= self.center_limit(b)
-            out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, self.blade[:2],
-                         self.z0 + 10, bounds, centered, (25, 35, 45))
+            out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, blade,
+                         self.z0 + 10, bounds, centered, (25, 35, 45), fork_thickness=fork_thickness)
         else:
             scored = self.push_scorer is not None if keep_zero is None else keep_zero
             lookahead = self.push_lookahead if self._prep_pushes < PREP_PUSH_MAX and not scored else 0
             more = {"keep_zero": True} if scored and self._prep_pushes < PREP_PUSH_MAX else {}
-            out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, self.blade[:2],
-                         self.z0 + 10, bounds, free, LINE_PUSH_DISTANCES, lookahead, **more)
+            out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, blade,
+                         self.z0 + 10, bounds, free, LINE_PUSH_DISTANCES, lookahead,
+                         fork_thickness=fork_thickness, **more)
         todo_ids = {b.id for b in todo}
         ids = {b.id for b in todo if self.is_layer0(b)} if self.perception != "gt" else todo_ids
         by_id = {b.id: b for b in boxes}
         ready = [b for b in boxes if b.id not in todo_ids]
         safe_ready_x = max(self.slot_xs) - 70.0
-        arm, tcp = self.kinematics["arm1"], pusher_tcp(self.blade, self.finger_trim)
+        arm = self.kinematics["arm1"]
         ok = []
         for p in out:
-            yaw = math.atan2(-p.direction[1], -p.direction[0])
+            yaw, tcp = self.push_pose(p)
             if p.box_id not in ids or not all(arm.solve_down([*q, self.z0 + 10 + dz], yaw, tcp) is not None for q in (p.start, p.end, p.end - p.direction * 8) for dz in (0, 70)):
+                continue
+            if p.fork_gap is not None and not self.push_root_free(p, boxes):
                 continue
             hit_ready = [r for r in ready if not self.push_finger_free(p, [r]) or not self.push_root_free(p, [r])]
             if correcting and (not self.push_finger_free(p, boxes) or not self.push_root_free(p, boxes)):

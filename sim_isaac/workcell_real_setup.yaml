@@ -13,7 +13,15 @@ belt:
   width: 85
   speed: 70  # Isaac 기준. 실물 속도는 별도 측정한다.
 
+arm1:
+  axis_xy: [-125, 150]  # 설치 전 시뮬레이션 기준
+  facing: -90
+  park_pan: 90
+  pusher: null
+  fork: [24, 8]  # 손끝 폭, 손가락 한 판의 두께 (mm)
+
 stage1:
   end_grasp_max_mm: 50
   end_grasp_clear_mm: 20
   finger_span_mm: 24
+  push_edge_margin_mm: 0  # 벨트 양쪽에 낮은 강재 턱이 있다.

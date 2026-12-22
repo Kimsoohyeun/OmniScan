@@ -715,10 +715,12 @@ class Flow:
         ok.sort(key=lambda x: x[0])
         return ok[0][1] if ok else None
 
+    def push_pose(self, p):
+        return math.atan2(-p.direction[1], -p.direction[0]), pusher_tcp(self.blade, self.finger_trim)
+
     def push(self, p) -> None:
         arm = self.cell.arms["arm1"]
-        tcp = pusher_tcp(self.blade, self.finger_trim)
-        yaw = math.atan2(-p.direction[1], -p.direction[0])  # 푸셔 면은 gripper_link의 -x를 본다
+        yaw, tcp = self.push_pose(p)
         low = p.height if p.height > 0 else self.z0 + 10.0
         start, end = np.array([*p.start, low]), np.array([*p.end, low])
         solve = lambda q: arm.kin.solve_down(q, yaw, tcp)  # noqa: E731

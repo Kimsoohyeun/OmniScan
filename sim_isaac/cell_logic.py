@@ -113,6 +113,7 @@ class Push:
     distance: float  # 박스가 움직일 거리
     gain: float  # 민 뒤 집을 수 있는 박스가 몇 개 늘어나는가. 1보다 작으면 다음 밀기를 위한 준비 밀기 (pushes의 lookahead)
     height: float = 0.0  # 푸셔 기준 높이 (z). 0이면 호출 쪽 기본 높이를 쓴다
+    fork_gap: float | None = None  # 포크 밀기 때 두 손가락 사이 벌림
 
     @property
     def end(self) -> np.ndarray:
@@ -202,7 +203,7 @@ def moved(box: Box, offset: np.ndarray) -> Box:
 
 def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade: tuple[float, float],
            push_height: float, bounds=None, graspable=None, distances=PUSH_DISTANCES, lookahead: int = 0,
-           first: bool = False, keep_zero: bool = False) -> list[Push]:
+           first: bool = False, keep_zero: bool = False, *, fork_thickness: float = 0.0) -> list[Push]:
     """집을 수 있는 박스를 늘리는 밀기 후보. 좋은 것부터. blade는 푸셔 (폭, 두께).
     bounds: 민 뒤 박스가 있어야 할 (x 최소, x 최대, y 최소, y 최대). None이면 트레이 안 (가운데 기준 ±half).
     graspable(box, boxes): 집을 수 있는가. 없으면 grasps가 있는가로 본다 (손가락 바깥에 푸셔 판이 있는 팔은 그 자리도 봐야 한다).
@@ -211,7 +212,7 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
     밀기를 돌려준다 (gain은 다음 밀기 gain의 절반, 1 미만). 밀고 나서 다시 보고 계획하므로 첫 밀기만 돌려준다.
     first: 집기가 늘어나는 밀기를 하나 찾으면 바로 돌려준다 (lookahead 안쪽에서 '있는가'만 볼 때).
     keep_zero: 집기가 늘지 않는 밀기(gain 0)도 돌려준다. 학습한 점수 모델이 후보 전체에 순위를 매길 때 쓴다."""
-    blade_w, blade_t = blade
+    plate_width, blade_t = blade
     if graspable is None:
         graspable = lambda b, layout: bool(grasps(b, layout, tray, depth, tip_to_grip))  # noqa: E731
     before = sum(graspable(b, boxes) for b in boxes)
@@ -233,8 +234,18 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
                 d = sign * axis
                 side = np.array([-d[1], d[0]])
                 face = box.center[:2] - d * normal_len / 2
-                slack = abs(blade_w - face_len) / 2
-                for slide in sorted({0.0, slack, -slack}, key=abs):
+                if fork_thickness:
+                    fork_gap = min(plate_width, face_len - 2 * fork_thickness)
+                    if fork_gap < 0:
+                        continue
+                    blade_w = 2 * fork_thickness + fork_gap
+                    slides = (0.0,)
+                else:
+                    fork_gap = None
+                    blade_w = plate_width
+                    slack = abs(blade_w - face_len) / 2
+                    slides = sorted({0.0, slack, -slack}, key=abs)
+                for slide in slides:
                     behind = face - d * (PUSH_GAP + blade_t / 2) + side * slide
                     for dist in distances:
                         after = moved(box, d * dist)
@@ -254,17 +265,17 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
                         gain = sum(graspable(b, layout) for b in layout) - before
                         if gain > 0:
                             for h in clear_heights:
-                                out.append(Push(box.id, behind + d * blade_t / 2, d, dist, gain, h))
+                                out.append(Push(box.id, behind + d * blade_t / 2, d, dist, gain, h, fork_gap))
                             if first:
                                 return out
                         elif keep_zero and gain == 0:
-                            out.append(Push(box.id, behind + d * blade_t / 2, d, dist, 0, clear_heights[0]))
+                            out.append(Push(box.id, behind + d * blade_t / 2, d, dist, 0, clear_heights[0], fork_gap))
                         elif lookahead > 0 and gain == 0:
                             prep.setdefault((box.id, sign, axis is along, dist),
-                                            (Push(box.id, behind + d * blade_t / 2, d, dist, 0, clear_heights[0]), layout))
+                                            (Push(box.id, behind + d * blade_t / 2, d, dist, 0, clear_heights[0], fork_gap), layout))
     if not out and lookahead > 0:
         for step, layout in prep.values():
-            nxt = pushes(layout, tray, depth, tip_to_grip, blade, push_height, bounds, graspable, distances, lookahead - 1, first=True)
+            nxt = pushes(layout, tray, depth, tip_to_grip, blade, push_height, bounds, graspable, distances, lookahead - 1, first=True, fork_thickness=fork_thickness)
             if nxt:
                 out.append(replace(step, gain=nxt[0].gain / 2))
     return sorted(out, key=lambda p: (p.height > push_height, -p.gain, p.distance))
