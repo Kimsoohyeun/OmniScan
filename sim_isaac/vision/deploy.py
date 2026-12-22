@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 import fcntl
 import hashlib
@@ -16,7 +16,9 @@ import shutil
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 MAX_ABS_DIFF = 1e-4
+SCHEMA_VERSION = 2
 MIN_NEW_RECALL = 0.8
+MIN_OLD_CLASS_RECALL = 0.8
 MAX_OLD_DROP = 0.02
 MIN_TRT_COSINE = 0.99
 INPUT_NAME = "features"
@@ -30,6 +32,7 @@ ENGINE_FILENAME = "head.engine"
 class Decision:
     accepted: bool
     reasons: tuple[str, ...] = ()
+    eval_kind: dict[str, str] = field(default_factory=dict)
 
 
 def sha256_file(path: Path) -> str:
@@ -45,8 +48,8 @@ def validate_bundle(bundle: Path, backbone: dict | None = None) -> dict:
     """manifest를 읽고 백본을 먼저 확인한 뒤 보관할 파일들의 해시를 확인한다."""
     manifest = _json(bundle / "manifest.json")
     if (not isinstance(manifest, dict) or type(manifest.get("schema_version")) is not int
-            or manifest["schema_version"] != 1):
-        raise ValueError("지원하지 않는 manifest 스키마입니다.")
+            or manifest["schema_version"] != SCHEMA_VERSION):
+        raise ValueError(f"지원하지 않는 manifest 스키마입니다. 스키마 {SCHEMA_VERSION}로 다시 학습하세요.")
     spec = manifest.get("backbone")
     if not (
         isinstance(spec, dict) and spec.keys() == {"name", "dim", "spec_hash"}
@@ -68,6 +71,19 @@ def validate_bundle(bundle: Path, backbone: dict | None = None) -> dict:
         and len(set(classes)) == len(classes)
     ):
         raise ValueError("manifest 클래스 목록이 잘못됐습니다.")
+    new = manifest.get("new_labels")
+    if (not isinstance(new, list) or not all(isinstance(label, str) and label in classes for label in new)
+            or len(set(new)) != len(new)):
+        raise ValueError("manifest 신상품 목록이 잘못됐습니다.")
+    kinds = manifest.get("eval_kind")
+    if (not isinstance(kinds, dict) or kinds.keys() != set(classes)
+            or not all(kind in ("none", "independent_trial", "within_session") for kind in kinds.values())):
+        raise ValueError("manifest의 클래스별 평가 방식이 잘못됐습니다.")
+    assignments = manifest.get("sample_assignments")
+    if (not isinstance(assignments, dict) or not assignments
+            or not all(re.fullmatch(r"[0-9a-f]{64}", key) and side in ("train", "eval")
+                       for key, side in assignments.items())):
+        raise ValueError("manifest의 표본별 학습·평가 배정이 잘못됐습니다.")
     for field in ("opset", "train_trials", "eval_trials"):
         if type(manifest.get(field)) is not int or manifest[field] <= 0:
             raise ValueError(f"manifest의 {field} 값은 양의 정수여야 합니다.")
@@ -109,28 +125,51 @@ def _equivalent(metrics: dict) -> bool:
             and _bounded(metrics.get("top1_match"), 1, 1))
 
 
+def _class_scores(metrics: dict, field: str, classes: set[str]) -> dict | None:
+    scores = metrics.get(field)
+    if not isinstance(scores, dict) or scores.keys() != classes:
+        return None
+    for score in scores.values():
+        if not isinstance(score, dict):
+            return None
+        total, correct, recall = score.get("total"), score.get("correct"), score.get("recall")
+        if type(total) is not int or type(correct) is not int or not 0 <= correct <= total:
+            return None
+        if total and (not _bounded(recall, 0, 1) or abs(recall - correct / total) > 1e-12):
+            return None
+        if not total and recall is not None:
+            return None
+    return scores
+
+
 def check_promotion_gate(candidate: dict, active: dict, *,
                          min_new_recall: float = MIN_NEW_RECALL,
                          max_old_drop: float = MAX_OLD_DROP) -> Decision:
     """검증된 두 manifest를 비교한다. 파일 검증과 활성 전환은 promote가 수행한다."""
     if not _bounded(min_new_recall, 0, 1) or not _bounded(max_old_drop, 0, 1):
         raise ValueError("재현율 하한과 정확도 하락 허용치는 0~1이어야 합니다.")
+    kinds = candidate["eval_kind"]
     if candidate["backbone"] != active["backbone"]:
-        return Decision(False, ("백본이 활성 백본과 다릅니다.",))
+        return Decision(False, ("백본이 활성 백본과 다릅니다.",), kinds)
 
     reasons = []
     if (candidate.get("base_version") != active["model_version"]
             or candidate.get("base_onnx_sha256") != active["onnx_sha256"]):
         reasons.append("후보를 평가한 기준 모델이 활성 버전과 다릅니다.")
-    if candidate.get("eval_set_sha256") != active.get("eval_set_sha256"):
-        reasons.append("후보의 평가 집합이 활성 버전의 평가 집합과 다릅니다.")
     active_classes, candidate_classes = set(active["classes"]), set(candidate["classes"])
+    new_classes = candidate_classes - active_classes
     if not active_classes < candidate_classes:
         reasons.append("후보는 기존 클래스 전체를 유지하고 새 클래스를 추가해야 합니다.")
+    if set(candidate["new_labels"]) != new_classes:
+        reasons.append("manifest 신상품 목록이 후보에 추가된 클래스와 다릅니다.")
+    if not active["sample_assignments"].items() <= candidate["sample_assignments"].items():
+        reasons.append("후보가 활성 버전의 표본별 학습·평가 배정을 유지하지 않았습니다.")
     if ("trt" in candidate) != ("trt" in active):
         reasons.append("후보의 실행 형식이 활성 버전과 다릅니다.")
 
-    before, after = _metrics(active), _metrics(candidate)
+    before, after = candidate.get("base_metrics"), _metrics(candidate)
+    if not isinstance(before, dict):
+        return Decision(False, (*reasons, "후보 평가 집합에서 잰 기준 모델 지표가 없습니다."), kinds)
     if not _equivalent(after):
         reasons.append("PyTorch와 ONNX의 수치 동등성 기준을 충족하지 않습니다.")
     new_before, new_after = before.get("new_recall"), after.get("new_recall")
@@ -143,7 +182,24 @@ def check_promotion_gate(candidate: dict, active: dict, *,
     if (not _bounded(old_before, 0, 1) or not _bounded(old_after, 0, 1)
             or old_before - old_after > max_old_drop + 1e-12):
         reasons.append(f"기존 상품 정확도 하락 허용치({100 * max_old_drop:.2f}%p)를 충족하지 않습니다.")
-    return Decision(not reasons, tuple(reasons))
+
+    for field, classes in (("old_by_class", active_classes), ("new_by_class", new_classes)):
+        prior = _class_scores(before, field, classes)
+        current = _class_scores(after, field, classes)
+        if prior is None or current is None:
+            reasons.append(f"{field}의 상품별 평가 지표가 잘못됐습니다.")
+            continue
+        for label in sorted(classes):
+            total = current[label]["total"]
+            if (prior[label]["total"] != total or (kinds.get(label) == "none") != (total == 0)
+                    or (field == "new_by_class" and total == 0)):
+                reasons.append(f"{label}: 기준·후보의 평가 표본 수 또는 평가 방식이 잘못됐습니다.")
+                continue
+            if (field == "old_by_class" and total
+                    and prior[label]["recall"] >= MIN_OLD_CLASS_RECALL > current[label]["recall"]):
+                reasons.append(f"{label}: 기존 상품 재현율이 {MIN_OLD_CLASS_RECALL:.0%} 아래로 떨어졌습니다 "
+                               f"({prior[label]['recall']:.1%} → {current[label]['recall']:.1%}).")
+    return Decision(not reasons, tuple(reasons), kinds)
 
 
 def _atomic_text(path: Path, content: str) -> None:
@@ -199,19 +255,22 @@ def _event(action: str, before: str | None, after: str | None, **details) -> dic
             "from": before, "to": after, **details}
 
 
-def _reject(root: Path, action: str, state: dict, *reasons: str) -> Decision:
+def _reject(root: Path, action: str, state: dict, *reasons: str,
+            eval_kind: dict[str, str] | None = None) -> Decision:
     version = state.get("version")
-    _record(root, _event(action, version, version, accepted=False, reasons=reasons))
-    return Decision(False, reasons)
+    kinds = eval_kind or {}
+    _record(root, _event(action, version, version, accepted=False, reasons=reasons, eval_kind=kinds))
+    return Decision(False, reasons, kinds)
 
 
 def _activate(root: Path, action: str, state: dict, manifest: dict) -> Decision:
     before, after = state.get("version"), manifest["model_version"]
-    event = _event(action, before, after, accepted=True)
+    kinds = manifest["eval_kind"]
+    event = _event(action, before, after, accepted=True, eval_kind=kinds)
     pointer = {"version": after, "previous": before, "backbone": manifest["backbone"], "event": event}
     _atomic_text(root / "active.json", json.dumps(pointer, ensure_ascii=False) + "\n")
     _record(root, event)
-    return Decision(True)
+    return Decision(True, eval_kind=kinds)
 
 
 def _store(root: Path, bundle: Path, manifest: dict) -> None:
@@ -244,6 +303,8 @@ def initialize(root: Path, bundle: Path) -> Decision:
             return _reject(root, "initialize", state, "이미 활성 버전이 있습니다.")
         try:
             manifest = validate_bundle(bundle)
+            if manifest["new_labels"]:
+                raise ValueError("신상품을 추가한 후보는 기준 모델로 등록할 수 없습니다.")
             if not _equivalent(_metrics(manifest)):
                 raise ValueError("기준 모델의 수치 동등성 기준을 충족하지 않습니다.")
             _store(root, bundle, manifest)
@@ -265,16 +326,18 @@ def promote(root: Path, bundle: Path, *, min_new_recall: float = MIN_NEW_RECALL,
     with _locked(root) as state:
         if not state:
             return _reject(root, "promote", state, "기준 모델을 먼저 등록해야 합니다.")
+        kinds = {}
         try:
             manifest = validate_bundle(bundle, state["backbone"])
+            kinds = manifest["eval_kind"]
             active = _archived(root, state, state["version"])
             decision = check_promotion_gate(manifest, active, min_new_recall=min_new_recall,
                                             max_old_drop=max_old_drop)
             if not decision.accepted:
-                return _reject(root, "promote", state, *decision.reasons)
+                return _reject(root, "promote", state, *decision.reasons, eval_kind=kinds)
             _store(root, bundle, manifest)
         except (OSError, ValueError) as exc:
-            return _reject(root, "promote", state, str(exc))
+            return _reject(root, "promote", state, str(exc), eval_kind=kinds)
         return _activate(root, "promote", state, manifest)
 
 
