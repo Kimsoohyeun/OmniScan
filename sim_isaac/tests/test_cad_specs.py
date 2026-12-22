@@ -55,6 +55,7 @@ class CadSpecsTests(unittest.TestCase):
 
     def test_order_metadata_and_zip(self):
         files = [name for part in specs.PARTS for name in part.files]
+        self.assertEqual((len(specs.PARTS), sum(part.qty for part in specs.PARTS)), (49, 81))
         self.assertEqual(len(files), len(set(files)))
         for part in specs.PARTS:
             self.assertGreater(part.qty, 0)
@@ -67,6 +68,18 @@ class CadSpecsTests(unittest.TestCase):
         self.assertIn("TPU 95A", table)
         self.assertIn("0.2 mm", table)
         self.assertIn("07–09", table)
+        platters = [part for part in specs.PARTS if part.number == "13"]
+        self.assertCountEqual([(part.name, part.qty) for part in platters],
+                              [("턴테이블_상판_검정", 1), ("턴테이블_상판_민트", 1)])
+        for part in platters:
+            self.assertEqual((part.key, part.bounds, part.material, part.orientation),
+                             ("platter", (120, 120, 20), "PETG", specs.INVERTED))
+            self.assertTrue(part.supports)
+            self.assertIn("M8×50", part.notes)
+        self.assertIn("무광 검정으로 출력", table)
+        self.assertIn("무광 민트", table)
+        self.assertIn("무광 하늘색(80, 180, 220), 그다음 무광 연두(140, 200, 60)", table)
+        self.assertIn("무채색으로 대체 불가", table)
         with TemporaryDirectory() as directory:
             path = Path(directory)
             parts = specs.PARTS[:2]

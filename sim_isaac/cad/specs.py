@@ -141,8 +141,15 @@ PARTS = (
          notes="M4 힌지 1개. 턴테이블 중심에서 약 150 mm 뒤에 세워 카메라 각도 조정."),
     Part("12a", "camera_tray", "턴테이블카메라_힌지받침", (68, 43, 14), supports=True,
          notes="OV5640을 폼테이프·케이블타이로 고정. 각도는 우선 33° 하향으로 조정."),
-    Part("13", "platter", "턴테이블_상판", (120, 120, 20), qty=2, orientation=INVERTED,
-         supports=True, notes="무광 검정. M8×50 mm 강재 육각볼트와 M8 너트 사용(명목 물림 5.5 mm). 작은 육각 홈에만 필요한 서포트 적용."),
+    *(Part("13", "platter", f"턴테이블_상판_{color}", (120, 120, 20), orientation=INVERTED,
+           supports=True, notes=f"{finish} M8×50 mm 강재 육각볼트와 M8 너트 사용(명목 물림 5.5 mm). "
+                                "작은 육각 홈에만 필요한 서포트 적용.")
+      for color, finish in (
+          ("검정", "무광 검정으로 출력."),
+          ("민트", "무광 민트(RGB 약 120, 215, 190)로 출력. "
+                   "재고가 없으면 무광 하늘색(80, 180, 220), 그다음 무광 연두(140, 200, 60)로 대체. "
+                   "흰색·회색·아이보리 등 무채색으로 대체 불가."),
+      )),
     Part("14", "housing", "모터_베어링_하우징", (122, 132, 72), fill=50, supports=True,
          notes="출력축과 베어링 중심 일치. 귀 M4×2. +Y 판은 센서와 ULN2003 결속용."),
     *(Part("14", "ring", f"608ZZ_링{bore:.2f}", (30, 30, 9), qty=2, small=True,
