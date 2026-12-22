@@ -21,7 +21,8 @@ if str(_REPO) not in sys.path:
     sys.path.append(str(_REPO))
 
 from box_model import FACES  # noqa: E402
-from prescan import face_toward, reliable_seen  # noqa: E402
+from cell_logic import FACE_KO, LOOK, face_normal, face_toward, rollable_faces  # noqa: E402
+from prescan import reliable_seen  # noqa: E402
 from sim_isaac.handling import (  # noqa: E402
     HandlingCard,
     HandlingPlan,
@@ -33,24 +34,7 @@ from sim_isaac.handling import (  # noqa: E402
 from sim_isaac.vision.extractors import is_monochrome, normalize_camera_mode  # noqa: E402
 from sim_isaac.vision.unknown import UNAVAILABLE_MONOCHROME, AppearanceMatcher, calibrate  # noqa: E402
 
-LOOK = {
-    "up": (0, 0, 1),
-    "far": (0, -1, 0),
-    "near": (0, 1, 0),
-    "plus_x": (1, 0, 0),
-    "minus_x": (-1, 0, 0),
-}
 SIDE_VIEWS = ("far", "near", "plus_x", "minus_x")
-FACE_KO = {"top": "윗면", "bottom": "바닥면", "front": "끝면", "back": "끝면", "side": "긴 옆면", "side2": "긴 옆면"}
-
-
-def face_normal(box, face: str) -> np.ndarray:
-    return box.rot @ np.cross(*(np.asarray(a, float) for a in FACES[face]))
-
-
-def rollable_faces(box) -> list[str]:
-    """벨트 방향(x)을 축으로 굴려 위로 올릴 수 있는 면 (flow_line.rollable_faces와 같은 식)."""
-    return [f for f in FACES if abs(float(face_normal(box, f)[0])) < 0.5]
 
 
 @dataclass(frozen=True)

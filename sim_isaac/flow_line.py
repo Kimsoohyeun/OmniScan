@@ -75,7 +75,7 @@ from arms import Unreachable, park_q  # noqa: E402
 from belt_split import END_MARGIN, BeltSplit  # noqa: E402
 from place_path import BELT_CLEAR  # noqa: E402
 from box_model import FACES, barcode_scale, ean13, matrix_to_wxyz  # noqa: E402
-from cell_logic import MAX_TILT, Box, Tray, _sep_axis_overlap, covered, face_frame, grasps, grip_depth, judge, moved, project, view_pose  # noqa: E402
+from cell_logic import FACE_KO, LOOK, MAX_TILT, Box, Tray, _sep_axis_overlap, covered, face_frame, face_normal, face_toward, grasps, grip_depth, judge, moved, project, rollable_faces, view_pose  # noqa: E402
 from config import load_config  # noqa: E402
 from flow import CLEAR_ABOVE, CLOSED, FIXED_GAP, MATCH_THRESHOLD, OPEN_GAP, decode, flatten_face, log, save  # noqa: E402
 from PIL import Image  # noqa: E402
@@ -153,10 +153,7 @@ VIEW_CLEAR = 8.0  # 손목 카메라로 볼 때 그리퍼와 카메라가 박스
 VIEW_DISTS = (140.0, 160.0, 180.0, 200.0, 220.0)  # 손목 카메라와 보는 면 사이 거리 후보
 VIEW_AIMS = ((0.5, 0.5), (0.5, 0.62), (0.5, 0.72), (0.5, 0.8), (0.35, 0.7), (0.65, 0.7))  # 보는 점을 둘 화면 자리 (손가락이 위쪽에 있어 아래로)
 LONG_FACES = ("top", "bottom", "side", "side2")  # 굴려서 위로 올릴 수 있는 면 (끝면 front, back은 안 된다)
-LOOK = {  # 손목 카메라로 볼 면: 이름 -> 그 면이 보는 작업 셀 방향
-    "up": (0, 0, 1), "far": (0, -1, 0), "near": (0, 1, 0), "plus_x": (1, 0, 0), "minus_x": (-1, 0, 0)}
 SIDE_VIEWS = ("far", "near", "plus_x", "minus_x")  # 윗면에서 못 읽으면 보는 면 (볼 자세가 있으면). 5축은 대개 far만 풀린다
-FACE_KO = {"top": "윗면", "bottom": "바닥면", "front": "끝면", "back": "끝면", "side": "긴 옆면", "side2": "긴 옆면"}
 GIF_STYLE = {  # 이름 앞부분 -> (가로 픽셀, 한 장 시간 ms, 최대 장 수, 장을 건너뛰면 그만큼 길게 보여 실제 속도를 지킬지)
     "overview": (480, 80, 160, False), "line": (480, 100, 120, False), "flip": (480, 66, 80, True), "wrist": (400, 100, 80, True),
     "table": (400, 100, 80, True),
@@ -173,22 +170,6 @@ FLAT_MARGIN = 6 * 8  # flow.flatten_face가 면 둘레에 남기는 여백 (6mm,
 TABLE_WAIT_MAX = 10.0  # 팔이 턴테이블 화면을 이만큼(초) 넘게 가리면 기다리지 않고 찍는다
 flow.TRAYS = {"new_product": "new_product", "barcode_damage": "barcode_damage", "item_damage": "item_damage", "hold": "barcode_damage"}
 NO_WALLS = Tray(1e4, -1e4, -1e4)
-
-
-def face_toward(b: Box, direction) -> str:
-    """작업 셀의 direction을 가장 똑바로 보는 면 이름."""
-    d = np.asarray(direction, float)
-    return max(FACES, key=lambda f: float((b.rot @ np.cross(*FACES[f])) @ d))
-
-
-def face_normal(b: Box, face: str) -> np.ndarray:
-    return b.rot @ np.cross(*(np.asarray(a, float) for a in FACES[face]))
-
-
-def rollable_faces(b: Box) -> list[str]:
-    """벨트 방향(x)을 축으로 굴려 위로 올릴 수 있는 면: 바깥 방향이 x축에 수직인 면. 길이 방향을 벨트에 맞춰 누운 박스는 LONG_FACES와
-    같고, 정육면체를 벨트를 가로질러 놓으면 끝면(front, back)이 여기에 들고 긴 옆면이 벨트 방향 끝으로 간다 (seed 1)."""
-    return [f for f in FACES if abs(float(face_normal(b, f)[0])) < 0.5]
 
 
 class Movie:

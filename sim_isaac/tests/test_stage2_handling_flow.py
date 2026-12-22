@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
+import subprocess
 import sys
 import unittest
 from pathlib import Path
@@ -672,6 +673,44 @@ class TestTrialsFixedProductFace(unittest.TestCase):
         self.assertGreaterEqual(len(seen_by_product), 5)
         for p, faces in seen_by_product.items():
             self.assertEqual(len(faces), 1, f"상품 {p}에 서로 다른 바코드 면이 섞임: {faces}")
+
+
+class TestDeduplicatedHelpersAndNoTorchImport(unittest.TestCase):
+    def test_face_helpers_share_single_definition_in_cell_logic(self) -> None:
+        import cell_logic
+        import prescan
+        import stage2_logic
+
+        self.assertIs(prescan.face_toward, cell_logic.face_toward)
+        self.assertIs(stage2_logic.face_toward, cell_logic.face_toward)
+        self.assertIs(stage2_logic.rollable_faces, cell_logic.rollable_faces)
+        self.assertIs(stage2_logic.LOOK, cell_logic.LOOK)
+        self.assertIs(stage2_logic.FACE_KO, cell_logic.FACE_KO)
+
+    def test_pure_modules_import_without_torch_or_isaac(self) -> None:
+        code = (
+            "import builtins, sys\n"
+            "blocked = {'torch', 'torchvision', 'omni', 'isaacsim', 'pxr'}\n"
+            "orig = builtins.__import__\n"
+            "def guarded(name, *a, **kw):\n"
+            "    if name.split('.')[0] in blocked:\n"
+            "        raise ImportError('blocked: ' + name)\n"
+            "    return orig(name, *a, **kw)\n"
+            "builtins.__import__ = guarded\n"
+            "sys.path.insert(0, 'sim_isaac')\n"
+            "import cell_logic, prescan, stage2_logic, trials\n"
+            "import sim_isaac.handling, sim_isaac.vision.unknown, sim_isaac.vision.harvest\n"
+            "print('OK')\n"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=str(REPO_ROOT),
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "OK")
 
 
 if __name__ == "__main__":

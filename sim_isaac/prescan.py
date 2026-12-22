@@ -13,7 +13,7 @@ from dataclasses import dataclass
 import cv2
 import numpy as np
 from box_model import FACES, MODULE_MM, barcode_scale
-from cell_logic import Box, camera_view, face_frame, project
+from cell_logic import Box, camera_view, face_frame, face_toward, project
 
 DEFAULT_MIN_PX_PER_BAR = 2.0
 DEFAULT_MAX_ANGLE = 65.0
@@ -104,12 +104,6 @@ def decode_ean13(images: list[np.ndarray]) -> str | None:
         if hits:
             return hits[0][0]
     return None
-
-
-def face_toward(box: Box, direction) -> str:
-    """작업 셀의 direction을 가장 똑바로 보는 박스 면 이름."""
-    d = np.asarray(direction, float)
-    return max(FACES, key=lambda f: float((box.rot @ np.cross(*FACES[f])) @ d))
 
 
 def flatten_face_rgb(rgb: np.ndarray, cam: dict, center, u, v, size_uv, px_per_mm: int = 8) -> np.ndarray:

@@ -309,6 +309,40 @@ def decide(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
 
 
 # ---- 면 보여주기 ----
+LOOK = {  # 손목 카메라로 볼 면: 이름 -> 그 면이 보는 작업 셀 방향
+    "up": (0, 0, 1),
+    "far": (0, -1, 0),
+    "near": (0, 1, 0),
+    "plus_x": (1, 0, 0),
+    "minus_x": (-1, 0, 0),
+}
+FACE_KO = {"top": "윗면", "bottom": "바닥면", "front": "끝면", "back": "끝면", "side": "긴 옆면", "side2": "긴 옆면"}
+_FACE_NORMALS = {  # box_model.FACES의 u x v 바깥 법선과 같다
+    "top": np.array([0.0, 0.0, 1.0]),
+    "bottom": np.array([0.0, 0.0, -1.0]),
+    "front": np.array([1.0, 0.0, 0.0]),
+    "back": np.array([-1.0, 0.0, 0.0]),
+    "side": np.array([0.0, 1.0, 0.0]),
+    "side2": np.array([0.0, -1.0, 0.0]),
+}
+
+
+def face_normal(box: Box, face: str) -> np.ndarray:
+    """작업 셀 좌표계에서 박스 face 면의 바깥 법선 벡터."""
+    return box.rot @ _FACE_NORMALS[face]
+
+
+def face_toward(box: Box, direction) -> str:
+    """작업 셀의 direction을 가장 똑바로 보는 박스 면 이름."""
+    d = np.asarray(direction, float)
+    return max(_FACE_NORMALS, key=lambda f: float((box.rot @ _FACE_NORMALS[f]) @ d))
+
+
+def rollable_faces(box: Box) -> list[str]:
+    """벨트 방향(x)을 축으로 굴려 위로 올릴 수 있는 면 (바깥 법선이 x축에 수직인 면)."""
+    return [f for f in _FACE_NORMALS if abs(float(face_normal(box, f)[0])) < 0.5]
+
+
 def face_frame(face: str, size) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[float, float]]:
     """박스 좌표계에서 면의 (가운데, 법선, 가로 방향, (가로, 세로) 길이). box_model.FACES와 같은 방향."""
     from box_model import FACES
