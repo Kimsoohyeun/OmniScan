@@ -29,10 +29,12 @@ from sim_isaac.handling import (  # noqa: E402
     record_roll,
 )
 from sim_isaac.vision.extractors import is_monochrome, to_grayscale_rgb  # noqa: E402
+from sim_isaac.vision.harvest import BarcodeHarvester, load_harvested_trials  # noqa: E402
 from stage2_logic import (  # noqa: E402
     LOOK,
     TopCameraGuesser,
     barcode_read_face,
+    harvest_normal_views,
     resolve_color_appearance,
     rollable_faces,
     run_find_barcode,
@@ -551,6 +553,83 @@ class TestMonoWristCamera(unittest.TestCase):
         fast_cfg = load_config("workcell_stage2_fast.yaml")
         self.assertEqual(base_cfg["cameras"]["wrist"].get("color_mode", "color"), "color")
         self.assertEqual(fast_cfg["cameras"]["wrist"]["color_mode"], "mono")
+
+
+class TestHarvestStage2Integration(unittest.TestCase):
+    def test_harvest_disabled_does_nothing(self) -> None:
+        code0, _ = ean13(0)
+        color = np.zeros((16, 16, 3), dtype=np.uint8)
+        color[:, :, 0] = 210
+        color[:, :, 2] = 50
+        outcomes = harvest_normal_views(
+            None,
+            views=[("inspect", "bottom", color, None, "color")],
+            product=0,
+            barcode=code0,
+            verdict="normal",
+            damaged=False,
+        )
+        self.assertEqual(outcomes, [])
+
+    def test_harvest_collects_only_normal_color_and_skips_mono_damaged_unregistered_hold(self) -> None:
+        code0, _ = ean13(0)
+        code_new, _ = ean13(99)
+        color = np.zeros((16, 16, 3), dtype=np.uint8)
+        color[:, :, 0] = 210
+        color[:, :, 1] = 80
+        color[:, :, 2] = 40
+        mono = to_grayscale_rgb(color)
+
+        with TemporaryDirectory() as tmp:
+            root = Path(tmp) / "harvest"
+            harvester = BarcodeHarvester(root)
+
+            # 파손·미등록·바코드 훼손·보류는 아무것도 모으지 않는다
+            for bad_verdict, prod, code, dmg in (
+                ("item_damage", 0, code0, True),
+                ("new_product", None, code_new, False),
+                ("barcode_damage", 0, None, False),
+                ("hold", None, None, False),
+                ("hold", 0, code0, False),
+            ):
+                out = harvest_normal_views(
+                    harvester,
+                    views=[("inspect", "bottom", color, None, "color")],
+                    product=prod,
+                    barcode=code,
+                    verdict=bad_verdict,
+                    damaged=dmg,
+                )
+                self.assertEqual(out, [])
+            self.assertEqual(harvester.saved_count, 0)
+            self.assertFalse(root.exists())
+
+            # 정상 판정: 흑백 손목 영상은 건너뛰고 컬러 검사 영상만 저장한다
+            out_ok = harvest_normal_views(
+                harvester,
+                views=[
+                    ("wrist", "top", mono, None, "mono"),
+                    ("wrist", "side2", color, None, "mono"),
+                    ("inspect", "bottom", color, None, "color"),
+                ],
+                product=0,
+                barcode=code0,
+                verdict="normal",
+                damaged=False,
+            )
+            self.assertEqual(len(out_ok), 1)
+            self.assertTrue(out_ok[0].saved)
+            self.assertEqual(harvester.saved_count, 1)
+            trials = load_harvested_trials(root)
+            self.assertEqual(len(trials), 1)
+            self.assertEqual(trials[0].label, "product:0")
+            self.assertEqual(trials[0].views[0].code, code0)
+
+    def test_config_harvest_dir_default_off_and_fast_on(self) -> None:
+        base_cfg = load_config("workcell_line.yaml")
+        fast_cfg = load_config("workcell_stage2_fast.yaml")
+        self.assertIsNone((base_cfg.get("stage2") or {}).get("harvest_dir"))
+        self.assertEqual(fast_cfg["stage2"]["harvest_dir"], "harvest")
 
 
 if __name__ == "__main__":

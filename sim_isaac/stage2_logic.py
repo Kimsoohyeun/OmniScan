@@ -209,6 +209,47 @@ def resolve_color_appearance(
     return AppearanceResolution((None, None), unavailable=True, source=None, reason=UNAVAILABLE_MONOCHROME)
 
 
+def harvest_normal_views(
+    harvester,
+    *,
+    views: list[tuple[str, str, np.ndarray, np.ndarray | None, str]],
+    product: int | str | None,
+    barcode: str | None,
+    verdict: str,
+    damaged: bool,
+    damage_kind: str | None = None,
+) -> list:
+    """정상 판정이 난 상자의 컬러 사진만 BarcodeHarvester로 모은다.
+
+    - harvester가 None(경로 미설정)이면 아무것도 하지 않는다.
+    - 파손, 미등록(new_product), 바코드 훼손, 보류(hold)는 모으지 않는다.
+    - 흑백 영상(camera_mode='mono' 또는 3채널 동일)은 모으지 않는다.
+    """
+    if harvester is None:
+        return []
+    if verdict != "normal" or product is None or damaged or (damage_kind is not None and str(damage_kind).strip()):
+        return []
+    outcomes = []
+    for camera, face, image, mask, camera_mode in views:
+        if image is None or is_monochrome(image, camera_mode=camera_mode):
+            continue
+        inside = mask if mask is not None else np.ones(image.shape[:2], dtype=bool)
+        outcomes.append(
+            harvester.collect(
+                image=image,
+                mask=inside,
+                product=product,
+                barcode=barcode,
+                verdict=verdict,
+                damaged=False,
+                camera=camera,
+                face=face,
+                camera_mode=camera_mode,
+            )
+        )
+    return outcomes
+
+
 def barcode_read_face(shown: list[dict], code: str | None) -> str | None:
     """shown 기록에서 code를 실제로 읽은 면 이름을 돌려준다. 없으면 None."""
     if not code:

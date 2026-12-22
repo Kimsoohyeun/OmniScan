@@ -85,6 +85,7 @@ from stage2_logic import (  # noqa: E402
     TopCameraGuesser,
     barcode_read_face,
     exit_place_x,
+    harvest_normal_views,
     resolve_color_appearance,
     run_find_barcode,
     run_one_grip_flow,
@@ -97,7 +98,7 @@ if _REPO_ROOT not in sys.path:
     sys.path.append(_REPO_ROOT)
 from sim_isaac.handling import BoxPose, load_cards, plan_handling  # noqa: E402
 from sim_isaac.vision.extractors import is_monochrome, normalize_camera_mode, to_grayscale_rgb  # noqa: E402
-from sim_isaac.vision.harvest import format_product_label  # noqa: E402
+from sim_isaac.vision.harvest import BarcodeHarvester, format_product_label  # noqa: E402
 
 _extra = argparse.ArgumentParser()
 _extra.add_argument("--only", help="Stage 1 없이 이 박스를 스캔 지점에 놓고 Arm 2 동작만 본다 (예: pile2)")
@@ -456,6 +457,13 @@ class LineFlow(Stage1Planning, flow.Flow):
             self.handling_cards = load_cards(self.handling_cards_path, missing_ok=True)
             self.top_guesser = TopCameraGuesser(min_refs=self.handling_cards_min_refs)
             self.stats |= {"handling_hints": 0, "handling_hint_hits": 0}
+        raw_harvest_dir = stage2_cfg.get("harvest_dir")
+        self.harvest_dir: Path | None = None
+        self.harvester: BarcodeHarvester | None = None
+        if raw_harvest_dir:
+            hp = Path(str(raw_harvest_dir))
+            self.harvest_dir = hp if hp.is_absolute() else (flow.OUT / hp)
+            self.harvester = BarcodeHarvester(self.harvest_dir)
         self.perception = extra.perception
         self.sensor_plan = self.basic and self.perception == "model"
         self._rgbd_lift_guard = cfg.get("lift_guard_source") == "rgbd"
@@ -2762,6 +2770,26 @@ class LineFlow(Stage1Planning, flow.Flow):
                     camera_mode=top_mode,
                     verdict="normal",
                 )
+        if self.harvester is not None:
+            ins_mode = normalize_camera_mode((self.cfg.get("cameras") or {}).get("inspect", {}).get("color_mode", "color")) or "color"
+            harvest_views = [
+                (
+                    "inspect" if view == "inspect" else "wrist",
+                    face,
+                    flat,
+                    None,
+                    ins_mode if view == "inspect" else self.wrist_color_mode,
+                )
+                for face, view, flat, _ in seen_for_table
+            ]
+            harvest_normal_views(
+                self.harvester,
+                views=harvest_views,
+                product=verdict.get("product"),
+                barcode=code,
+                verdict=verdict["result"],
+                damaged=(damage > MIN_AREA or verdict["result"] == "item_damage"),
+            )
         return verdict, seen_for_table
 
     def _finish_normal_on_belt(self, name: str) -> None:

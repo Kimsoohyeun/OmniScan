@@ -29,6 +29,7 @@ stage2:
   prescan_mirror_camera: prescan_mirror
   prescan_mirror_flip_x: true
   handling_cards: true
+  harvest_dir: harvest
 
 cameras:
   top:
