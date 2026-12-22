@@ -1,5 +1,6 @@
 """축 2 분류 헤드의 교체 가드와 오프라인 학습 왕복 시험."""
 
+import hashlib
 from importlib.util import find_spec
 import json
 from pathlib import Path
@@ -29,13 +30,19 @@ class PromotionTest(unittest.TestCase):
         onnx.write_bytes(version.encode())
         candidate = version == "v2"
         manifest = {
-            "schema_version": 1,
+            "schema_version": 2,
             "model_version": version,
             "backbone": {"name": "test", "dim": 4, "spec_hash": "a" * 64},
             "classes": ["product:0", "product:1"] + (["code:1"] if candidate else []),
             "onnx_filename": "head.onnx",
             "onnx_sha256": sha256_file(onnx),
             "opset": 17,
+            "new_labels": ["code:1"] if candidate else [],
+            "eval_kind": {"product:0": "independent_trial", "product:1": "none",
+                          **({"code:1": "within_session"} if candidate else {})},
+            "sample_assignments": {"0" * 64: "train", "1" * 64: "eval",
+                                   **({"2" * 64: "eval", "3" * 64: "train"} if candidate else {})},
+            "eval_set_sha256": ("c" if candidate else "b") * 64,
             "metrics": {
                 "old_accuracy": 0.98 if candidate else 1.0, "new_recall": 0.8 if candidate else 0.0,
                 "max_abs_diff": 1e-4, "top1_match": 1.0,
@@ -46,6 +53,17 @@ class PromotionTest(unittest.TestCase):
         if candidate:
             manifest["base_version"] = "v1"
             manifest["base_onnx_sha256"] = sha256_file(self.v1 / "head.onnx")
+            manifest["base_metrics"] = {
+                "old_accuracy": 1.0, "new_recall": 0.0,
+                "old_by_class": {"product:0": {"correct": 100, "total": 100, "recall": 1.0},
+                                 "product:1": {"correct": 0, "total": 0, "recall": None}},
+                "new_by_class": {"code:1": {"correct": 0, "total": 5, "recall": 0.0}},
+            }
+            manifest["metrics"].update(
+                old_by_class={"product:0": {"correct": 98, "total": 100, "recall": 0.98},
+                              "product:1": {"correct": 0, "total": 0, "recall": None}},
+                new_by_class={"code:1": {"correct": 4, "total": 5, "recall": 0.8}},
+            )
         self.write_manifest(bundle, manifest)
         return bundle
 
@@ -91,13 +109,44 @@ class PromotionTest(unittest.TestCase):
                 self.assert_rejected(reason)
 
     def test_candidate_must_improve_new_recall(self):
-        baseline = json.loads((self.v1 / "manifest.json").read_text(encoding="utf-8"))
-        baseline["metrics"]["new_recall"] = 0.8
-        other_deploy = self.root / "other"
-        self.write_manifest(self.v1, baseline)
-        self.assertTrue(initialize(other_deploy, self.v1).accepted)
-        self.assertIn("향상", " ".join(promote(other_deploy, self.v2).reasons))
-        self.assertEqual(active_version(other_deploy), "v1")
+        manifest = self.candidate_manifest()
+        manifest["base_metrics"]["new_recall"] = 0.8
+        manifest["base_metrics"]["new_by_class"]["code:1"].update(correct=4, recall=0.8)
+        self.write_manifest(self.v2, manifest)
+        self.assert_rejected("향상")
+
+    def test_old_class_drop_is_rejected_even_within_overall_drop(self):
+        manifest = self.candidate_manifest()
+        manifest["eval_kind"]["product:1"] = "within_session"
+        manifest["base_metrics"]["old_by_class"]["product:1"].update(correct=2, total=2, recall=1.0)
+        manifest["metrics"]["old_by_class"]["product:0"].update(correct=100, recall=1.0)
+        manifest["metrics"]["old_by_class"]["product:1"].update(total=2, recall=0.0)
+        self.write_manifest(self.v2, manifest)
+        self.assert_rejected("product:1")
+
+    def test_base_onnx_must_match_active_bundle(self):
+        manifest = self.candidate_manifest()
+        manifest["base_onnx_sha256"] = "f" * 64
+        self.write_manifest(self.v2, manifest)
+        self.assert_rejected("기준 모델이 활성 버전과 다릅니다")
+
+    def test_new_labels_must_match_added_classes(self):
+        manifest = self.candidate_manifest()
+        manifest["new_labels"] = ["product:1"]
+        self.write_manifest(self.v2, manifest)
+        self.assert_rejected("신상품 목록")
+
+    def test_sample_assignments_must_extend_active_bundle(self):
+        manifest = self.candidate_manifest()
+        manifest["sample_assignments"]["1" * 64] = "train"
+        self.write_manifest(self.v2, manifest)
+        self.assert_rejected("학습·평가 배정")
+
+    def test_legacy_manifest_is_rejected(self):
+        manifest = self.candidate_manifest()
+        manifest["schema_version"] = 1
+        self.write_manifest(self.v2, manifest)
+        self.assert_rejected("스키마 2로 다시 학습")
 
     def test_promotion_and_rollback_restore_active_version_and_history(self):
         self.assertTrue(promote(self.deploy, self.v2).accepted)
@@ -107,6 +156,7 @@ class PromotionTest(unittest.TestCase):
         self.assertEqual(active_version(self.deploy), "v1")
         history = (self.deploy / "history.jsonl").read_text(encoding="utf-8").splitlines()
         events = [json.loads(line) for line in history]
+        self.assertEqual(events[1]["eval_kind"]["code:1"], "within_session")
         self.assertEqual([(event["action"], event["to"]) for event in events],
                          [("initialize", "v1"), ("promote", "v2"), ("rollback", "v1")])
 
@@ -189,43 +239,68 @@ class TrainingTest(unittest.TestCase):
         import onnx
         import torch
 
-        from sim_isaac.vision.dataset import Trial, TrialSplit, View
+        from sim_isaac.vision.dataset import Trial, View
         from sim_isaac.vision.extractors import Embeddings, ExtractorSpec, sample_metadata
         from sim_isaac.vision.head_train import train_and_export
 
-        def trials(side):
-            return tuple(
-                Trial(f"{side}-{index}", label, "", None, "", "",
-                      (View(0, Path(), Path(), 1, 1, None, f"{side}-{index}", "mask"),),
-                      None, (), (), frozenset({f"{side}-{index}"}))
-                for index, label in enumerate(("product:0", "product:1", "code:1"))
+        def trial(trial_id, label, n=1):
+            views = tuple(
+                View(angle, Path(), Path(), 1, 1, None,
+                     hashlib.sha256(f"{trial_id}-{angle}".encode()).hexdigest(), "mask")
+                for angle in range(0, 30 * n, 30)
             )
+            return Trial(trial_id, label, "", None, "", "", views, None, (), (),
+                         frozenset(view.image_hash for view in views))
 
-        split = TrialSplit(trials("train"), trials("eval"))
-        vectors = np.tile(np.eye(3, dtype=np.float32), (2, 1))
-        embeddings = Embeddings(ExtractorSpec("test", 3, "a" * 64),
-                                sample_metadata(split.train + split.evaluation), vectors)
+        labels = ("product:0", "product:1", "code:1", "code:2")
+        registered = (trial("old-a", labels[0]), trial("old-b", labels[0]), trial("rare", labels[1]))
+        single = trial("new-a", labels[2], 12)
+        extra = trial("new-b", labels[2], 12)
+        next_product = (trial("next-a", labels[3]), trial("next-b", labels[3]))
+        all_trials = registered + (single, extra) + next_product
+        # 캐시는 학습·평가 순서와 무관하며 아직 쓰지 않는 상품도 포함할 수 있다.
+        samples = sample_metadata(all_trials)[::-1]
+        vectors = np.eye(4, dtype=np.float32)[[labels.index(sample.label) for sample in samples]]
+        embeddings = Embeddings(ExtractorSpec("test", 4, "a" * 64), samples, vectors)
 
         threads = torch.get_num_threads()
         torch.set_num_threads(1)
         self.addCleanup(torch.set_num_threads, threads)
         with TemporaryDirectory() as temp:
-            outputs = Path(temp) / "models"
-            before, after = train_and_export(split, embeddings, outputs, new_labels=["code:1"])
-            self.assertEqual((before["train_trials"], after["train_trials"], after["eval_trials"]), (2, 3, 3))
-            self.assertEqual((before["metrics"]["new_recall"], after["metrics"]["new_recall"]), (0, 1))
-            for manifest in (before, after):
+            outputs, deployment = Path(temp) / "models", Path(temp) / "deploy"
+            v1, v2, v3 = (outputs / name for name in ("v1", "v2", "v3"))
+            baseline = train_and_export(all_trials, embeddings, v1)
+            self.assertEqual(baseline["eval_kind"], dict(zip(labels[:2], ("independent_trial", "none"))))
+            self.assertTrue(initialize(deployment, v1).accepted)
+            first = train_and_export(registered + (single,), embeddings, v2,
+                                     base=deployment / "versions/v1", new_labels=["code:1"])
+            held = [view.angle for view in single.views
+                    if first["sample_assignments"][view.image_hash] == "eval"]
+            self.assertEqual(held, [0, 90, 180])
+            self.assertEqual(first["base_metrics"]["new_recall"], 0)
+            self.assertEqual(first["metrics"]["new_recall"], 1)
+            decision = promote(deployment, v2)
+            self.assertTrue(decision.accepted, decision.reasons)
+            self.assertEqual(decision.eval_kind["code:1"], "within_session")
+            second = train_and_export(all_trials, embeddings, v3, base=deployment / "versions/v2")
+            self.assertEqual(second["model_version"], "v3")
+            self.assertEqual(second["classes"], list(labels))
+            self.assertEqual(second["eval_kind"]["code:1"], "within_session")
+            self.assertEqual(second["eval_kind"]["code:2"], "independent_trial")
+            for key, value in first["sample_assignments"].items():
+                self.assertEqual(second["sample_assignments"][key], value)
+            self.assertEqual(second["base_metrics"]["old_by_class"]["code:1"]["recall"], 1)
+            self.assertEqual(second["metrics"]["old_by_class"]["product:1"]["recall"], None)
+            self.assertTrue(promote(deployment, v3).accepted)
+            self.assertEqual(active_version(deployment), "v3")
+            self.assertTrue(rollback(deployment).accepted)
+            self.assertEqual(active_version(deployment), "v2")
+
+            for manifest in (baseline, first, second):
                 self.assertLessEqual(manifest["metrics"]["max_abs_diff"], 1e-4)
                 self.assertEqual(manifest["metrics"]["top1_match"], 1)
-                self.assertEqual(manifest["metrics"]["equivalence_views"], 3)
-            self.assertEqual(after["metrics"]["old_accuracy_delta_pp"], 0)
-            model = onnx.load(outputs / "v2" / "head.onnx")
+            self.assertEqual(first["metrics"]["old_accuracy_delta_pp"], 0)
+            model = onnx.load(v3 / "head.onnx")
             self.assertEqual(model.opset_import[0].version, 17)
             batch, features = model.graph.input[0].type.tensor_type.shape.dim
-            self.assertEqual((batch.dim_param, features.dim_value), ("batch", 3))
-            deployment = Path(temp) / "deploy"
-            self.assertTrue(initialize(deployment, outputs / "v1").accepted)
-            self.assertTrue(promote(deployment, outputs / "v2").accepted)
-            self.assertEqual(active_version(deployment), "v2")
-            self.assertTrue(rollback(deployment).accepted)
-            self.assertEqual(active_version(deployment), "v1")
+            self.assertEqual((batch.dim_param, features.dim_value), ("batch", 4))

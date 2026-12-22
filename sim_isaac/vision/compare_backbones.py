@@ -235,9 +235,12 @@ def main():
         gallery = evaluate_gallery(split, features, sizes)
         galleries[name] = gallery
         latency = _latency(extractor, pixel_data)
-        v1, v2 = train_and_export(split, features, args.output / name, seed=args.seed)
+        models = args.output / name
+        v1 = train_and_export(trials, features, models / "v1", seed=args.seed, eval_fraction=args.eval_fraction)
+        v2 = train_and_export(trials, features, models / "v2", base=models / "v1",
+                              seed=args.seed, eval_fraction=args.eval_fraction)
         scores = trial_scores(split, gallery)
-        head = {"v1": v1["metrics"], "v2": v2["metrics"],
+        head = {"v1": v1["metrics"], "v2": v2["metrics"], "v1_on_v2_eval": v2["base_metrics"],
                 "forgetting_pp": -v2["metrics"]["old_accuracy_delta_pp"]}
         row = {**gallery.report, "margins": cosine_margins(gallery.same, gallery.different),
                "latency": latency, "head": head, "trials": scores}

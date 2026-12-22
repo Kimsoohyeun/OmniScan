@@ -3,25 +3,27 @@
 from __future__ import annotations
 
 import argparse
-from dataclasses import asdict
+from collections import Counter
+from dataclasses import asdict, replace
 import hashlib
 import json
+import math
 from pathlib import Path
+import re
 from tempfile import TemporaryDirectory
 from time import perf_counter
 
 import numpy as np
 
-from .dataset import DEFAULT_ROOT, TrialSplit, load_dataset, split_trials
+from .dataset import DEFAULT_ROOT, Trial, load_dataset, trial_groups
 from .deploy import (INPUT_NAME, MAX_ABS_DIFF, ONNX_FILENAME, OUTPUT_NAME, PROBE_FILENAME,
-                     sha256_file)
+                     SCHEMA_VERSION, sha256_file, validate_bundle)
 from .extractors import (BACKBONE_NAMES, DEFAULT_BACKBONE, Embeddings, create_extractor,
                          embed, get_extractor_class, load_cache, sample_metadata, save_cache)
 
 
 def _fit(torch, head, vectors, labels, classes, seed):
-    included = np.isin(labels, classes)
-    order = np.random.default_rng(seed).permutation(np.flatnonzero(included))
+    order = np.random.default_rng(seed).permutation(len(labels))
     targets = torch.tensor([classes.index(label) for label in labels[order]], dtype=torch.long)
     # 촬영 건수가 적은 상품도 같은 총 가중치로 학습한다.
     counts = torch.bincount(targets, minlength=len(classes))
@@ -40,24 +42,39 @@ def _score(labels, predictions, old, new) -> dict:
     correct = labels == predictions
     old_views = np.isin(labels, old)
     new_views = np.isin(labels, new)
-    per_class = {}
-    for label in new:
-        views = labels == label
-        matched, total = int(correct[views].sum()), int(views.sum())
-        per_class[label] = {"correct": matched, "total": total, "recall": matched / total}
+    def by_class(classes):
+        results = {}
+        for label in classes:
+            views = labels == label
+            matched, total = int(correct[views].sum()), int(views.sum())
+            results[label] = {"correct": matched, "total": total, "recall": matched / total if total else None}
+        return results
+
+    new_by_class = by_class(new)
     return {
         "old_accuracy": float(correct[old_views].mean()),
         "old_correct": int(correct[old_views].sum()),
         "old_views": int(old_views.sum()),
-        "new_accuracy": float(correct[new_views].mean()),
-        "new_recall": float(np.mean([result["recall"] for result in per_class.values()])),
-        "new_by_class": per_class,
+        "old_by_class": by_class(old),
+        "new_accuracy": float(correct[new_views].mean()) if new else None,
+        "new_recall": float(np.mean([result["recall"] for result in new_by_class.values()])) if new else None,
+        "new_by_class": new_by_class,
     }
+
+
+def _onnx_logits(model: bytes | str, inputs: np.ndarray) -> np.ndarray:
+    import onnxruntime as ort
+
+    options = ort.SessionOptions()
+    options.intra_op_num_threads = 1
+    options.inter_op_num_threads = 1
+    session = ort.InferenceSession(model, sess_options=options, providers=["CPUExecutionProvider"])
+    (logits,) = session.run([OUTPUT_NAME], {INPUT_NAME: inputs})
+    return logits
 
 
 def _export(torch, head, directory, inputs, logits, labels, manifest, *, probe):
     import onnx
-    import onnxruntime as ort
 
     start = perf_counter()
     directory.mkdir()
@@ -68,11 +85,7 @@ def _export(torch, head, directory, inputs, logits, labels, manifest, *, probe):
         dynamic_axes={INPUT_NAME: {0: "batch"}, OUTPUT_NAME: {0: "batch"}},
     )
     onnx.checker.check_model(str(path))
-    options = ort.SessionOptions()
-    options.intra_op_num_threads = 1
-    options.inter_op_num_threads = 1
-    session = ort.InferenceSession(str(path), sess_options=options, providers=["CPUExecutionProvider"])
-    (actual,) = session.run([OUTPUT_NAME], {INPUT_NAME: inputs})
+    actual = _onnx_logits(str(path), inputs)
     if actual.shape != logits.shape or not np.isfinite(actual).all() or not np.isfinite(logits).all():
         raise ValueError(f"{directory.name}: 로짓 차원 또는 유한값 검사에 실패했습니다.")
     diff = float(np.abs(actual - logits).max())
@@ -96,29 +109,152 @@ def _export(torch, head, directory, inputs, logits, labels, manifest, *, probe):
     return manifest
 
 
-def train_and_export(split: TrialSplit, embeddings: Embeddings, output: Path, *,
-                     new_labels: list[str] | None = None, seed: int = 42,
-                     opset: int = 17, probe: bool = True) -> tuple[dict, dict]:
-    """새 출력 경로에 v1과 v2를 함께 발행한다. 평가는 이미지별이며 분할은 trial별이다."""
+def _held_angles(trial: Trial) -> set[str]:
+    """한 세션에서 90° 간격의 시점 세 장을 평가로 남긴다."""
+    frequency = Counter(view.image_hash for view in trial.views)
+    angles = {view.angle % 360: view.image_hash for view in trial.views if frequency[view.image_hash] == 1}
+    for start in sorted(angles):
+        held = [next((angles[angle] for angle in angles if math.isclose(angle, (start + offset) % 360)),
+                     None) for offset in (0, 90, 180)]
+        if None not in held and len(trial.views) > 3:
+            return set(held)
+    raise ValueError(f"{trial.label}: 한 세션 평가에는 90° 간격의 서로 다른 시점 3장과 학습 시점이 필요합니다.")
+
+
+def _assign_samples(trials, inherited, new, seed, eval_fraction):
+    if not 0 < eval_fraction < 1:
+        raise ValueError("eval_fraction은 0보다 크고 1보다 작아야 합니다.")
+    counts = Counter(trial.label for trial in trials)
+    targets = {label: min(n - 1, max(1, math.floor(n * eval_fraction + 0.5))) for label, n in counts.items()}
+    assignments = inherited.copy()
+    groups = trial_groups(trials)
+    available = {view.image_hash for trial in trials for view in trial.views}
+    if not inherited.keys() <= available:
+        raise ValueError("기준 모델에 기록된 학습·평가 표본이 빠졌습니다. 기존 촬영 자료를 함께 제공하세요.")
+
+    train, evaluation = Counter(), Counter()
+    pending = []
+    for group in groups:
+        hashes = {view.image_hash for trial in group for view in trial.views}
+        sides = {inherited[key] for key in hashes if key in inherited}
+        if not sides:
+            pending.append(group)
+            continue
+        # 기존에 나뉜 세션은 평가 시점을 유지하고 새 시점은 학습에만 넣는다.
+        side = "train" if "train" in sides else "eval"
+        for key in hashes:
+            assignments.setdefault(key, side)
+        for trial in group:
+            trial_sides = {assignments[view.image_hash] for view in trial.views}
+            train[trial.label] += "train" in trial_sides
+            evaluation[trial.label] += "eval" in trial_sides
+
+    remaining = Counter(trial.label for group in pending for trial in group)
+    # 상품이 추가돼도 관계없는 trial 사이의 평가 우선순위가 그대로 유지된다.
+    pending.sort(key=lambda group: hashlib.sha256(
+        json.dumps([seed, sorted(trial.trial_id for trial in group)]).encode()
+    ).digest())
+    for group in pending:
+        members = Counter(trial.label for trial in group)
+        remaining.subtract(members)
+        preserves_training = all(train[label] + remaining[label] > 0 for label in members)
+        improves_target = sum(
+            abs(targets[label] - evaluation[label]) - abs(targets[label] - evaluation[label] - n)
+            for label, n in members.items()
+        ) > 0
+        side = "eval" if preserves_training and improves_target else "train"
+        (evaluation if side == "eval" else train).update(members)
+        held = set()
+        if len(group) == 1 and counts[group[0].label] == 1 and group[0].label in new:
+            held = _held_angles(group[0])
+        for trial in group:
+            for view in trial.views:
+                assignments[view.image_hash] = "eval" if view.image_hash in held else side
+
+    kinds = dict.fromkeys(counts, "none")
+    for group in groups:
+        has_train = any(assignments[view.image_hash] == "train" for trial in group for view in trial.views)
+        for trial in group:
+            if any(assignments[view.image_hash] == "eval" for view in trial.views):
+                if has_train:
+                    kinds[trial.label] = "within_session"
+                elif kinds[trial.label] == "none":
+                    kinds[trial.label] = "independent_trial"
+    return assignments, kinds
+
+
+def _labels(trials, base, new_labels):
+    available = {trial.label for trial in trials}
+    if base is None:
+        if new_labels is not None:
+            raise ValueError("--new-label은 --base와 함께 지정하세요.")
+        return sorted(label for label in available if label.startswith("product:")), []
+    old = base["classes"]
+    unregistered = available - set(old)
+    new = sorted(unregistered if new_labels is None else set(new_labels))
+    if not new or not set(new) <= unregistered:
+        raise ValueError("자료에 있는 미등록 상품을 하나 이상 지정하세요.")
+    return old, new
+
+
+def _base_parameters(model, inputs, dim, classes):
+    import onnx
+
+    # 현재 스키마의 학습기가 내보낸 L2 정규화 + Linear 형태를 이어 학습한다.
+    graph = onnx.load_model_from_string(model).graph
+    params = {item.name: onnx.numpy_helper.to_array(item) for item in graph.initializer}
+    weight, bias = params.get("linear.weight"), params.get("linear.bias")
+    if (weight is None or bias is None or weight.shape != (len(classes), dim)
+            or bias.shape != (len(classes),) or not np.isfinite(weight).all() or not np.isfinite(bias).all()):
+        raise ValueError("기준 ONNX의 분류 헤드 가중치·바이어스 형식이 다릅니다.")
+    logits = _onnx_logits(model, inputs)
+    if logits.shape != (len(inputs), len(classes)) or not np.isfinite(logits).all():
+        raise ValueError("기준 ONNX의 평가 로짓 차원 또는 유한값 검사에 실패했습니다.")
+    return weight.copy(), bias.copy(), logits
+
+
+def train_and_export(trials: tuple[Trial, ...], embeddings: Embeddings, output: Path, *,
+                     base: Path | None = None, version: str | None = None,
+                     new_labels: list[str] | None = None, seed: int = 42, eval_fraction: float = 0.25,
+                     opset: int = 17, probe: bool = True) -> dict:
+    """첫 기준 모델 또는 활성 묶음에서 이어 학습한 후보 하나를 발행한다."""
     import torch
 
     if output.exists():
         raise ValueError("출력 경로가 이미 있습니다. 새 경로를 지정하세요.")
-    if embeddings.samples != sample_metadata(split.train + split.evaluation):
-        raise ValueError("임베딩 캐시 표본이 현재 학습·평가 trial 분할과 다릅니다.")
-    n = sum(len(trial.views) for trial in split.train)
-    train_x, eval_x = np.split(np.ascontiguousarray(embeddings.vectors, dtype=np.float32), [n])
-    train_y, eval_y = np.split(np.array([sample.label for sample in embeddings.samples]), [n])
-    old = sorted({label for label in train_y if label.startswith("product:")})
-    available = {label for label in train_y if label.startswith("code:")}
-    new = sorted(available if new_labels is None else set(new_labels))
-    if not old or not set(old).intersection(eval_y):
-        raise ValueError("등록 상품의 학습 및 평가 표본이 필요합니다.")
-    if not new or not set(new) <= available.intersection(eval_y):
+    spec = asdict(embeddings.spec)
+    parent = validate_bundle(base, spec) if base is not None else None
+    if version is None:
+        number = re.fullmatch(r"v([0-9]+)", parent["model_version"]) if parent else None
+        if parent and number is None:
+            raise ValueError("기준 버전 이름이 v<번호> 형식이 아닙니다. --version을 지정하세요.")
+        version = f"v{int(number[1]) + 1}" if number else "v1"
+    if parent and version == parent["model_version"]:
+        raise ValueError("후보 버전 이름은 기준 버전과 달라야 합니다.")
+
+    old, new = _labels(trials, parent, new_labels)
+    classes = old + new
+    selected = tuple(trial for trial in trials if trial.label in classes)
+    inherited = parent["sample_assignments"] if parent else {}
+    assignments, kinds = _assign_samples(selected, inherited, new, seed, eval_fraction)
+    samples = sample_metadata(selected)
+    indices = {sample: index for index, sample in enumerate(embeddings.samples)}
+    try:
+        vectors = np.ascontiguousarray(embeddings.vectors[[indices[sample] for sample in samples]], dtype=np.float32)
+    except KeyError as exc:
+        raise ValueError("임베딩에 현재 촬영 표본이 빠졌습니다.") from exc
+
+    labels = np.asarray([sample.label for sample in samples], dtype=str)
+    held = np.array([assignments[sample.image_hash] == "eval" for sample in samples], dtype=bool)
+    train_x, eval_x = vectors[~held], vectors[held]
+    train_y, eval_y = labels[~held], labels[held]
+    if not set(old) <= set(train_y) or not set(old).intersection(eval_y):
+        raise ValueError("기존 상품마다 학습 표본이 필요하며, 평가 가능한 기존 상품이 있어야 합니다.")
+    if not set(new) <= set(train_y).intersection(eval_y):
         raise ValueError("지정한 신상품마다 학습 및 평가 표본이 필요합니다.")
 
     class LinearHead(torch.nn.Module):
-        def __init__(self, classes):
+        def __init__(self):
             super().__init__()
             self.linear = torch.nn.Linear(embeddings.spec.dim, len(classes), device="cpu", dtype=torch.float32)
             torch.nn.init.zeros_(self.linear.weight)
@@ -128,54 +264,60 @@ def train_and_export(split: TrialSplit, embeddings: Embeddings, output: Path, *,
             norm = torch.linalg.vector_norm(features, dim=1, keepdim=True).clamp_min(1e-8)
             return self.linear(features / norm)
 
-    common = {
-        "schema_version": 1, "backbone": asdict(embeddings.spec),
-        "onnx_filename": ONNX_FILENAME, "opset": opset, "eval_trials": len(split.evaluation),
+    manifest = {
+        "schema_version": SCHEMA_VERSION, "backbone": spec, "model_version": version, "classes": classes,
+        "new_labels": new, "eval_kind": kinds, "sample_assignments": assignments,
+        "onnx_filename": ONNX_FILENAME, "opset": opset,
+        "train_trials": sum(any(assignments[v.image_hash] == "train" for v in t.views) for t in selected),
+        "eval_trials": sum(any(assignments[v.image_hash] == "eval" for v in t.views) for t in selected),
         "eval_set_sha256": hashlib.sha256(
-            json.dumps([asdict(sample) for sample in embeddings.samples[n:]], sort_keys=True).encode()
+            json.dumps([asdict(sample) for sample, keep in zip(samples, held) if keep], sort_keys=True).encode()
             + eval_x.tobytes()
         ).hexdigest(),
     }
+
+    start = perf_counter()
+    head = LinearHead()
+    if parent:
+        model = (base / ONNX_FILENAME).read_bytes()
+        if hashlib.sha256(model).hexdigest() != parent["onnx_sha256"]:
+            raise ValueError("읽는 동안 기준 ONNX의 SHA256이 변경됐습니다.")
+        weight, bias, base_logits = _base_parameters(model, eval_x, embeddings.spec.dim, old)
+        with torch.no_grad():
+            head.linear.weight[:len(old)].copy_(torch.from_numpy(weight))
+            head.linear.bias[:len(old)].copy_(torch.from_numpy(bias))
+        before = _score(eval_y, np.asarray(old)[base_logits.argmax(axis=1)], old, new)
+        manifest.update(base_version=parent["model_version"], base_onnx_sha256=parent["onnx_sha256"],
+                        base_metrics=before)
+    _fit(torch, head, train_x, train_y, classes, seed)
+    train_seconds = perf_counter() - start
+    with torch.no_grad():
+        logits = head(torch.from_numpy(eval_x)).numpy()
+    metrics = _score(eval_y, np.asarray(classes)[logits.argmax(axis=1)], old, new)
+    metrics["train_seconds"] = train_seconds
+    if parent:
+        metrics["old_accuracy_delta_pp"] = 100 * (metrics["old_accuracy"] - before["old_accuracy"])
+        metrics["new_recall_delta_pp"] = 100 * (metrics["new_recall"] - before["new_recall"])
+    manifest["metrics"] = metrics
+
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent, prefix=".head-train-") as temp:
-        pair = Path(temp) / "models"
-        pair.mkdir()
-
-        def run(version, classes, head, start, **extra):
-            _fit(torch, head, train_x, train_y, classes, seed)
-            train_seconds = perf_counter() - start
-            with torch.no_grad():
-                logits = head(torch.from_numpy(eval_x)).numpy()
-            metrics = _score(eval_y, np.asarray(classes)[logits.argmax(axis=1)], old, new)
-            metrics["train_seconds"] = train_seconds
-            if version == "v2":
-                metrics["old_accuracy_delta_pp"] = 100 * (metrics["old_accuracy"] - before["metrics"]["old_accuracy"])
-                metrics["new_recall_delta_pp"] = 100 * (metrics["new_recall"] - before["metrics"]["new_recall"])
-            manifest = {**common, **extra, "model_version": version, "classes": classes,
-                        "train_trials": sum(trial.label in classes for trial in split.train), "metrics": metrics}
-            return _export(torch, head, pair / version, eval_x, logits, eval_y, manifest, probe=probe)
-
-        start = perf_counter()
-        baseline = LinearHead(old)
-        before = run("v1", old, baseline, start)
-        start = perf_counter()
-        candidate = LinearHead(old + new)
-        with torch.no_grad():
-            candidate.linear.weight[:len(old)].copy_(baseline.linear.weight)
-            candidate.linear.bias[:len(old)].copy_(baseline.linear.bias)
-        after = run("v2", old + new, candidate, start, base_version=before["model_version"],
-                    base_onnx_sha256=before["onnx_sha256"])
-        pair.rename(output)
-    return before, after
+        staged = Path(temp) / "bundle"
+        _export(torch, head, staged, eval_x, logits, eval_y, manifest, probe=probe)
+        validate_bundle(staged)
+        staged.rename(output)
+    return manifest
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
-    parser.add_argument("--backbone", choices=BACKBONE_NAMES, default=DEFAULT_BACKBONE)
-    parser.add_argument("--cache", type=Path, help="선택한 백본의 NPZ 경로. 파일이 없으면 생성")
-    parser.add_argument("--output", type=Path, required=True, help="v1·v2 묶음을 만들 새 경로")
-    parser.add_argument("--new-label", action="append", help="추가할 code: 라벨. 생략하면 전부, 반복 지정 가능")
+    parser.add_argument("--base", type=Path, help="활성 모델 묶음 경로. 생략하면 기존 product: 상품으로 기준 모델 학습")
+    parser.add_argument("--version", help="기본은 v1 또는 기준 버전의 다음 번호. 되돌린 뒤 이름이 겹치면 별도 지정")
+    parser.add_argument("--backbone", choices=BACKBONE_NAMES, help="생략하면 기준 모델의 백본 또는 기본 백본 사용")
+    parser.add_argument("--cache", type=Path, help="선택한 백본의 NPZ 경로. 누락된 표본의 임베딩을 추가")
+    parser.add_argument("--output", type=Path, required=True, help="학습한 모델 묶음을 만들 새 경로")
+    parser.add_argument("--new-label", action="append", help="추가할 라벨. 생략하면 미등록 상품 전부, 반복 지정 가능")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--eval-fraction", type=float, default=0.25)
     parser.add_argument("--opset", type=int, default=17)
@@ -189,18 +331,36 @@ def main():
 
     torch.set_num_threads(args.threads)
     try:
-        split = split_trials(load_dataset(args.root), seed=args.seed, eval_fraction=args.eval_fraction)
+        trials = load_dataset(args.root).trials
+        parent = validate_bundle(args.base) if args.base else None
+        backbone = args.backbone or (parent["backbone"]["name"] if parent else DEFAULT_BACKBONE)
+        old, new = _labels(trials, parent, args.new_label)
+        selected = tuple(trial for trial in trials if trial.label in old + new)
         if args.cache and args.cache.is_file():
-            embeddings = load_cache(args.cache, get_extractor_class(args.backbone))
+            embeddings = load_cache(args.cache, get_extractor_class(backbone))
+            cached = set(embeddings.samples)
+            missing = []
+            for trial in selected:
+                views = tuple(view for view, sample in zip(trial.views, sample_metadata((trial,)))
+                              if sample not in cached)
+                if views:
+                    missing.append(replace(trial, views=views))
+            if missing:
+                extra = embed(tuple(missing), create_extractor(backbone))
+                embeddings = Embeddings(embeddings.spec, embeddings.samples + extra.samples,
+                                        np.concatenate((embeddings.vectors, extra.vectors)))
+                save_cache(args.cache, embeddings)
         else:
-            embeddings = embed(split.train + split.evaluation, create_extractor(args.backbone))
+            embeddings = embed(selected, create_extractor(backbone))
             if args.cache:
                 save_cache(args.cache, embeddings)
-        manifests = train_and_export(split, embeddings, args.output, new_labels=args.new_label,
-                                     seed=args.seed, opset=args.opset, probe=not args.no_probe)
+        manifest = train_and_export(
+            trials, embeddings, args.output, base=args.base, version=args.version, new_labels=args.new_label,
+            seed=args.seed, eval_fraction=args.eval_fraction, opset=args.opset, probe=not args.no_probe,
+        )
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
-    print(json.dumps(manifests, ensure_ascii=False, indent=2))
+    print(json.dumps(manifest, ensure_ascii=False, indent=2))
 
 
 if __name__ == "__main__":

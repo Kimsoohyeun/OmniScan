@@ -221,18 +221,23 @@ def load_dataset(root: Path = DEFAULT_ROOT) -> Dataset:
                    unusable_views, len(candidates) - len(labels_by_content))
 
 
-def split_trials(dataset: Dataset, *, seed: int = 42, eval_fraction: float = 0.25) -> TrialSplit:
-    """공유 RGB 및 같은 trial ID가 있는 묶음을 함께 두고, 모든 클래스의 학습 표본을 남긴다."""
-    if not 0 < eval_fraction < 1:
-        raise ValueError("eval_fraction은 0보다 크고 1보다 작아야 합니다.")
-
+def trial_groups(trials: tuple[Trial, ...]) -> list[list[Trial]]:
+    """같은 세션이나 RGB를 공유해 독립적으로 평가할 수 없는 trial을 묶는다."""
     def split_keys(trial):
         yield from (("trial", key) for key in (trial.trial_id, *trial.aliases))
         yield from (("image", key) for key in trial.image_hashes)
         # 같은 원본 시드/박스인데 판정이 달라 별도 레코드로 남은 경우도 함께 둔다.
         yield from (("original", key) for key in trial.original_trials)
 
-    groups = _components(dataset.trials, split_keys)
+    return _components(trials, split_keys)
+
+
+def split_trials(dataset: Dataset, *, seed: int = 42, eval_fraction: float = 0.25) -> TrialSplit:
+    """공유 RGB 및 같은 trial ID가 있는 묶음을 함께 두고, 모든 클래스의 학습 표본을 남긴다."""
+    if not 0 < eval_fraction < 1:
+        raise ValueError("eval_fraction은 0보다 크고 1보다 작아야 합니다.")
+
+    groups = trial_groups(dataset.trials)
     random.Random(seed).shuffle(groups)
     counts = Counter(t.label for t in dataset.trials)
     targets = {label: min(n - 1, max(1, math.floor(n * eval_fraction + 0.5)))
