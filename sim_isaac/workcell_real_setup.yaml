@@ -12,6 +12,7 @@ belt:
   length: 455
   width: 85
   speed: 70  # Isaac 기준. 실물 속도는 별도 측정한다.
+  side_ledge_mm: 7  # 벨트 분리에서 상자가 고무면 옆 강재 턱(폭 약 7.5~8.5mm) 위로 나와도 되는 폭
 
 arm1:
   axis_xy: [-125, 150]  # 설치 전 시뮬레이션 기준

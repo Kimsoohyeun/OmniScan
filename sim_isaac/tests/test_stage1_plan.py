@@ -89,12 +89,13 @@ class NarrowBeltTest(unittest.TestCase):
         forward = next(p for p in options if p.box_id == front.id and p.distance > 0)
         self.assertEqual(forward.offsets, {"front": 1.0, "rear": 1.0, "side": forward.distance})
 
-    def splits(self, boxes):
+    def splits(self, boxes, **more):
         return split_options(
             boxes, bounds=(-227.5, 227.5, 42.5), floor=0.0, gate_size=(24.0, 16.0),
             eligible={b.id for b in boxes}, layer0=self.plan.is_layer0,
             reaches_gate=lambda *args: True, reaches_box=lambda b: True,
             pickable=lambda layout: {b.id for b in layout if b.id == "side" and abs(b.center[0] - next(o.center[0] for o in layout if o.id == "front")) >= 19},
+            **more,
         )
 
     def test_split_avoids_stacked_or_overhanging_boxes(self):
@@ -102,6 +103,15 @@ class NarrowBeltTest(unittest.TestCase):
         self.assertTrue(self.splits([front, side]))
         self.assertFalse(self.splits([front, side, self.box("upper", 0, -17.5, z=60)]))
         self.assertFalse(self.splits([front, self.box("side", 0, 30)]))
+
+    def test_split_allows_small_overhang_on_side_ledge(self):
+        front = self.box("front", 0, -17.5)
+        for y, allowed in ((32, True), (33, False)):  # 바깥면 49.5, 50.5mm (벨트 42.5 + 턱 7)
+            boxes = [front, self.box("side", 0, y)]
+            self.assertFalse(self.splits(boxes))
+            options = self.splits(boxes, side_ledge=7.0)
+            self.assertEqual(bool(options), allowed)
+            self.assertTrue(all(abs(p.contact[1]) + 8 <= 42.5 for p in options))
 
     def test_split_avoids_moving_past_upstream_end(self):
         front, side = self.box("front", -197, -17.5), self.box("side", -197, 17.5)

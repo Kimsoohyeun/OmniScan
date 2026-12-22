@@ -40,14 +40,17 @@ def contact_distance(poly, obstacle, direction):
     return enter
 
 
-def split_options(boxes: list[Box], *, bounds, floor, gate_size, eligible, layer0, reaches_gate, reaches_box, pickable):
-    """다른 상자를 관통하지 않고 집을 수 있는 상자가 늘어나는 분리만 제안한다."""
+def split_options(boxes: list[Box], *, bounds, floor, gate_size, eligible, layer0, reaches_gate, reaches_box, pickable,
+                  side_ledge: float = 0.0):
+    """다른 상자를 관통하지 않고 집을 수 있는 상자가 늘어나는 분리만 제안한다.
+    side_ledge: 상자가 벨트 옆으로 이만큼(mm)까지 나와도 중심이 벨트 안이면 벨트를 탄다고 본다. 막대는 늘 벨트 안에 세운다."""
     if len(boxes) < 2 or any(not layer0(b) or b.bottom < floor - 5 for b in boxes):
         return []  # 받침과 함께 움직일지 알 수 없는 적층은 제외한다.
     x_min, x_max, half_width = bounds
     span, gate_width = gate_size
     footprints = {b.id: b.footprint() for b in boxes}
-    if any(np.abs(fp[:, 1]).max() > half_width for fp in footprints.values()):
+    # 벨트는 x로만 움직이므로 옆으로 나온 폭은 분리 뒤에도 같다.
+    if any(np.abs(footprints[b.id][:, 1]).max() > half_width + side_ledge or abs(b.center[1]) > half_width for b in boxes):
         return []
     reachable = {}
     before = pickable(boxes)
@@ -88,8 +91,7 @@ def split_options(boxes: list[Box], *, bounds, floor, gate_size, eligible, layer
                 offsets = {name: direction * dx for name, dx in travel.items()}
                 layout = [moved(b, np.array([offsets[b.id], 0.0])) for b in boxes]
                 if any((fp := b.footprint())[:, 0].min() < x_min + END_MARGIN
-                       or fp[:, 0].max() > x_max - END_MARGIN
-                       or np.abs(fp[:, 1]).max() > half_width for b in layout):
+                       or fp[:, 0].max() > x_max - END_MARGIN for b in layout):
                     continue
                 gain = len(pickable(layout)) - len(before)
                 if gain <= 0:

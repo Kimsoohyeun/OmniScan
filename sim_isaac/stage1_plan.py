@@ -406,7 +406,7 @@ class Stage1Planning:
         options = split_options(boxes, bounds=(self.belt_start, self.belt_start + belt["length"], belt["width"] / 2),
                                 floor=self.z0, gate_size=(fork[0], 2 * fork[1]), eligible=eligible,
                                 layer0=self.is_layer0, reaches_gate=reaches_gate, reaches_box=self._arm1_reaches_alone,
-                                pickable=pickable)
+                                pickable=pickable, side_ledge=belt.get("side_ledge_mm", 0.0))
         # 정렬된 미판정 상자가 스캔 지점을 지나면 정방향 이송으로 다시 맞출 수 없다.
         done = getattr(self, "done", set())
         ready = [b for b in boxes if b.id not in eligible and b.id not in done]
