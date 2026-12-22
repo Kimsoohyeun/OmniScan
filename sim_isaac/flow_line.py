@@ -2147,7 +2147,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         if q_above is None:
             return None
         try:
-            arm.gripper(CLOSED, 0.3)
+            arm.gripper(self.fork_jaw(0.0), 0.3)
             arm.move(q_above)
             arm.line(solve, above, at, 60)
         except Unreachable as error:

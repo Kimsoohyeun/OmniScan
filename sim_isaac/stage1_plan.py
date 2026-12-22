@@ -301,6 +301,10 @@ class Stage1Planning:
             return self.fork_pose(p.direction, p.fork_gap)
         return math.atan2(-p.direction[1], -p.direction[0]), pusher_tcp(self.blade, self.finger_trim)
 
+    def push_jaw(self, p) -> float:
+        """미는 동안의 그리퍼 관절각. 포크는 계획한 벌림(fork_gap)대로 벌리고, 푸셔 판은 끝까지 닫는다."""
+        return JAW_CLOSED if p.fork_gap is None else self.fork_jaw(p.fork_gap)
+
     def push_finger_free(self, p, boxes: list[Box]) -> bool:
         """밀 때 푸셔 판 앞면 뒤쪽(미는 반대 방향)으로 뻗은 고정 손가락과 닫은 움직이는 턱이 이웃 박스를 건드리지 않는가 (seed 10, 17)."""
         if p.fork_gap is not None:

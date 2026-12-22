@@ -721,6 +721,9 @@ class Flow:
     def push_pose(self, p):
         return math.atan2(-p.direction[1], -p.direction[0]), pusher_tcp(self.blade, self.finger_trim)
 
+    def push_jaw(self, p) -> float:
+        return CLOSED
+
     def push(self, p) -> None:
         arm = self.cell.arms["arm1"]
         yaw, tcp = self.push_pose(p)
@@ -736,7 +739,7 @@ class Flow:
             if tick == max(1, round(total * 0.35)):
                 save("stack_push_contact.png", self.cell.shoot("pile_side")["rgb"])
 
-        arm.gripper(math.radians(-10), 0.2)
+        arm.gripper(self.push_jaw(p), 0.2 if p.fork_gap is None else 0.4)
         arm.move(solve(start + [0, 0, 70]))
         arm.line(solve, start + [0, 0, 70], start, 80)
         arm.line(solve, start, end, 40, on_tick=capture_contact if stack_push else None)

@@ -7,11 +7,11 @@ import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from belt_split import split_options
-from cell_logic import Box, Grasp, Tray, pushes
+from cell_logic import Box, Grasp, Push, Tray, pushes
 from config import load_config
 from replay_rgbd import Replay
-from so101 import (JAW_ORIGIN_RPY, JAW_ORIGIN_XYZ, So101, finger_spec, hand_parts, load_joints, model_dir,
-                   rpy_matrix)
+from so101 import (FIXED_FINGER_X, JAW_CLOSED, JAW_ORIGIN_RPY, JAW_ORIGIN_XYZ, So101, finger_spec, hand_parts,
+                   load_joints, model_dir, rpy_matrix)
 from stage1_plan import Stage1Planning, stall_action
 
 
@@ -202,6 +202,20 @@ class ForkPoseTest(unittest.TestCase):
                 near, far = sorted((abs(right), abs(left)))
                 self.assertGreater(near, gap / 2 - 0.1)
                 self.assertLess(far, gap / 2 + thickness)
+
+    def test_push_opens_the_jaw_to_the_planned_gap(self):
+        def push(gap):
+            return Push("a", self.AT, np.array([1.0, 0.0]), 20.0, 1, self.plan.z0 + 13, gap)
+
+        for gap in (14.0, 19.0, 24.0, 34.0, 56.0):
+            parts = hand_parts(self.plan.push_jaw(push(gap)), *finger_spec(self.cfg))
+            _, center, rot, half = next(p for p in parts if p[0] == "jaw_pad")
+            opened = center[0] - np.abs(rot[0]) @ half - FIXED_FINGER_X
+            self.assertAlmostEqual(opened, gap, delta=0.3)
+            # 두 손가락의 가운데가 계획의 기준점(TCP)이다.
+            self.assertAlmostEqual(self.plan.push_pose(push(gap))[1][0], FIXED_FINGER_X + gap / 2)
+        self.assertEqual(self.plan.fork_jaw(0.0), JAW_CLOSED)
+        self.assertEqual(self.plan.push_jaw(push(None)), JAW_CLOSED)  # 푸셔 판으로 밀 때는 끝까지 닫는다
 
     def test_jaw_constant_matches_model(self):
         try:
