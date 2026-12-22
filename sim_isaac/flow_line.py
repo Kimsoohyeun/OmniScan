@@ -475,6 +475,9 @@ class LineFlow(Stage1Planning, flow.Flow):
         if self._rgbd_lift_guard and (not self.sensor_plan or "support" not in self.cell.cams):
             raise ValueError("RGB-D 들림 확인은 기본 model 구성과 측면 카메라가 필요합니다.")
         self._lift_probe = None
+        self._lift_aborted = False
+        self._lift_lowered = True
+        self._last_double_lift_others: list[str] = []
         self.tracks = Tracks()
         self.cell.track_bodies = {}
         self._perc_rng = np.random.default_rng(0)
@@ -1227,6 +1230,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             dz = float(self.cell.box(oid).center[2] - z0_o)
             if dz > 10.0:
                 lifted.append((oid, round(dz, 1)))
+        self._last_double_lift_others = [oid for oid, _ in lifted]
         if lifted:
             self.stats["double_picks"] += 1
             log("이중 처리", f"{arm_name}가 {target_name}을 들어 올릴 때 다른 박스 {lifted}가 10mm 넘게 같이 들림",
@@ -1318,6 +1322,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             self._pickup_heights = other_z0
         self._last_grasp_other_z0 = None
         self._lift_aborted = False
+        self._lift_lowered = True
+        self._last_double_lift_others = []
         self._lift_probe = None
         self._lift_gt_counted = False
         try:
@@ -1347,6 +1353,7 @@ class LineFlow(Stage1Planning, flow.Flow):
     def abort_double_lift(self, arm, name, *, reason="double", source="sim"):
         """운반 전 수직으로 원래 집은 위치까지 돌아가 내려놓는다."""
         self._lift_aborted = True
+        self._lift_lowered = False
         self.stats["guarded_lifts"] = self.stats.get("guarded_lifts", 0) + 1
         if source == "rgbd":
             self.stats["rgbd_lift_stops"] = self.stats.get("rgbd_lift_stops", 0) + 1
@@ -1367,6 +1374,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         arm.gripper(self.jaw_angle(OPEN_GAP), 0.4)
         self.let_go(name)
         arm.park()
+        self._lift_lowered = True
         if cam in self.cell.cams:
             save("double_lift_after.png", self.cell.shoot(cam)["rgb"])
         log("운반 중단", f"{message}. 제자리에 내려놓고 운반 중단", box=name, lowered=True, source=source, reason=reason)
@@ -2180,6 +2188,16 @@ class LineFlow(Stage1Planning, flow.Flow):
             box=victim.id, reason=reason, fails=fails, x=round(float(victim.center[0]), 1))
         return victim.id
 
+    def _double_lift_remove_candidates(self, todo: list[Box], lifted_ids: list[str]) -> list[Box]:
+        """이중 들림 뒤 사람이 치울 후보: 같이 들린 상자 중 가장 높은(위) 상자를 우선하고, 없으면 미정렬 상자로 돌아간다."""
+        gt_now = [b for b in self.belt_boxes() if b.id not in self.done]
+        gt_by_id = {b.id: b for b in gt_now}
+        lifted = [gt_by_id[oid] for oid in lifted_ids if oid in gt_by_id]
+        if lifted:
+            return [max(lifted, key=lambda b: (float(b.top), -float(b.center[0])))]
+        todo_ids = {b.id for b in todo}
+        return [b for b in gt_now if b.id in todo_ids] or gt_now
+
     def _placed_on_belt(self, name: str, box: Box) -> bool:
         if not landed_on_belt(box, self.cfg["belt"], self.z0):
             self.dropped(self.cell.track_bodies.get(name, name), "Arm 1 운반 또는 놓기 중 벨트 이탈")
@@ -2495,11 +2513,15 @@ class LineFlow(Stage1Planning, flow.Flow):
                 with self.using_perceived(boxes, b):
                     box_in_grip = self.grasp_box(arm, b.id, options, record=True)
                     if box_in_grip is None:
+                        self._lift_aborted = False
                         arm.park()
                         return False
                     b_use = self._plan_box.get(b.id, b)
                     try:
                         self.lift_to_carry(arm, self.z0 + 40, b_use.id, box_in_grip)
+                        if self._lift_aborted:
+                            self._lift_aborted = False
+                            return False
                         extra_z = max(0.0, float(np.abs(box_in_grip[2, :3]) @ (np.asarray(b_use.size) / 2)) - b_use.dims[2] / 2) if b_use.tilt > MAX_TILT else 0.0
                         self.place(arm, b_use.id, box_in_grip, spot, 0.0, self.z0 + extra_z, prefer_high=True)
                     except Unreachable as error:
@@ -3377,6 +3399,19 @@ class LineFlow(Stage1Planning, flow.Flow):
                 result = self.stage1_step(boxes, todo)
                 self._stage1_ticks += getattr(self.cell, "ticks", 0) - s1_t0
                 if result == "double_lift_stop":
+                    lifted_ids = list(getattr(self, "_last_double_lift_others", ()))
+                    lowered = getattr(self, "_lift_lowered", True)
+                    self._lift_aborted = False
+                    self._lift_lowered = True
+                    self._last_double_lift_others = []
+                    if not self.basic and not self.stage1_only and self.human_remove and lowered:
+                        candidates = self._double_lift_remove_candidates(todo, lifted_ids)
+                        if candidates:
+                            s1_t0 = getattr(self.cell, "ticks", 0)
+                            self.human_remove_one(candidates, "이중 들림")
+                            self._stage1_ticks += getattr(self.cell, "ticks", 0) - s1_t0
+                            gave_up, pushes_in_row, stage1_actions, set_asides = False, 0, 0, 0
+                            continue
                     self.stats["stage1_stopped"] = True
                     self._record_gt_lined_up(self.belt_boxes())
                     break
