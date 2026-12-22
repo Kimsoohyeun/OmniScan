@@ -11,8 +11,9 @@ import subprocess
 import sys
 from tempfile import TemporaryDirectory
 
-from .deploy import (ENGINE_FILENAME, INPUT_NAME, MIN_TRT_COSINE, ONNX_FILENAME, OUTPUT_NAME,
-                     PROBE_FILENAME, active_version, initialize, promote, sha256_file, validate_bundle)
+from .deploy import (APPEARANCE_FILENAME, ENGINE_FILENAME, INPUT_NAME, MIN_TRT_COSINE, ONNX_FILENAME,
+                     OUTPUT_NAME, PROBE_FILENAME, active_version, initialize, promote, sha256_file,
+                     validate_bundle)
 
 
 def _verify(trtexec: str, staged: Path, work: Path, manifest: dict, batch_size: int) -> dict:
@@ -92,7 +93,7 @@ def build_and_deploy(bundle: Path, root: Path, *, trtexec: str = "trtexec",
         work = Path(temporary)
         staged = work / "bundle"
         staged.mkdir()
-        for filename in ("manifest.json", ONNX_FILENAME, PROBE_FILENAME):
+        for filename in ("manifest.json", ONNX_FILENAME, PROBE_FILENAME, APPEARANCE_FILENAME):
             shutil.copyfile(bundle / filename, staged / filename)
         if validate_bundle(staged, backbone) != manifest:
             raise ValueError("복사 중 후보 manifest가 변경됐습니다.")
@@ -105,7 +106,7 @@ def build_and_deploy(bundle: Path, root: Path, *, trtexec: str = "trtexec",
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("bundle", type=Path, help="head.onnx, manifest.json, ref_probe.npz 디렉터리")
+    parser.add_argument("bundle", type=Path, help="head.onnx, manifest.json, appearance.npz, ref_probe.npz 디렉터리")
     parser.add_argument("--root", type=Path, required=True, help="배포 루트")
     parser.add_argument("--trtexec", default="trtexec", help="TensorRT trtexec 실행 파일")
     parser.add_argument("--max-batch", type=int, default=32)
