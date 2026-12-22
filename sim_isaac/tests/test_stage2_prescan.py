@@ -46,6 +46,19 @@ def _make_barcode_patch(product: int, size_mm=(80.0, 40.0), has_barcode: bool = 
     return np.asarray(im.convert("RGB")), code
 
 
+# 먼저 읽기는 거울을 설치할 수 없어 어느 설정에서도 켜지 않는다. 코드만 시험하도록 카메라 배치를 여기에 둔다.
+PRESCAN_MIN_PX_PER_BAR = 2.0
+PRESCAN_CAMERAS = {
+    "prescan": {"eye": [125, 45, 460], "target": [125, 45, 20], "up": [0, 1, 0], "hfov": 27.0, "resolution": [2048, 1536]},
+    "prescan_mirror": {"eye": [125, 540, -35], "target": [125, 100, -35], "up": [0, 0, 1], "hfov": 27.0, "resolution": [2048, 1536]},
+}
+
+
+def _prescan_cfg() -> dict:
+    cfg = load_config("workcell_stage2_fast.yaml")
+    return {**cfg, "cameras": {**cfg["cameras"], **PRESCAN_CAMERAS}}
+
+
 def _camera_model(cfg: dict, name: str) -> dict:
     c = cfg["cameras"][name]
     z0 = cfg["plane_height"]
@@ -263,7 +276,7 @@ class TestPrescanModule(unittest.TestCase):
         self.assertNotIn("side", seen)  # 화질 미달로 못 읽은 면은 보지 않은 것으로 남긴다
 
     def test_virtual_mirror_camera_projection_and_flip(self) -> None:
-        cfg = load_config("workcell_stage2_fast.yaml")
+        cfg = _prescan_cfg()
         z0 = cfg["plane_height"]
         sx, sy = cfg["scan_slot_xy"]
         box = Box("b3", 3, np.array([sx, sy, z0 + 20.0]), np.eye(3), (80.0, 40.0, 40.0))
@@ -397,17 +410,17 @@ class TestStage2FastConfigAndOptics(unittest.TestCase):
         self.assertFalse((base_cfg.get("stage2") or {}).get("one_grip", False))
         self.assertFalse((base_cfg.get("stage2") or {}).get("prescan", False))
         self.assertTrue(fast_cfg["stage2"]["one_grip"])
-        self.assertTrue(fast_cfg["stage2"]["prescan"])
-        for cam_name in ("top", "wrist", "table", "assist", "inspect", "prescan", "prescan_mirror"):
-            self.assertIn(cam_name, fast_cfg["cameras"])
+        # 거울을 설치할 수 없으므로 먼저 읽기는 꺼져 있고 전용 카메라도 없다
+        self.assertFalse(fast_cfg["stage2"]["prescan"])
+        self.assertEqual(set(fast_cfg["cameras"]), {"top", "wrist", "table", "assist", "inspect"})
 
-    def test_all_box_types_meet_px_per_bar_in_fast_config(self) -> None:
-        cfg = load_config("workcell_stage2_fast.yaml")
+    def test_all_box_types_meet_px_per_bar_with_prescan_cameras(self) -> None:
+        cfg = _prescan_cfg()
         z0 = cfg["plane_height"]
         sx, sy = cfg["scan_slot_xy"]
         top_cam = _camera_model(cfg, "prescan")
         mirror_cam = _camera_model(cfg, "prescan_mirror")
-        min_px = float(cfg["stage2"]["prescan_min_px_per_bar"])
+        min_px = PRESCAN_MIN_PX_PER_BAR
 
         for btype, (L, W, H) in cfg["box_types"].items():
             sc = barcode_scale(W, H) or 1.0

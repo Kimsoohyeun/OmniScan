@@ -21,6 +21,7 @@ from .deploy import (APPEARANCE_FILENAME, INPUT_NAME, MAX_ABS_DIFF, ONNX_FILENAM
 from .eval_baseline import nominal_sizes
 from .extractors import (BACKBONE_NAMES, DEFAULT_BACKBONE, Embeddings, create_extractor,
                          embed, get_extractor_class, load_cache, sample_metadata, save_cache)
+from .harvest import is_harvest_trial, load_harvested_trials
 from .unknown import AppearanceMatcher, calibrate
 
 
@@ -243,8 +244,13 @@ def train_and_export(trials: tuple[Trial, ...], embeddings: Embeddings, output: 
                      base: Path | None = None, version: str | None = None,
                      new_labels: list[str] | None = None, seed: int = 42, eval_fraction: float = 0.25,
                      opset: int = 17, probe: bool = True, label_source: dict | None = None,
-                     assignment_trials: tuple[Trial, ...] | None = None) -> dict:
-    """첫 기준 모델 또는 활성 묶음에서 이어 학습한 후보 하나를 발행한다."""
+                     assignment_trials: tuple[Trial, ...] | None = None,
+                     harvest_trials: tuple[Trial, ...] = ()) -> dict:
+    """첫 기준 모델 또는 활성 묶음에서 이어 학습한 후보 하나를 발행한다.
+
+    harvest_trials(수집 사진)는 분류 헤드 학습 표본에만 추가하며,
+    평가 집합과 미등록 거부 기준값(5백분위) 계산에는 턴테이블 등록 사진만 사용한다.
+    """
     import torch
 
     if output.exists():
@@ -259,26 +265,52 @@ def train_and_export(trials: tuple[Trial, ...], embeddings: Embeddings, output: 
     if parent and version == parent["model_version"]:
         raise ValueError("후보 버전 이름은 기준 버전과 달라야 합니다.")
 
-    old, new = _labels(trials, parent, new_labels)
+    # trials 인자에 수집 사진이 직접 섞여 들어와도 턴테이블 등록 사진과 분리한다.
+    turntable_trials = tuple(trial for trial in trials if not is_harvest_trial(trial))
+    extra_harvest = tuple(trial for trial in trials if is_harvest_trial(trial)) + tuple(harvest_trials)
+
+    old, new = _labels(turntable_trials, parent, new_labels)
     classes = old + new
-    selected = tuple(trial for trial in trials if trial.label in classes)
+    selected = tuple(trial for trial in turntable_trials if trial.label in classes)
     inherited = parent["sample_assignments"] if parent else {}
     assignment_pool = selected if assignment_trials is None else tuple(
-        trial for trial in assignment_trials if trial.label in classes
+        trial for trial in assignment_trials if trial.label in classes and not is_harvest_trial(trial)
     )
     assignments, kinds = _assign_samples(assignment_pool, inherited, new, seed, eval_fraction,
                                          usable_trials=selected)
+
+    # 수집 사진 중 현재 클래스에 속하고 기존 평가 집합과 픽셀이 겹치지 않는 표본만 학습에 더한다.
+    eval_hashes = {h for h, side in assignments.items() if side == "eval"}
+    selected_harvest = tuple(
+        trial for trial in extra_harvest
+        if trial.label in classes and not (trial.image_hashes & eval_hashes)
+    )
+    for trial in selected_harvest:
+        for view in trial.views:
+            assignments.setdefault(view.image_hash, "train")
+
     samples = sample_metadata(selected)
+    harvest_samples = sample_metadata(selected_harvest)
     indices = {sample: index for index, sample in enumerate(embeddings.samples)}
     try:
         vectors = np.ascontiguousarray(embeddings.vectors[[indices[sample] for sample in samples]], dtype=np.float32)
+        harvest_vectors = (
+            np.ascontiguousarray(embeddings.vectors[[indices[sample] for sample in harvest_samples]], dtype=np.float32)
+            if harvest_samples else np.empty((0, embeddings.spec.dim), dtype=np.float32)
+        )
     except KeyError as exc:
         raise ValueError("임베딩에 현재 촬영 표본이 빠졌습니다.") from exc
 
     labels = np.asarray([sample.label for sample in samples], dtype=str)
     held = np.array([assignments[sample.image_hash] == "eval" for sample in samples], dtype=bool)
-    train_x, eval_x = vectors[~held], vectors[held]
-    train_y, eval_y = labels[~held], labels[held]
+    turntable_train_x, eval_x = vectors[~held], vectors[held]
+    turntable_train_y, eval_y = labels[~held], labels[held]
+    if harvest_samples:
+        harvest_y = np.asarray([sample.label for sample in harvest_samples], dtype=str)
+        train_x = np.ascontiguousarray(np.concatenate([turntable_train_x, harvest_vectors]), dtype=np.float32)
+        train_y = np.concatenate([turntable_train_y, harvest_y])
+    else:
+        train_x, train_y = turntable_train_x, turntable_train_y
     if not set(old) <= set(train_y) or not set(old).intersection(eval_y):
         raise ValueError("기존 상품마다 학습 표본이 필요하며, 평가 가능한 기존 상품이 있어야 합니다.")
     if not set(new) <= set(train_y).intersection(eval_y):
@@ -288,13 +320,15 @@ def train_and_export(trials: tuple[Trial, ...], embeddings: Embeddings, output: 
         "schema_version": SCHEMA_VERSION, "backbone": spec, "model_version": version, "classes": classes,
         "new_labels": new, "eval_kind": kinds, "sample_assignments": assignments,
         "onnx_filename": ONNX_FILENAME, "opset": opset,
-        "train_trials": sum(any(assignments[v.image_hash] == "train" for v in t.views) for t in selected),
+        "train_trials": sum(any(assignments[v.image_hash] == "train" for v in t.views) for t in selected) + len(selected_harvest),
         "eval_trials": sum(any(assignments[v.image_hash] == "eval" for v in t.views) for t in selected),
         "eval_set_sha256": hashlib.sha256(
             json.dumps([asdict(sample) for sample, keep in zip(samples, held) if keep], sort_keys=True).encode()
             + eval_x.tobytes()
         ).hexdigest(),
     }
+    if selected_harvest:
+        manifest["harvest_views"] = len(harvest_samples)
     manifest["label_source"] = label_source if label_source is not None else {"method": "background_difference"}
 
     start = perf_counter()
@@ -319,16 +353,17 @@ def train_and_export(trials: tuple[Trial, ...], embeddings: Embeddings, output: 
     if parent:
         metrics["old_accuracy_delta_pp"] = 100 * (metrics["old_accuracy"] - before["old_accuracy"])
         metrics["new_recall_delta_pp"] = 100 * (metrics["new_recall"] - before["new_recall"])
+    # 미등록 거부 기준값(5백분위)과 외관 참조는 턴테이블 등록 사진으로만 계산한다(수집 사진 제외).
     group_by_trial = {trial.trial_id: index for index, group in enumerate(trial_groups(assignment_pool))
                       for trial in group}
     train_groups = np.array([group_by_trial[sample.trial_id] for sample, is_eval in zip(samples, held, strict=True)
                              if not is_eval])
-    class_ids = np.array([classes.index(label) for label in train_y])
-    threshold, n = calibrate(train_x, class_ids, train_groups)
+    class_ids = np.array([classes.index(label) for label in turntable_train_y])
+    threshold, n = calibrate(turntable_train_x, class_ids, train_groups)
     sizes = nominal_sizes()
     dimensions = np.array([sizes.get(label, (np.nan,) * 3) for label in classes])
-    appearance = {"features": train_x, "class_ids": class_ids, "sizes_mm": dimensions}
-    matcher = AppearanceMatcher(train_x, class_ids, classes, dimensions, threshold)
+    appearance = {"features": turntable_train_x, "class_ids": class_ids, "sizes_mm": dimensions}
+    matcher = AppearanceMatcher(turntable_train_x, class_ids, classes, dimensions, threshold)
     decisions = matcher.predict(eval_x)
     rejected = sum(decision.label is None for decision in decisions)
     metrics["appearance_false_reject"] = {"rejected": rejected, "total": len(decisions),
@@ -350,6 +385,8 @@ def main():
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
     parser.add_argument("--labels", type=Path,
                         help="권장 라벨 묶음 (vision.primary_labels 출력). 생략하면 기존 배경 차이 마스크 사용")
+    parser.add_argument("--harvest", type=Path,
+                        help="바코드 정답 수집 폴더 (vision.harvest 출력). 분류 헤드 학습에만 추가하고 기준값 보정에는 섞지 않음")
     parser.add_argument("--base", type=Path, help="활성 모델 묶음 경로. 생략하면 기존 product: 상품으로 기준 모델 학습")
     parser.add_argument("--version", help="기본은 v1 또는 기준 버전의 다음 번호. 되돌린 뒤 이름이 겹치면 별도 지정")
     parser.add_argument("--backbone", choices=BACKBONE_NAMES, help="생략하면 기준 모델의 백본 또는 기본 백본 사용")
@@ -371,15 +408,19 @@ def main():
     try:
         dataset = load_dataset(args.root, labels=args.labels)
         trials = dataset.trials
+        harvest_trials = load_harvested_trials(args.harvest) if args.harvest else ()
         parent = validate_bundle(args.base) if args.base else None
         backbone = args.backbone or (parent["backbone"]["name"] if parent else DEFAULT_BACKBONE)
         old, new = _labels(trials, parent, args.new_label)
-        selected = tuple(trial for trial in trials if trial.label in old + new)
+        classes = old + new
+        selected = tuple(trial for trial in trials if trial.label in classes)
+        harvest_selected = tuple(trial for trial in harvest_trials if trial.label in classes)
+        embed_targets = selected + harvest_selected
         if args.cache and args.cache.is_file():
             embeddings = load_cache(args.cache, get_extractor_class(backbone))
             cached = set(embeddings.samples)
             missing = []
-            for trial in selected:
+            for trial in embed_targets:
                 views = tuple(view for view, sample in zip(trial.views, sample_metadata((trial,)))
                               if sample not in cached)
                 if views:
@@ -390,13 +431,14 @@ def main():
                                         np.concatenate((embeddings.vectors, extra.vectors)))
                 save_cache(args.cache, embeddings)
         else:
-            embeddings = embed(selected, create_extractor(backbone))
+            embeddings = embed(embed_targets, create_extractor(backbone))
             if args.cache:
                 save_cache(args.cache, embeddings)
         manifest = train_and_export(
             trials, embeddings, args.output, base=args.base, version=args.version, new_labels=args.new_label,
             seed=args.seed, eval_fraction=args.eval_fraction, opset=args.opset, probe=not args.no_probe,
             label_source=dataset.label_source, assignment_trials=dataset.assignment_trials,
+            harvest_trials=harvest_selected,
         )
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
