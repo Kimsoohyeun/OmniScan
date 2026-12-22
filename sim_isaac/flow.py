@@ -761,7 +761,8 @@ class Flow:
         """검사 카메라로 면을 편 뒤 호출된다. 일렬 배치에서는 파손 검사용 기록에 넣는다."""
 
     def show_faces(self, name: str, box_in_grip: np.ndarray, only_faces=None, stop_on_code: bool = True,
-                   should_stop=None) -> tuple[str | None, list, bool, np.ndarray]:
+                   should_stop=None, preferred_faces=(), allow_capture_failure: bool = False
+                   ) -> tuple[str | None, list, bool, np.ndarray]:
         """집게가 닿지 않는 면을 검사 카메라에 하나씩 보여 주며 바코드를 찾는다.
 
         반환: 읽은 바코드, 면마다의 결과, 놓쳤는가, 끝난 뒤 다시 잰 손 안의 박스 자세
@@ -786,7 +787,8 @@ class Flow:
                 shown.append({"face": face, "result": "그리퍼 쪽이라 보여 줄 수 없음"})
                 continue
             faces.append((0 if n_grip[2] < -0.7 else 1, face))
-        faces = [f for _, f in sorted(faces, key=lambda x: x[0])]  # 지금 바닥을 보는 면(수직 자세)부터
+        # 재투입된 등록 원본은 등록 때 본 면부터, 그 외에는 지금 바닥을 보는 면(수직 자세)부터 본다.
+        faces = [f for _, f in sorted(faces, key=lambda item: (item[1] not in preferred_faces, item[0]))]
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
         # 어디서 집었든 먼저 트레이 위의 정해진 자리로 수직 자세 그대로 옮긴다. 슬롯에서 검사 카메라 쪽 자세로 바로 가면
         # 어깨가 110도 넘게 돌며 박스가 대기 중인 Arm 1 근처를 낮게 지나가 떨어졌다
@@ -821,12 +823,20 @@ class Flow:
                 dropped = True
                 shown.append({"face": face, "result": "떨어뜨림"})
                 break
-            rgb = self.cell.shoot("inspect", subframes=24)["rgb"]
-            b = self.cell.box(name)  # 손 안에서 밀렸을 수 있어 면을 펼 때는 정답 자세를 쓴다 (인지는 정답값이라는 가정)
-            t_box = np.block([[b.rot, b.center[:, None]], [np.zeros((1, 3)), np.ones((1, 1))]])
-            c, n, u, size_uv = face_frame(face, size)
-            v = np.cross(n, u)
-            flat = flatten_face(rgb, cam, t_box[:3, :3] @ c + t_box[:3, 3], t_box[:3, :3] @ u, t_box[:3, :3] @ v, size_uv)
+            try:
+                rgb = self.cell.shoot("inspect", subframes=24)["rgb"]
+                b = self.cell.box(name)  # 손 안에서 밀렸을 수 있어 면을 펼 때는 정답 자세를 쓴다 (인지는 정답값이라는 가정)
+                t_box = np.block([[b.rot, b.center[:, None]], [np.zeros((1, 3)), np.ones((1, 1))]])
+                c, n, u, size_uv = face_frame(face, size)
+                v = np.cross(n, u)
+                flat = flatten_face(rgb, cam, t_box[:3, :3] @ c + t_box[:3, 3], t_box[:3, :3] @ u, t_box[:3, :3] @ v, size_uv)
+            except (RuntimeError, ValueError, IndexError, KeyError, cv2.error) as error:
+                if not allow_capture_failure:
+                    raise
+                shown.append({"face": face, "result": "촬영 실패"})
+                log("검사 카메라", f"{name} {face}면 촬영 실패: {error}", box=name, face=face)
+                arm.move(rolled, 0.4)
+                continue
             self.on_inspect_flat(name, face, flat)
             code = decode([flat])  # 전체 영상에서 읽으면 뒤쪽 트레이의 다른 박스 바코드를 읽는다
             save(f"stage2/{name}_{face}.png", rgb)

@@ -36,7 +36,7 @@ from sim_isaac.vision.unknown import UNAVAILABLE_MONOCHROME, AppearanceMatcher, 
 
 SIDE_VIEWS = ("far", "near", "plus_x", "minus_x")
 INSPECT_MATCH_THRESHOLD = 0.8  # 시뮬레이션 저장 사진 35장 × 밝기 3단계: 같은 상품 최저 0.883, 크기가 맞는 다른 상품 최고 0.726. 실물 사진으로 다시 정한다
-_INSPECT_SKIP_RESULTS = ("집게가 닿아 가려짐", "그리퍼 쪽이라 보여 줄 수 없음", "보여 줄 자세 없음", "떨어뜨림")
+_INSPECT_SKIP_RESULTS = ("집게가 닿아 가려짐", "그리퍼 쪽이라 보여 줄 수 없음", "보여 줄 자세 없음", "촬영 실패", "떨어뜨림")
 
 
 @dataclass(frozen=True)
@@ -409,7 +409,7 @@ def run_find_barcode(
                 ops.inspect_far(name, code)
                 return code, feature, shown, code_on_top
             if ops.is_tracked(name):
-                ops.log_stage2(name, f"{name}: 턴테이블에서 읽어 붙여 둔 바코드 {ops.tracked_code(name)}가 있어 다른 면은 찾지 않는다")
+                ops.log_stage2(name, f"{name}: 턴테이블 판정에서 확정한 바코드 {ops.tracked_code(name)}가 있어 다른 면은 찾지 않는다")
                 return None, feature, shown, code_on_top
 
             if target == up0:
@@ -540,7 +540,7 @@ def run_find_barcode(
             ops.inspect_far(name, code)
             return code, feature, shown, code_on_top
         if ops.is_tracked(name) and not known:
-            ops.log_stage2(name, f"{name}: 턴테이블에서 읽어 붙여 둔 바코드 {ops.tracked_code(name)}가 있어 다른 면은 찾지 않는다")
+            ops.log_stage2(name, f"{name}: 턴테이블 판정에서 확정한 바코드 {ops.tracked_code(name)}가 있어 다른 면은 찾지 않는다")
             return None, feature, shown, code_on_top
         if known and known_face == up:
             return known, feature, shown, code_on_top

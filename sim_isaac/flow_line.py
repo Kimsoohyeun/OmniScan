@@ -200,6 +200,7 @@ class TableJob:
 
     def __init__(self, line, name: str, verdict: dict, feature: np.ndarray, flats: list) -> None:
         self.line, self.name, self.verdict, self.feature, self.flats = line, name, verdict, feature, list(flats)
+        self.inspect_s = line._inspect_capture_s
         self.views: list[dict] = []
         self.done, self.waited, self.movie = False, 0, None
         self.start = self.end = line.cell.ticks
@@ -425,11 +426,14 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.seen_flats: tuple[str, list] | None = None  # (박스, [(면, 보는 방향, 편 영상, 바코드 읽힘 여부)]): 판정할 박스에서 본 면들
         self.table_job: TableJob | None = None
         self.reinducted: dict[str, int] = {}  # 벨트에 다시 올린 박스 -> 횟수
-        self.tracked: dict[str, str] = {}  # 다시 올린 박스에 붙여 둔 바코드 (턴테이블에서 읽음)
+        self.tracked: dict[str, str] = {}  # 다시 올린 박스에 붙여 둔 바코드 (턴테이블 판정에서 확정)
         self.registered: dict[int, int] = {}  # 상품 번호 -> 등록한 DB 번호
+        self.registered_inspect: dict[int, tuple[str, set[str]]] = {}  # 등록 DB 번호 -> (등록 원본 상자 이름, 컬러 등록 면)
+        self._inspect_capture_s: float | None = None  # 현재 상자의 검사 카메라 집기·촬영 시간
         self.gallery_start = None
         self.stats |= {"table_jobs": 0, "table_wait_s": 0.0, "reinducted": 0, "damage_checked": 0, "damage_faces": 0,
                        "inspect_boxes": 0, "inspect_shots": 0, "inspect_s": 0.0,
+                       "register_inspect_boxes": 0, "register_inspect_shots": 0, "register_inspect_s": 0.0,
                        "one_grip_to_table": 0, "one_grip_to_tray": 0, "one_grip_to_exit": 0,
                        "prescan_calls": 0, "prescan_hits": 0}
         stage2_cfg = cfg.get("stage2") or {}
@@ -1467,12 +1471,13 @@ class LineFlow(Stage1Planning, flow.Flow):
             self.recenter(name, phase, yaw=yaw0, retry=False)
 
     def show_at_inspect(self, name: str, known_code: str | None = None,
-                        appearance: tuple[int | None, float] | None = None,
+                        appearance: tuple[int | None, float | None] | None = None,
                         keep_held: bool = False):
         """손목 카메라로 아직 보지 못한 바닥면·끝면이 있으면 Arm 2가 고정 검사 카메라(inspect) 위에 들고 보여 준다.
         keep_held=False(기본): 스캔 지점에 다시 놓고 (읽은 바코드, 바코드 면, 본 면 목록, 떨어뜨렸는가)를 반환한다.
         keep_held=True(one-grip): 든 채로 (읽은 바코드, 바코드 면, 본 면 목록, 떨어뜨렸는가, (box_in_grip, yaw0, turns) 또는 None)를 반환한다.
-        이미 판정이 바뀌지 않는 상태(신상품 확인, 외관 불일치, 파손 확인)가 되면 남은 면은 건너뛰고 멈춘다."""
+        흑백 손목 구성의 신상품은 등록 사진을 위해 계속 찍고, 재투입한 등록 원본은 한 면만 찍는다.
+        그 외에는 외관 불일치나 파손이 확인되면 남은 면을 건너뛴다."""
         if "inspect" not in self.cfg["cameras"]:
             return (None, None, [], False, None) if keep_held else (None, None, [], False)
         b = self.cell.box(name)
@@ -1484,6 +1489,9 @@ class LineFlow(Stage1Planning, flow.Flow):
         if not unseen:
             return (None, None, [], False, None) if keep_held else (None, None, [], False)
         t0 = self.cell.ticks
+        mono_wrist = self.wrist_color_mode == "mono"
+        registered_name, registered_faces = self.registered_inspect.get(self.db.get(known_code), (None, ()))
+        is_registration_box = registered_name == name
         arm = self.cell.arms["arm2"]
         yaw0 = b.yaw
         turns = tuple(k * math.pi / 2 for k in range(4)) if b.dims[0] - b.dims[1] < 1 else (0.0, math.pi)
@@ -1493,6 +1501,8 @@ class LineFlow(Stage1Planning, flow.Flow):
                           for t in turns)]
         box_in_grip = self.grasp_box(arm, name, options, record=False)
         if box_in_grip is None:
+            if mono_wrist:
+                self._inspect_capture_s = (self._inspect_capture_s or 0.0) + (self.cell.ticks - t0) / 60
             log("검사 카메라", f"Arm 2가 {name}을 검사 카메라에 보이려고 집지 못했다. 건너뛴다", box=name)
             return (None, None, [], False, None) if keep_held else (None, None, [], False)
         found_ref = [known_code]
@@ -1510,12 +1520,15 @@ class LineFlow(Stage1Planning, flow.Flow):
             if c_eff is None:
                 return False
             if c_eff not in self.db:
-                return True  # 신상품 바코드를 읽었다: 어차피 턴테이블로 가므로 남은 면은 건너뛴다
+                return not mono_wrist
             pid = self.db[c_eff]
+            origin, _ = self.registered_inspect.get(pid, (None, ()))
+            if origin == name:
+                return True  # 재투입된 등록 원본은 한 면으로 비교한다
             if appearance is not None and appearance[1] is not None and (appearance[0] != pid or appearance[1] < MATCH_THRESHOLD):
                 return True  # 외관 불일치로 이미 item_damage
-            if not any(k[0] == pid and k[1] == "inspect" for k in self.ref_flats):
-                return True  # 검사 카메라 등록 사진이 없는 상품 (방금 등록한 신상품 등)
+            if origin is None and not any(k[0] == pid and k[1] == "inspect" for k in self.ref_flats):
+                return True  # 검사 카메라 등록 사진이 없는 상품
             cropped = flat[FLAT_MARGIN:-FLAT_MARGIN, FLAT_MARGIN:-FLAT_MARGIN]
             want_bar = True if read_code is not None else (False if found_ref[0] is not None else None)
             refs = self._refs_for(pid, "inspect", cropped.shape[:2], want_bar)
@@ -1527,7 +1540,11 @@ class LineFlow(Stage1Planning, flow.Flow):
                     return True
             return False
 
-        code, shown, lost, box_in_grip = self.show_faces(name, box_in_grip, only_faces=unseen, stop_on_code=False, should_stop=should_stop)
+        code, shown, lost, box_in_grip = self.show_faces(
+            name, box_in_grip, only_faces=unseen, stop_on_code=False, should_stop=should_stop,
+            preferred_faces=registered_faces if is_registration_box else (),
+            allow_capture_failure=mono_wrist and (known_code not in self.db or is_registration_box),
+        )
         code_face = self.last_show_code_face
         if lost:
             self.dropped(name, "검사 카메라에 면 보여 주기")
@@ -1539,6 +1556,8 @@ class LineFlow(Stage1Planning, flow.Flow):
         if not keep_held:
             self._place_held_at_scan(name, box_in_grip, yaw0, turns)
         dt = (self.cell.ticks - t0) / 60
+        if mono_wrist:
+            self._inspect_capture_s = (self._inspect_capture_s or 0.0) + dt
         self.stats["inspect_boxes"] += 1
         self.stats["inspect_s"] = round(self.stats["inspect_s"] + dt, 1)
         tail = "든 채로 판정" if keep_held else "스캔 지점에 다시 놓음"
@@ -1869,6 +1888,22 @@ class LineFlow(Stage1Planning, flow.Flow):
                     self.gallery.add(self.features(view["rgb"], view["mask"]), new_id, size)
             if job.feature is not None:
                 self.gallery.add(job.feature, new_id, size)
+            if self.wrist_color_mode == "mono" and "inspect" in self.cfg["cameras"]:
+                inspect_faces = set()
+                inspect_shots = 0
+                for face, view, flat, _ in job.flats:
+                    if view == "inspect" and self.add_inspect_appearance(new_id, flat, size):
+                        inspect_faces.add(face)
+                        inspect_shots += 1
+                self.registered_inspect[new_id] = (name, inspect_faces)
+                self.tracked[name] = verdict["code"]
+                if job.inspect_s is not None:
+                    self.stats["register_inspect_boxes"] += 1
+                    self.stats["register_inspect_s"] += job.inspect_s
+                self.stats["register_inspect_shots"] += inspect_shots
+                msg = f"검사 카메라 컬러 사진 {inspect_shots}장 추가" if inspect_shots else "검사 카메라 컬러 사진을 얻지 못해 턴테이블 사진만으로 외관 등록"
+                log("등록", f"{name}: {msg}", box=name, product=new_id,
+                    register_inspect_shots=inspect_shots, register_inspect_s=job.inspect_s)
             barcode_faces = {f for f, _, _, hb in job.flats if hb}
             added_refs = 0
             if barcode_faces:
@@ -2695,7 +2730,12 @@ class LineFlow(Stage1Planning, flow.Flow):
             appearance = resolved.appearance
             appearance_unavailable = resolved.unavailable
             appearance_source = resolved.source
-            if appearance_unavailable:
+            _, registered_faces = self.registered_inspect.get(self.db.get(code), (None, None))
+            if appearance_source == "inspect" and registered_faces is not None and not registered_faces:
+                # 턴테이블 사진만으로 등록한 상품이다. 두 카메라의 빛이 달라 같은 상자도 0.57을 넘지 못하므로 파손으로 몰지 않고 보류한다
+                appearance, appearance_unavailable, appearance_source = (None, None), True, None
+                note += " 외관 판정 불가(검사 카메라 등록 사진 없음)"
+            elif appearance_unavailable:
                 note += " 외관 판정 불가(흑백 손목·컬러 영상 없음)"
             elif appearance_source:
                 note += f" 외관 컬러 대체({appearance_source})"
@@ -2889,6 +2929,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         self._box_top_feature = None
         self._stage2_dropped = False
         self._inspect_attempted = set()
+        self._inspect_capture_s = None
         m = self.cell.meta[name]
         handling_plan = None
         if self.handling_cards_enabled and self.top_guesser is not None:
@@ -2922,12 +2963,12 @@ class LineFlow(Stage1Planning, flow.Flow):
         )  # 위 카메라로 잰 크기가 맞는 상품끼리 (크기는 정답값). 흑백 손목이면 None(판정 불가)
         note = ""
         if code is None and name in self.tracked:
-            code, note = self.tracked[name], f"바코드는 턴테이블에서 읽어 붙여 둔 {self.tracked[name]}"
+            code, note = self.tracked[name], f"바코드는 턴테이블 판정에서 확정한 {self.tracked[name]}"
         seen_now = list(self.seen_flats[1]) if self.seen_flats is not None and self.seen_flats[0] == name else []
         need_inspect = True
         if code is not None:
             if code not in self.db:
-                need_inspect = False  # 신상품은 어차피 턴테이블로 가서 12방향을 찍는다
+                need_inspect = self.wrist_color_mode == "mono" and "inspect" in self.cfg["cameras"]
             else:
                 pid = self.db[code]
                 _, _, _, pre_damaged = self.check_flats_damage(name, pid, seen_now, save_imgs=False)
@@ -2936,6 +2977,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                 if appearance[1] is None and self.wrist_color_mode == "mono":
                     # 흑백 손목으로 아직 컬러 외관이 없으면 파손이 확정되지 않은 한 검사 카메라 컬러 촬영을 시도한다.
                     # 끝면 힌트로 이미 검사 카메라 촬영을 마쳤고 검사 등록 사진도 없으면 다시 집지 않는다.
+                    has_ins_refs = has_ins_refs or pid in self.registered_inspect
                     need_inspect = (not pre_damaged) and ("inspect" in self.cfg["cameras"]) and (has_ins_refs or not has_ins_flat)
                 else:
                     pre_verdict = judge(code, self.db, appearance, MATCH_THRESHOLD, pre_damaged)

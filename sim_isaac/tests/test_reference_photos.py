@@ -87,7 +87,7 @@ class ReferencePhotoTests(unittest.TestCase):
                     cfg={"cameras": {}}, seen_flats=None, db={"read": 1},
                     wrist_color_mode="color" if source == "wrist" else "mono",
                     gallery=None, features=None, top_guesser=None, _box_top_feature=None,
-                    final_barcode_reads={}, first_pass_reads={}, reinducted={},
+                    final_barcode_reads={}, first_pass_reads={}, reinducted={}, registered_inspect={},
                     handling_cards_enabled=False, harvester=None,
                 )
                 with patch.object(module, "resolve_color_appearance", return_value=SimpleNamespace(
