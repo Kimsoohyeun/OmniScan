@@ -20,6 +20,7 @@ YAW_OK = math.radians(12)  # 길이 방향이 벨트 방향에서 이만큼 안�
 Y_OK = 35.0  # 벨트 가운데에서 이만큼 안
 SLOT_MIN_X = -180.0  # Arm 1이 놓는 자리 중 가장 상류 (벨트 시작 -225에서 80mm 박스의 반 길이와 여유를 뺀 자리)
 BELT_END_CLEAR = 5.0  # 놓은 박스의 끝과 벨트 시작 사이
+GUIDE_CLEAR = 1.5  # 벨트 옆 가이드 윗면과 손끝 사이 여유 (mm)
 BELT_MOVE_MARGIN = 5.0  # 벨트 정지 오차와 인지 오차 여유 (mm)
 PILE_MAX_TILT = math.radians(38.0)  # Stage 1에서 집을 것도 밀 것도 없을 때, 위층에 비스듬히 얹힌 박스를 집어 보는 최대 기운 각 (길이 축으로 기운 박스는 _span_along으로 가른다; seed 1, 15)
 LINE_PUSH_DISTANCES = (10.0, 20.0, 30.0, 45.0)  # 벨트 위 밀기 거리 후보. 트레이(cell_logic.PUSH_DISTANCES, 3~5cm)보다 짧은 것도 둔다
@@ -163,7 +164,14 @@ class Stage1Planning:
         return grasps(b, boxes, self.tray, depth, GRIP_DEPTH, max_tilt, self.grasp_clear,
                       end_max=settings.get("end_grasp_max_mm", 0.0),
                       end_clear=settings.get("end_grasp_clear_mm", 20.0),
-                      finger_span=settings.get("finger_span_mm", FINGER_SPAN))
+                      finger_span=settings.get("finger_span_mm", FINGER_SPAN), guide=self.belt_guide())
+
+    def belt_guide(self) -> tuple[float, float] | None:
+        """벨트 옆 가이드의 (안쪽 면 |y|, 손끝이 지나야 할 높이 z). 설정에 없으면 None."""
+        belt = self.cfg["belt"]
+        if not (guide := belt.get("guide_mm")):
+            return None
+        return belt["width"] / 2 + guide[0], self.z0 + guide[1] + GUIDE_CLEAR
 
     def _reachable_at(self, arm: str, b: Box, boxes: list[Box], depth: float, max_tilt: float) -> list:
         kin = self.kinematics[arm]

@@ -165,10 +165,12 @@ def grip_depth(box: Box, depth: float) -> float:
 
 def grasps(box: Box, boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, max_tilt: float = MAX_TILT,
            clear: tuple[float, float] | None = None, *, end_max: float = 0.0,
-           end_clear: float = 20.0, finger_span: float = FINGER_SPAN) -> list[Grasp]:
+           end_clear: float = 20.0, finger_span: float = FINGER_SPAN,
+           guide: tuple[float, float] | None = None) -> list[Grasp]:
     """이 박스를 위에서 집을 수 있는 방법. 좋은 것부터. 집을 수 없으면 빈 목록.
     잡는 점은 윗면에서 grip_depth만큼 내려간 손끝보다 tip_to_grip(so101.GRIP_DEPTH) 위다.
-    clear: 박스 면에서 (고정 손가락 쪽, 움직이는 손가락 쪽)으로 비어 있어야 하는 폭 (mm). None이면 FIXED_CLEAR, MOVING_CLEAR."""
+    clear: 박스 면에서 (고정 손가락 쪽, 움직이는 손가락 쪽)으로 비어 있어야 하는 폭 (mm). None이면 FIXED_CLEAR, MOVING_CLEAR.
+    guide: 벨트 옆 가이드의 (|y|, 윗면 높이 z). 손끝이 이 높이보다 낮으면 손가락 자리가 |y|를 넘지 못한다."""
     fixed_clear, moving_clear = clear or (FIXED_CLEAR, MOVING_CLEAR)
     if box.tilt > max_tilt or covered(box, boxes):
         return []
@@ -188,9 +190,11 @@ def grasps(box: Box, boxes: list[Box], tray: Tray, depth: float, tip_to_grip: fl
         mid = box.center[:2] + along * shift
         fixed = mid - sign * across * (opening / 2 + fixed_clear / 2)
         moving = mid + sign * across * (opening / 2 + moving_clear / 2)
-        if _blocked(rect(fixed, along, across, finger_span / 2, fixed_clear / 2), low, boxes, box.id, tray):
+        fingers = (rect(fixed, along, across, finger_span / 2, fixed_clear / 2),
+                   rect(moving, along, across, finger_span / 2, moving_clear / 2))
+        if any(_blocked(poly, low, boxes, box.id, tray) for poly in fingers):
             continue
-        if _blocked(rect(moving, along, across, finger_span / 2, moving_clear / 2), low, boxes, box.id, tray):
+        if guide and low < guide[1] and any(np.abs(poly[:, 1]).max() > guide[0] for poly in fingers):
             continue
         yaw = math.atan2(sign * across[1], sign * across[0])
         out.append(Grasp(box.id, np.array([*mid, low + tip_to_grip]), yaw, shift, end_width))

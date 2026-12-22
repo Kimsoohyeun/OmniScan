@@ -82,6 +82,19 @@ class NarrowBeltTest(unittest.TestCase):
         ahead = self.box("c", 175, 0)
         self.assertFalse(self.plan.placement_grasps(left, options, [left, ahead], 110))
 
+    def test_guide_blocks_only_low_fingertips_over_it(self):
+        def low_box(y):  # 높이 25mm: 기본 깊이의 손끝은 벨트 위 5mm, 얕은 깊이(14mm)는 11mm
+            return Box("low", 0, np.array([-30, y, 12.5], float), np.eye(3), (60, 40, 25))
+
+        edge, center = low_box(-21), low_box(0)
+        self.assertTrue(self.plan.grasp_geometry(edge, [edge], 22))
+        self.plan.cfg["belt"]["guide_mm"] = [7.5, 8]
+        self.assertFalse(self.plan.grasp_geometry(edge, [edge], 22))
+        self.assertTrue(self.plan.grasp_geometry(edge, [edge], 14))
+        self.assertTrue(self.plan.grasp_geometry(center, [center], 22))
+        tall = self.box("tall", -30, -21, length=60, width=40)
+        self.assertTrue(self.plan.grasp_geometry(tall, [tall], 22))
+
     def test_split_propagates_to_touching_box_behind_gate(self):
         front, rear = self.box("front", 0, -17.5), self.box("rear", -50, -17.5)
         side = self.box("side", 0, 17.5)
