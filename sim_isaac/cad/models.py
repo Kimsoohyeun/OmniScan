@@ -7,7 +7,6 @@ BUILDERS = {
     "bearing_gauge": arms.bearing_gauge,
     "motor_gauge": arms.motor_gauge,
     "hole_gauge": arms.hole_gauge,
-    "pusher": arms.pusher,
     "pad": arms.pad,
     "arm1": lambda _: arms.arm(True),
     "arm2": lambda _: arms.arm(False),
@@ -29,7 +28,6 @@ BUILDERS = {
     "lip": conveyor.lip,
     "tray": conveyor.tray,
     "guide": conveyor.guide,
-    "clamp": conveyor.clamp,
     "cradle": conveyor.cradle,
     "shim": conveyor.shim,
 }
