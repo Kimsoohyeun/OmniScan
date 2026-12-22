@@ -10,7 +10,7 @@ from pathlib import Path
 import numpy as np
 
 from ..cell_logic import SIZE_TOL
-from .deploy import APPEARANCE_FILENAME, appearance_threshold, validate_bundle
+from .deploy import APPEARANCE_FILENAME, validate_bundle
 
 
 @dataclass(frozen=True)
@@ -31,29 +31,8 @@ def _normalize(features):
     return features / lengths
 
 
-@dataclass(frozen=True)
-class AppearanceCalibration:
-    q: float | None
-    h: float | None
-    threshold: float | None
-    calibration_views: int
-
-
-def _highest_cross_class_cosine(vectors, class_ids):
-    if len(np.unique(class_ids)) == 1:
-        return None
-    highest = -1.0
-    # 학습 사진이 늘어나도 전체 사진 쌍을 한 번에 저장하지 않는다.
-    for start in range(0, len(vectors), 256):
-        block = slice(start, start + 256)
-        different = class_ids[block, None] != class_ids
-        cosine = vectors[block] @ vectors.T
-        highest = max(highest, float(np.max(cosine, where=different, initial=-1)))
-    return min(highest, 1.0)
-
-
-def calibrate(features: np.ndarray, class_ids: np.ndarray, groups: np.ndarray) -> AppearanceCalibration:
-    """독립 세션의 정상 5백분위와 다른 등록 상품 간 최고 유사도를 구한다."""
+def calibrate(features: np.ndarray, class_ids: np.ndarray, groups: np.ndarray) -> tuple[float | None, int]:
+    """다른 독립 세션의 같은 상품과의 최근접 점수에서 전체 5백분위를 정한다."""
     vectors = _normalize(features)
     class_ids, groups = np.asarray(class_ids), np.asarray(groups)
     if class_ids.shape != (len(vectors),) or groups.shape != (len(vectors),):
@@ -68,9 +47,7 @@ def calibrate(features: np.ndarray, class_ids: np.ndarray, groups: np.ndarray) -
         scores.extend(np.max(cosine, axis=1, where=same_class, initial=-np.inf))
     valid = np.asarray(scores)
     valid = valid[np.isfinite(valid)]
-    q = float(np.quantile(valid, 0.05, method="higher")) if len(valid) else None
-    h = _highest_cross_class_cosine(vectors, class_ids)
-    return AppearanceCalibration(q, h, appearance_threshold(q, h), len(valid))
+    return (float(np.quantile(valid, 0.05, method="higher")), len(valid)) if len(valid) else (None, 0)
 
 
 class AppearanceMatcher:

@@ -34,7 +34,7 @@ class PromotionTest(unittest.TestCase):
         candidate = version == "v2"
         manifest = {
             "schema_version": SCHEMA_VERSION,
-            "appearance_reject": {"q": 0.84, "h": 0.8, "threshold": (0.84 + 0.8) / 2, "calibration_views": 20,
+            "appearance_reject": {"threshold": 0.82, "calibration_views": 20,
                                   "sha256": sha256_file(appearance)},
             "model_version": version,
             "backbone": {"name": "test", "dim": 4, "spec_hash": "a" * 64},
@@ -154,27 +154,9 @@ class PromotionTest(unittest.TestCase):
         self.write_manifest(self.v2, manifest)
         self.assert_rejected("학습·평가 배정")
 
-    def test_midpoint_manifest_rejects_inconsistent_calibration(self):
-        original = self.candidate_manifest()
-        for change in ({"threshold": 0.85}, {"q": None}, {"h": None}, {"h": 1.01},
-                       {"q": True}, {"calibration_views": 0}):
-            with self.subTest(change=change):
-                manifest = {**original, "appearance_reject": {**original["appearance_reject"], **change}}
-                self.write_manifest(self.v2, manifest)
-                self.assert_rejected("외관 판정 기준값")
-
-    def test_percentile_schema_can_still_be_promoted(self):
-        manifest = self.candidate_manifest()
-        manifest["schema_version"] = 3
-        policy = manifest["appearance_reject"]
-        policy["threshold"] = policy.pop("q")
-        del policy["h"]
-        self.write_manifest(self.v2, manifest)
-        self.assertTrue(promote(self.deploy, self.v2).accepted)
-
     def test_legacy_manifest_is_rejected(self):
         manifest = self.candidate_manifest()
-        manifest["schema_version"] = 2
+        manifest["schema_version"] = SCHEMA_VERSION - 1
         self.write_manifest(self.v2, manifest)
         self.assert_rejected(f"스키마 {SCHEMA_VERSION}로 다시 학습")
 
@@ -336,7 +318,7 @@ class TrainingTest(unittest.TestCase):
             self.assertEqual(second["metrics"]["appearance_false_reject"]["rate"], 0)
             matcher = load_matcher(deployment / "versions/v3")
             self.assertEqual(matcher.predict([0, 0, 1, 0]).label, "code:1")
-            self.assertIsNone(matcher.predict([-1, -1, -1, -1]).label)
+            self.assertIsNone(matcher.predict([1, 1, 1, 1]).label)
             model = onnx.load(v3 / "head.onnx")
             self.assertEqual(model.opset_import[0].version, 17)
             batch, features = model.graph.input[0].type.tensor_type.shape.dim

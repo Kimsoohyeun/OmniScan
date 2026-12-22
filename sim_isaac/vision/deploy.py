@@ -16,7 +16,7 @@ import shutil
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 MAX_ABS_DIFF = 1e-4
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 3
 MIN_NEW_RECALL = 0.8
 MIN_OLD_CLASS_RECALL = 0.8
 MAX_OLD_DROP = 0.02
@@ -49,7 +49,7 @@ def validate_bundle(bundle: Path, backbone: dict | None = None) -> dict:
     """manifest를 읽고 백본을 먼저 확인한 뒤 보관할 파일들의 해시를 확인한다."""
     manifest = _json(bundle / "manifest.json")
     if (not isinstance(manifest, dict) or type(manifest.get("schema_version")) is not int
-            or manifest["schema_version"] not in (3, SCHEMA_VERSION)):
+            or manifest["schema_version"] != SCHEMA_VERSION):
         raise ValueError(f"지원하지 않는 manifest 스키마입니다. 스키마 {SCHEMA_VERSION}로 다시 학습하세요.")
     spec = manifest.get("backbone")
     if not (
@@ -92,7 +92,11 @@ def validate_bundle(bundle: Path, backbone: dict | None = None) -> dict:
         raise ValueError(f"ONNX 파일 이름은 {ONNX_FILENAME}이어야 합니다.")
     _check_file(bundle / ONNX_FILENAME, manifest.get("onnx_sha256"))
     policy = manifest.get("appearance_reject")
-    _validate_appearance_policy(policy, manifest["schema_version"], len(classes))
+    if not (isinstance(policy, dict) and policy.keys() == {"threshold", "calibration_views", "sha256"}
+            and type(policy["calibration_views"]) is int and policy["calibration_views"] >= 0
+            and (policy["threshold"] is None if policy["calibration_views"] == 0
+                 else _bounded(policy["threshold"], -1, 1))):
+        raise ValueError("외관 판정 기준값 또는 보정 표본 수가 잘못됐습니다.")
     _check_file(bundle / APPEARANCE_FILENAME, policy["sha256"])
     if "probe_sha256" in manifest:
         _check_file(bundle / PROBE_FILENAME, manifest["probe_sha256"])
@@ -106,28 +110,6 @@ def validate_bundle(bundle: Path, backbone: dict | None = None) -> dict:
             raise ValueError("TensorRT 참조 검증 결과가 기준을 충족하지 않습니다.")
         _check_file(bundle / ENGINE_FILENAME, trt.get("engine_sha256"))
     return manifest
-
-
-def appearance_threshold(q: float | None, h: float | None) -> float | None:
-    """정상 점수와 다른 등록 상품의 최고 유사도로 외관 기준값을 정한다."""
-    return (q + h) / 2 if q is not None and h is not None and h < q else q
-
-
-def _validate_appearance_policy(policy, schema_version, class_count):
-    fields = {"threshold", "calibration_views", "sha256"}
-    if schema_version == SCHEMA_VERSION:
-        fields |= {"q", "h"}
-    if not (isinstance(policy, dict) and policy.keys() == fields
-            and type(policy["calibration_views"]) is int and policy["calibration_views"] >= 0
-            and (policy["threshold"] is None if policy["calibration_views"] == 0
-                 else _bounded(policy["threshold"], -1, 1))):
-        raise ValueError("외관 판정 기준값 또는 보정 표본 수가 잘못됐습니다.")
-    if schema_version == SCHEMA_VERSION:
-        q, h = policy["q"], policy["h"]
-        if not ((q is None if policy["calibration_views"] == 0 else _bounded(q, -1, 1))
-                and (h is None if class_count == 1 else _bounded(h, -1, 1))
-                and policy["threshold"] == appearance_threshold(q, h)):
-            raise ValueError("외관 판정 기준값이 등록 상품 보정값 q·h와 맞지 않습니다.")
 
 
 def _check_file(path: Path, digest) -> None:

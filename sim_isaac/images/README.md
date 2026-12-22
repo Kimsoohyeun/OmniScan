@@ -36,4 +36,4 @@
 | [real_workcell_stl_overview.png](real_workcell_stl_overview.png) | 실측 기반 파라메트릭 외주 부품 3D 등각 모음 | cad/generate.py | 이 변경 | 2026-12-21 | 1.5 MB 이하 |
 | [turntable_plate_color.png](turntable_plate_color.png) | 턴테이블 상판 색 합성에 따른 회색 상품 자동 라벨 비교. 48장 중 실패는 검정 48장, 흰색 36장, 민트 0장 | 저장 Stage 3 시뮬레이션 사진과 SAM 2 마스크 | 이 변경 | 2026-12-22 | 1.5 MB 이하 |
 | [sam2_primary_label.png](sam2_primary_label.png) | 저장한 시뮬레이션 사진에서 회색 면 누락과 그림자 혼입을 SAM 2 라벨과 비교. 회색 상품 084의 한 세션 등록 사례에서 독립 평가 19/36 → 36/36 | `vision.primary_labels`, 65세션·780장 | 이 변경 | 337 kB |
-| [unknown_reject.png](unknown_reject.png) | 턴테이블 사진의 최근접 점수 분포와 0.7·5백분위·가운데 기준의 판정 오류 비교 | `vision.eval_unknown`, 분할 42 및 20개 분할 최악값, 10종·65세션 | 이 변경 | 182 KiB |
+| [unknown_reject.png](unknown_reject.png) | 턴테이블 시뮬레이션 사진의 최근접 점수 분포와 등록 1~9종별 최악 미등록 수용률 | `vision.eval_unknown`, 분할 42–44, 10종·65세션, 크기 필터 끔 | 이 변경 | 2026-12-22 | 160 KiB |

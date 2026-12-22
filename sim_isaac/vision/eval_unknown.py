@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import argparse
 from collections import Counter, defaultdict
-from dataclasses import asdict, dataclass, replace
+from dataclasses import dataclass, replace
+from itertools import combinations, product
 import json
 from pathlib import Path
 
@@ -17,7 +18,7 @@ from .eval_baseline import nominal_sizes
 from .extractors import (DinoV2SmallHsvExtractor, ResNet18HsvExtractor, embed, load_cache,
                          sample_metadata, save_cache)
 from .head_train import _fit, _held_angles, _linear_head
-from .unknown import AppearanceMatcher, calibrate
+from .unknown import AppearanceMatcher
 
 
 SEEDS = range(42, 62)
@@ -183,6 +184,27 @@ def fold_inputs(rows, dataset, registered, seed):
     return train, query
 
 
+def comparison_calibration(cosines, rows, train):
+    """평가 전용. 같은 코사인 행렬에서 정상 점수와 상품 간 최고 점수를 구한다."""
+    pair = cosines[np.ix_(train, train)]
+    same = rows.labels[train, None] == rows.labels[train]
+    independent = rows.groups[train, None] != rows.groups[train]
+    normal = np.max(pair, axis=1, where=same & independent, initial=-np.inf)
+    count = int(np.isfinite(normal).sum())
+    q = threshold(normal) if count else None
+    h = float(np.max(pair[~same])) if not same.all() else None
+    midpoint = (q + h) / 2 if q is not None and h is not None and h < q else q
+    return {"q": q, "h": h, "threshold": midpoint, "calibration_views": count}
+
+
+def comparison_cuts(calibration):
+    return {"fixed": 0.7, "global": calibration["q"], "midpoint": calibration["threshold"]}
+
+
+def score_margin(scores, cutoff):
+    return scores - cutoff if cutoff is not None else np.full_like(scores, -np.inf)
+
+
 class Experiment:
     def __init__(self, rows, family):
         self.rows = rows
@@ -199,7 +221,7 @@ class Experiment:
             loo_logits, logits = fit_head_jackknife(rows, train, query, classes)
         else:
             independent = rows.groups[train, None] != rows.groups[train]
-            midpoint = calibrate(rows.features[train], actual, rows.groups[train]).threshold
+            midpoint = comparison_calibration(self.cosines, rows, train)["threshold"]
         for flag in (False, True):
             if self.family == "head":
                 # 클래스마다 규격은 하나이며 보정 때도 같은 필터를 적용한다.
@@ -218,9 +240,97 @@ class Experiment:
                 if self.family == "gallery" and count == 1:
                     top, value = winner(by_query)
                     result[flag, "fixed", count] = (classes[top], value, value - 0.7, 0.7)
-                    margin = value - midpoint if midpoint is not None else np.full_like(value, -np.inf)
+                    margin = score_margin(value, midpoint)
                     result[flag, "midpoint", count] = (classes[top], value, margin, midpoint)
         return result
+
+    def compare(self, train, query):
+        """한 장 코사인 비교. 크기 필터는 평가 점수에만 적용한다."""
+        rows = self.rows
+        if np.intersect1d(rows.groups[train], rows.groups[query]).size:
+            raise ValueError("학습과 평가에 같은 촬영 그룹이 있습니다.")
+        calibration = comparison_calibration(self.cosines, rows, train)
+        pairs = self.cosines[np.ix_(query, train)]
+        compatible = self.compatible[np.ix_(query, train)]
+        for flag, scores in ((False, pairs), (True, np.where(compatible, pairs, -np.inf))):
+            top, value = winner(scores)
+            labels = rows.labels[train[top]]
+            for rule, cutoff in comparison_cuts(calibration).items():
+                yield flag, rule, calibration, (labels, value, score_margin(value, cutoff), cutoff)
+
+
+def registration_combinations(experiment, dataset, seeds):
+    """각 등록 상품 부분집합을 독립 분할하고 두 크기 모드의 장당 오류를 기록한다."""
+    rows = experiment.rows
+    labels = np.unique(rows.labels)
+    for seed in seeds:
+        for count in range(1, len(labels)):
+            for classes in combinations(labels, count):
+                train, query = fold_inputs(rows, dataset, classes, seed)
+                known = np.isin(rows.labels[query], classes)
+                by_class = {label: rows.labels[query] == label for label in classes}
+                training = {label: train[rows.labels[train] == label] for label in classes}
+                training_counts = {label: {"train_sessions": len(np.unique(rows.ids[indices])),
+                                           "train_groups": len(np.unique(rows.groups[indices]))}
+                                   for label, indices in training.items()}
+                for flag, rule, calibration, (_, value, margin, cutoff) in experiment.compare(train, query):
+                    accepted = margin >= 0
+                    highest = float(value[~known].max())
+                    yield {
+                        "seed": seed, "registered": list(classes), "size": flag, "rule": rule,
+                        "threshold": cutoff, "calibration": calibration,
+                        "frr": int((known & ~accepted).sum()), "known": int(known.sum()),
+                        "far": int((~known & accepted).sum()), "unknown": int((~known).sum()),
+                        "margin": cutoff - highest if cutoff is not None and np.isfinite(highest) else None,
+                        "by_class": {label: {"rejected": int((use & ~accepted).sum()),
+                                             "evaluated": int(use.sum()), **training_counts[label]}
+                                     for label, use in by_class.items()},
+                    }
+
+
+# 저장 사진에서 윗면을 확인한 세션. 두 조건 모두 같은 수의 세션을 등록한다.
+PRODUCT_2_BARCODE_UP = ("flow_trial_02/stage3/pile4", "flow_trial_16/stage3/pile1")
+CODE_084_POSES = {
+    "flow_trial_09/stage3/pile3": "side",
+    "flow_trial_11/stage3/pile0": "up",
+    "flow_trial_14/stage3/pile4": "up",
+    "flow_trial_18/stage3/pile3": "side",
+}
+
+
+def pose_comparison(experiment, dataset, initial):
+    rows = experiment.rows
+
+    def compare(case, registered, train, query):
+        for flag, rule, calibration, predictions in experiment.compare(train, query):
+            yield {**case, "size": flag, "rule": rule, "calibration": calibration,
+                   "sessions": session_records(rows, query, registered, predictions)}
+
+    train, query = fold_inputs(rows, dataset, initial, 43)
+    registered = np.unique(rows.ids[train][rows.labels[train] == "product:2"])
+    evaluated = query[rows.labels[query] == "product:2"]
+    unknown = query[~np.isin(rows.labels[query], initial)]
+    if len(registered) != 4 or set(rows.ids[evaluated]) != set(PRODUCT_2_BARCODE_UP):
+        raise ValueError("저장 촬영의 product:2 분할 또는 자세 식별자가 다릅니다.")
+    yield from compare({"case": "product:2"}, initial, train, np.sort(np.r_[evaluated, unknown]))
+    for add, remove in product(PRODUCT_2_BARCODE_UP, registered):
+        new_train = np.sort(np.r_[train[rows.ids[train] != remove], evaluated[rows.ids[evaluated] == add]])
+        new_query = np.sort(np.r_[evaluated[rows.ids[evaluated] != add], train[rows.ids[train] == remove], unknown])
+        yield from compare({"case": "product:2", "added": add, "removed": remove}, initial, new_train, new_query)
+
+    code = "code:2000000000084"
+    train, _ = fold_inputs(rows, dataset, initial, 42)
+    trials = {t.trial_id: t for t in dataset.trials if t.label == code}
+    if trials.keys() != CODE_084_POSES.keys():
+        raise ValueError("저장 촬영의 084 자세 식별자가 다릅니다.")
+    for pair in combinations(sorted(trials), 2):
+        add = [np.flatnonzero((rows.ids == sid) & ~np.isin(rows.hashes, list(_held_angles(trials[sid]))))
+               for sid in pair]
+        fit = np.sort(np.concatenate([train, *add]))
+        query = np.flatnonzero((rows.labels == code) & ~np.isin(rows.ids, pair))
+        poses = [CODE_084_POSES[sid] for sid in pair]
+        yield from compare({"case": "084", "registered_sessions": list(pair), "poses": poses},
+                           [*initial, code], fit, query)
 
 
 def session_records(rows, query, registered, predictions):
@@ -304,8 +414,8 @@ def tag(key):
 def one_session_trials(rows, dataset, registered):
     """7종의 학습 세션에서 보정하고 신상품 한 세션(9장)을 27번 따로 등록한다."""
     train, query = fold_inputs(rows, dataset, registered, 42)
-    known_ids = np.searchsorted(registered, rows.labels[train])
-    baseline = calibrate(rows.features[train], known_ids, rows.groups[train])
+    cosines = np.clip(rows.features @ rows.features.T, -1, 1)
+    baseline = comparison_calibration(cosines, rows, train)
     nominal = nominal_sizes()
     result = []
     for trial in dataset.trials:
@@ -323,8 +433,8 @@ def one_session_trials(rows, dataset, registered):
         extended = np.sort(np.r_[train, add])
         class_ids = np.searchsorted(classes, rows.labels[extended])
         sizes = np.array([nominal[label] for label in classes])
-        calibration = calibrate(rows.features[extended], class_ids, rows.groups[extended])
-        matcher = AppearanceMatcher(rows.features[extended], class_ids, classes, sizes, calibration.threshold)
+        calibration = comparison_calibration(cosines, rows, extended)
+        matcher = AppearanceMatcher(rows.features[extended], class_ids, classes, sizes, baseline["q"])
         for use_size in (False, True):
             if use_size:
                 decisions = [matcher.predict(rows.features[index], rows.sizes[index]) for index in eval_query]
@@ -332,12 +442,12 @@ def one_session_trials(rows, dataset, registered):
                 decisions = matcher.predict(rows.features[eval_query])
             labels = np.array([d.nearest for d in decisions])
             scores = np.array([d.score if d.score is not None else -np.inf for d in decisions])
-            for rule, cutoff in (("fixed", 0.7), ("global", baseline.q), ("midpoint", calibration.threshold)):
-                margin = scores - cutoff if cutoff is not None else np.full_like(scores, -np.inf)
+            for rule, cutoff in {**comparison_cuts(calibration), "global": baseline["q"]}.items():
+                margin = score_margin(scores, cutoff)
                 sessions = session_records(rows, eval_query, classes, (labels, scores, margin, cutoff))
                 result.append({"registration": trial.trial_id, "label": trial.label, "size": use_size,
-                               "rule": rule, "before_registration": asdict(baseline),
-                               "after_registration": asdict(calibration), "sessions": sessions})
+                               "rule": rule, "before_registration": baseline,
+                               "after_registration": calibration, "sessions": sessions})
     return result
 
 
@@ -354,6 +464,10 @@ def _json_value(value):
     return value
 
 
+def write_json(path, data):
+    path.write_text(json.dumps(_json_value(data), ensure_ascii=False, allow_nan=False), encoding="utf-8")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--root", type=Path, default=DEFAULT_ROOT)
@@ -364,14 +478,16 @@ def main():
     parser.add_argument("--output", type=Path, required=True)
     parser.add_argument("--threads", default=1, type=int)
     parser.add_argument("--seed", action="append", type=int,
-                        help="지정한 분할만 평가하며, 생략하면 42~61을 실행")
-    parser.add_argument("--single-session", action="store_true",
-                        help="세 가지 1장 코사인 기준으로 신상품 한 세션 등록 27건을 별도 평가")
+                        help="지정한 분할만 평가. 기본 42~61, 전체 등록 조합은 42~44")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--single-session", action="store_true", help="신상품 한 세션 등록 27건 평가")
+    modes.add_argument("--registration-combinations", action="store_true", help="등록 상품 부분집합 전수 평가")
+    modes.add_argument("--pose-comparison", action="store_true", help="product:2 및 084의 등록 자세 비교")
     args = parser.parse_args()
     if args.threads < 1:
         parser.error("--threads는 1 이상이어야 합니다.")
-    if args.single_session and args.family != "gallery":
-        parser.error("--single-session은 --family gallery에서 실행하세요.")
+    if args.family != "gallery" and (args.single_session or args.registration_combinations or args.pose_comparison):
+        parser.error("등록 평가 옵션에는 --family gallery가 필요합니다.")
     cv2.setNumThreads(1)
     if args.family == "head" or not args.cache.is_file():
         import torch
@@ -390,11 +506,18 @@ def main():
     print(dataset.class_counts, flush=True)
     args.output.mkdir(parents=True, exist_ok=True)
     if args.single_session:
-        results = one_session_trials(rows, dataset, initial)
-        (args.output / "single-session.json").write_text(
-            json.dumps(_json_value(results), ensure_ascii=False, allow_nan=False), encoding="utf-8")
+        write_json(args.output / "single-session.json", one_session_trials(rows, dataset, initial))
         return
     experiment = Experiment(rows, args.family)
+    if args.registration_combinations:
+        for seed in args.seed or range(42, 45):
+            results = list(registration_combinations(experiment, dataset, [seed]))
+            write_json(args.output / f"registration-combinations-{seed}.json", results)
+            print(f"등록 상품 조합 seed {seed}: {len(results) // 6}건", flush=True)
+        return
+    if args.pose_comparison:
+        write_json(args.output / "pose-comparison.json", list(pose_comparison(experiment, dataset, initial)))
+        return
     for seed in args.seed or SEEDS:
         for condition in ("leave-one-product", "7+3"):
             folds = [initial] if condition == "7+3" else [[label for label in all_labels if label != missing]
@@ -409,7 +532,7 @@ def main():
             output = {"summary": summary}
             if seed == 42:
                 output["records"] = records
-            name.write_text(json.dumps(_json_value(output), ensure_ascii=False, allow_nan=False), encoding="utf-8")
+            write_json(name, output)
         print(f"{args.backbone}/{args.family} seed {seed} 완료", flush=True)
 
 
