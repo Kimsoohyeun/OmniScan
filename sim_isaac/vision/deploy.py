@@ -16,7 +16,7 @@ import shutil
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 MAX_ABS_DIFF = 1e-4
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 MIN_NEW_RECALL = 0.8
 MIN_OLD_CLASS_RECALL = 0.8
 MAX_OLD_DROP = 0.02
@@ -25,6 +25,7 @@ INPUT_NAME = "features"
 OUTPUT_NAME = "logits"
 ONNX_FILENAME = "head.onnx"
 PROBE_FILENAME = "ref_probe.npz"
+APPEARANCE_FILENAME = "appearance.npz"
 ENGINE_FILENAME = "head.engine"
 
 
@@ -90,6 +91,13 @@ def validate_bundle(bundle: Path, backbone: dict | None = None) -> dict:
     if manifest.get("onnx_filename") != ONNX_FILENAME:
         raise ValueError(f"ONNX 파일 이름은 {ONNX_FILENAME}이어야 합니다.")
     _check_file(bundle / ONNX_FILENAME, manifest.get("onnx_sha256"))
+    policy = manifest.get("appearance_reject")
+    if not (isinstance(policy, dict) and policy.keys() == {"threshold", "calibration_views", "sha256"}
+            and type(policy["calibration_views"]) is int and policy["calibration_views"] >= 0
+            and (policy["threshold"] is None if policy["calibration_views"] == 0
+                 else _bounded(policy["threshold"], -1, 1))):
+        raise ValueError("외관 판정 기준값 또는 보정 표본 수가 잘못됐습니다.")
+    _check_file(bundle / APPEARANCE_FILENAME, policy["sha256"])
     if "probe_sha256" in manifest:
         _check_file(bundle / PROBE_FILENAME, manifest["probe_sha256"])
     if "trt" in manifest:
@@ -284,7 +292,7 @@ def _store(root: Path, bundle: Path, manifest: dict) -> None:
     with TemporaryDirectory(dir=versions, prefix=".stage-") as temporary:
         staged = Path(temporary) / "bundle"
         staged.mkdir()
-        files = ["manifest.json", ONNX_FILENAME]
+        files = ["manifest.json", ONNX_FILENAME, APPEARANCE_FILENAME]
         if "probe_sha256" in manifest:
             files.append(PROBE_FILENAME)
         if "trt" in manifest:

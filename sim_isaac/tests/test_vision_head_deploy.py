@@ -10,7 +10,8 @@ from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
-from sim_isaac.vision.deploy import active_version, initialize, promote, rollback, sha256_file
+from sim_isaac.vision.deploy import (APPEARANCE_FILENAME, SCHEMA_VERSION, active_version, initialize,
+                                     promote, rollback, sha256_file)
 
 
 class PromotionTest(unittest.TestCase):
@@ -28,9 +29,13 @@ class PromotionTest(unittest.TestCase):
         bundle.mkdir()
         onnx = bundle / "head.onnx"
         onnx.write_bytes(version.encode())
+        appearance = bundle / APPEARANCE_FILENAME
+        appearance.write_bytes(version.encode())
         candidate = version == "v2"
         manifest = {
-            "schema_version": 2,
+            "schema_version": SCHEMA_VERSION,
+            "appearance_reject": {"threshold": 0.82, "calibration_views": 20,
+                                  "sha256": sha256_file(appearance)},
             "model_version": version,
             "backbone": {"name": "test", "dim": 4, "spec_hash": "a" * 64},
             "classes": ["product:0", "product:1"] + (["code:1"] if candidate else []),
@@ -94,6 +99,13 @@ class PromotionTest(unittest.TestCase):
         onnx.unlink()
         self.assert_rejected("head.onnx")
 
+    def test_appearance_digest_and_existence_are_checked(self):
+        appearance = self.v2 / APPEARANCE_FILENAME
+        appearance.write_bytes(b"corrupt")
+        self.assert_rejected("SHA256")
+        appearance.unlink()
+        self.assert_rejected(APPEARANCE_FILENAME)
+
     def test_quality_gate_rejects_below_threshold(self):
         original = self.candidate_manifest()
         for name, value, reason in (
@@ -144,9 +156,9 @@ class PromotionTest(unittest.TestCase):
 
     def test_legacy_manifest_is_rejected(self):
         manifest = self.candidate_manifest()
-        manifest["schema_version"] = 1
+        manifest["schema_version"] = SCHEMA_VERSION - 1
         self.write_manifest(self.v2, manifest)
-        self.assert_rejected("스키마 2로 다시 학습")
+        self.assert_rejected(f"스키마 {SCHEMA_VERSION}로 다시 학습")
 
     def test_promotion_and_rollback_restore_active_version_and_history(self):
         self.assertTrue(promote(self.deploy, self.v2).accepted)
@@ -242,6 +254,7 @@ class TrainingTest(unittest.TestCase):
         from sim_isaac.vision.dataset import Trial, View
         from sim_isaac.vision.extractors import Embeddings, ExtractorSpec, sample_metadata
         from sim_isaac.vision.head_train import train_and_export
+        from sim_isaac.vision.unknown import load_matcher
 
         def trial(trial_id, label, n=1):
             views = tuple(
@@ -300,6 +313,12 @@ class TrainingTest(unittest.TestCase):
                 self.assertLessEqual(manifest["metrics"]["max_abs_diff"], 1e-4)
                 self.assertEqual(manifest["metrics"]["top1_match"], 1)
             self.assertEqual(first["metrics"]["old_accuracy_delta_pp"], 0)
+            self.assertEqual(first["metrics"]["appearance_false_reject"]["rate"], 1)
+            self.assertEqual(second["appearance_reject"]["calibration_views"], 9 + 12)
+            self.assertEqual(second["metrics"]["appearance_false_reject"]["rate"], 0)
+            matcher = load_matcher(deployment / "versions/v3")
+            self.assertEqual(matcher.predict([0, 0, 1, 0]).label, "code:1")
+            self.assertIsNone(matcher.predict([1, 1, 1, 1]).label)
             model = onnx.load(v3 / "head.onnx")
             self.assertEqual(model.opset_import[0].version, 17)
             batch, features = model.graph.input[0].type.tensor_type.shape.dim

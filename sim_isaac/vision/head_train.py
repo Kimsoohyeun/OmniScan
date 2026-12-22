@@ -16,10 +16,27 @@ from time import perf_counter
 import numpy as np
 
 from .dataset import DEFAULT_ROOT, Trial, load_dataset, trial_groups
-from .deploy import (INPUT_NAME, MAX_ABS_DIFF, ONNX_FILENAME, OUTPUT_NAME, PROBE_FILENAME,
+from .deploy import (APPEARANCE_FILENAME, INPUT_NAME, MAX_ABS_DIFF, ONNX_FILENAME, OUTPUT_NAME, PROBE_FILENAME,
                      SCHEMA_VERSION, sha256_file, validate_bundle)
+from .eval_baseline import nominal_sizes
 from .extractors import (BACKBONE_NAMES, DEFAULT_BACKBONE, Embeddings, create_extractor,
                          embed, get_extractor_class, load_cache, sample_metadata, save_cache)
+from .unknown import AppearanceMatcher, calibrate
+
+
+def _linear_head(torch, dim, num_classes):
+    class LinearHead(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.linear = torch.nn.Linear(dim, num_classes, device="cpu", dtype=torch.float32)
+            torch.nn.init.zeros_(self.linear.weight)
+            torch.nn.init.zeros_(self.linear.bias)
+
+        def forward(self, features):
+            norm = torch.linalg.vector_norm(features, dim=1, keepdim=True).clamp_min(1e-8)
+            return self.linear(features / norm)
+
+    return LinearHead()
 
 
 def _fit(torch, head, vectors, labels, classes, seed):
@@ -73,7 +90,7 @@ def _onnx_logits(model: bytes | str, inputs: np.ndarray) -> np.ndarray:
     return logits
 
 
-def _export(torch, head, directory, inputs, logits, labels, manifest, *, probe):
+def _export(torch, head, directory, inputs, logits, labels, manifest, appearance, *, probe):
     import onnx
 
     start = perf_counter()
@@ -99,6 +116,9 @@ def _export(torch, head, directory, inputs, logits, labels, manifest, *, probe):
         np.savez_compressed(path_probe, features=inputs[indices], logits=logits[indices])
         manifest["probe_sha256"] = sha256_file(path_probe)
 
+    path_appearance = directory / APPEARANCE_FILENAME
+    np.savez_compressed(path_appearance, **appearance)
+    manifest["appearance_reject"]["sha256"] = sha256_file(path_appearance)
     manifest["onnx_sha256"] = sha256_file(path)
     metrics = manifest["metrics"]
     metrics.update(max_abs_diff=diff, top1_match=top1, equivalence_views=len(inputs),
@@ -264,17 +284,6 @@ def train_and_export(trials: tuple[Trial, ...], embeddings: Embeddings, output: 
     if not set(new) <= set(train_y).intersection(eval_y):
         raise ValueError("지정한 신상품마다 학습 및 평가 표본이 필요합니다.")
 
-    class LinearHead(torch.nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.linear = torch.nn.Linear(embeddings.spec.dim, len(classes), device="cpu", dtype=torch.float32)
-            torch.nn.init.zeros_(self.linear.weight)
-            torch.nn.init.zeros_(self.linear.bias)
-
-        def forward(self, features):
-            norm = torch.linalg.vector_norm(features, dim=1, keepdim=True).clamp_min(1e-8)
-            return self.linear(features / norm)
-
     manifest = {
         "schema_version": SCHEMA_VERSION, "backbone": spec, "model_version": version, "classes": classes,
         "new_labels": new, "eval_kind": kinds, "sample_assignments": assignments,
@@ -289,7 +298,7 @@ def train_and_export(trials: tuple[Trial, ...], embeddings: Embeddings, output: 
     manifest["label_source"] = label_source if label_source is not None else {"method": "background_difference"}
 
     start = perf_counter()
-    head = LinearHead()
+    head = _linear_head(torch, embeddings.spec.dim, len(classes))
     if parent:
         model = (base / ONNX_FILENAME).read_bytes()
         if hashlib.sha256(model).hexdigest() != parent["onnx_sha256"]:
@@ -310,12 +319,27 @@ def train_and_export(trials: tuple[Trial, ...], embeddings: Embeddings, output: 
     if parent:
         metrics["old_accuracy_delta_pp"] = 100 * (metrics["old_accuracy"] - before["old_accuracy"])
         metrics["new_recall_delta_pp"] = 100 * (metrics["new_recall"] - before["new_recall"])
+    group_by_trial = {trial.trial_id: index for index, group in enumerate(trial_groups(assignment_pool))
+                      for trial in group}
+    train_groups = np.array([group_by_trial[sample.trial_id] for sample, is_eval in zip(samples, held, strict=True)
+                             if not is_eval])
+    class_ids = np.array([classes.index(label) for label in train_y])
+    threshold, n = calibrate(train_x, class_ids, train_groups)
+    sizes = nominal_sizes()
+    dimensions = np.array([sizes.get(label, (np.nan,) * 3) for label in classes])
+    appearance = {"features": train_x, "class_ids": class_ids, "sizes_mm": dimensions}
+    matcher = AppearanceMatcher(train_x, class_ids, classes, dimensions, threshold)
+    decisions = matcher.predict(eval_x)
+    rejected = sum(decision.label is None for decision in decisions)
+    metrics["appearance_false_reject"] = {"rejected": rejected, "total": len(decisions),
+                                            "rate": rejected / len(decisions)}
+    manifest["appearance_reject"] = {"threshold": threshold, "calibration_views": n}
     manifest["metrics"] = metrics
 
     output.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=output.parent, prefix=".head-train-") as temp:
         staged = Path(temp) / "bundle"
-        _export(torch, head, staged, eval_x, logits, eval_y, manifest, probe=probe)
+        _export(torch, head, staged, eval_x, logits, eval_y, manifest, appearance, probe=probe)
         validate_bundle(staged)
         staged.rename(output)
     return manifest
