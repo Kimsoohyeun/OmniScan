@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import argparse
 import math
 from unittest.mock import patch
 
@@ -105,7 +106,7 @@ def run_case(cell, label, layout, planner):
             peak_move[name] = max(peak_move[name], distance((box.center - initial.center)[:2]))
             peak_tilt[name] = max(peak_tilt[name], degrees(box.tilt))
 
-    def sampled_line(solve, start, end, speed, *, on_tick=None):
+    def sampled_line(solve, start, end, mm_per_s=80.0, *, on_tick=None):
         nonlocal line_count
         line_count += 1
         segment = line_count
@@ -120,7 +121,7 @@ def run_case(cell, label, layout, planner):
             jaw_deg = degrees(arm.joints()[-1])
             trace.append({"segment": segment, "tick": i, "ticks": total, "tcp_mm": round(distance(actual - goal), 2),
                           "jaw_deg": jaw_deg, "jaw_gap_est_mm": round(float(np.interp(jaw_deg, jaw_table_deg, jaw_table_mm)), 2)})
-        arm_line(solve, start, end, speed, on_tick=sample)
+        arm_line(solve, start, end, mm_per_s, on_tick=sample)
 
     start_ticks = cell.cell.ticks
     line.log("동작 시험", f"{label}: 첫 후보를 실행", case=label, planned=planned)
@@ -149,6 +150,15 @@ def run_case(cell, label, layout, planner):
 
 
 def main():
+    cases = {
+        "end_grasp": ({"pile0": (-60, -20.5), "pile2": (-60, 20.5)}, plan_end),
+        "fork_25": ({"pile1": (20, 0), "pile2": (5, -42)}, plan_push),
+        "fork_40": ({"pile0": (20, 0), "pile2": (5, -42)}, plan_push),
+        "belt_split": ({"pile1": (-130, 20.5), "pile3": (-130, -20.5)}, plan_split),
+    }
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--move", choices=tuple(cases), help="지정한 동작만 실행")
+    selected, _ = parser.parse_known_args()
     cfg = load_config("workcell_real_setup.yaml")
     cfg["belt"]["width"] = 150
     cfg["belt"]["length"] = 450
@@ -161,10 +171,9 @@ def main():
     ]
     line.args.no_record = True
     cell = line.LineFlow(cfg)
-    run_case(cell, "end_grasp", {"pile0": (-60, -20.5), "pile2": (-60, 20.5)}, plan_end)
-    run_case(cell, "fork_25", {"pile1": (20, 0), "pile2": (5, -42)}, plan_push)
-    run_case(cell, "fork_40", {"pile0": (20, 0), "pile2": (5, -42)}, plan_push)
-    run_case(cell, "belt_split", {"pile1": (-76, -20.5), "pile3": (-123, 20.5)}, plan_split)
+    for label in (selected.move,) if selected.move else cases:
+        layout, planner = cases[label]
+        run_case(cell, label, layout, planner)
 
 
 if __name__ == "__main__":
