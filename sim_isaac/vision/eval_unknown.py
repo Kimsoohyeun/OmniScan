@@ -288,49 +288,150 @@ def registration_combinations(experiment, dataset, seeds):
                     }
 
 
-# 저장 사진에서 윗면을 확인한 세션. 두 조건 모두 같은 수의 세션을 등록한다.
-PRODUCT_2_BARCODE_UP = ("flow_trial_02/stage3/pile4", "flow_trial_16/stage3/pile1")
-CODE_084_POSES = {
-    "flow_trial_09/stage3/pile3": "side",
-    "flow_trial_11/stage3/pile0": "up",
-    "flow_trial_14/stage3/pile4": "up",
-    "flow_trial_18/stage3/pile3": "side",
+# 각 상품의 바코드 면이 위인 세션과 다른 면이 위인 세션.
+POSE_SESSIONS = {
+    "product:2": (
+        ("flow_trial_02/stage3/pile4", "flow_trial_16/stage3/pile1"),
+        ("flow_trial_05/stage3/pile4", "flow_trial_12/stage3/pile2",
+         "flow_trial_17/stage3/pile3", "runs/full_nomovie_1/stage3/pile2"),
+    ),
+    "product:5": (
+        ("flow_trial_04/stage3/pile1", "flow_trial_15/stage3/pile1"),
+        ("flow_trial_04/stage3/pile2", "flow_trial_17/stage3/pile4", "flow_trial_18/stage3/pile2",
+         "trials/code_caf5ac3/flow_trial_00/stage3/pile1", "trials/code_caf5ac3/flow_trial_07/stage3/pile1",
+         "trials/code_caf5ac3/flow_trial_11/stage3/pile4", "trials/code_caf5ac3/flow_trial_13/stage3/pile1",
+         "trials/code_caf5ac3/flow_trial_14/stage3/pile1"),
+    ),
+    "product:6": (
+        ("flow_trial_00/stage3/pile2", "flow_trial_07/stage3/pile0"),
+        ("flow_trial_11/stage3/pile1", "trials/code_caf5ac3/flow_trial_06/stage3/pile1"),
+    ),
+    "product:7": (
+        ("flow_trial_06/stage3/pile2", "flow_trial_10/stage3/pile2",
+         "flow_trial_10/stage3/pile5", "flow_trial_17/stage3/pile0"),
+        ("flow_trial_02/stage3/pile3", "trials/code_caf5ac3/flow_trial_14/stage3/pile0"),
+    ),
+    "code:2000000000084": (
+        ("flow_trial_11/stage3/pile0", "flow_trial_14/stage3/pile4"),
+        ("flow_trial_09/stage3/pile3", "flow_trial_18/stage3/pile3"),
+    ),
 }
 
 
-def pose_comparison(experiment, dataset, initial):
+@dataclass
+class PoseRegistration:
+    sessions: tuple[str, ...]
+    groups: frozenset[int]
+    normal: np.ndarray
+    scores: np.ndarray
+
+
+def pose_choices(experiment, dataset):
     rows = experiment.rows
+    trials = {t.trial_id: t for t in dataset.trials}
+    filtered = np.where(experiment.compatible, experiment.cosines, -np.inf)
+    choices = {}
+    for label, (up, side) in POSE_SESSIONS.items():
+        if set(rows.ids[rows.labels == label]) != set(up + side):
+            raise ValueError(f"{label}: 저장 촬영의 자세 식별자가 다릅니다.")
+        indices = {sid: np.flatnonzero(rows.ids == sid) for sid in up + side}
+        groups = {sid: int(rows.groups[index[0]]) for sid, index in indices.items()}
 
-    def compare(case, registered, train, query):
-        for flag, rule, calibration, predictions in experiment.compare(train, query):
-            yield {**case, "size": flag, "rule": rule, "calibration": calibration,
-                   "sessions": session_records(rows, query, registered, predictions)}
+        def best_scores(index):
+            return np.stack([matrix[:, index].max(axis=1)
+                             for matrix in (experiment.cosines, filtered)])
 
-    train, query = fold_inputs(rows, dataset, initial, 43)
-    registered = np.unique(rows.ids[train][rows.labels[train] == "product:2"])
-    evaluated = query[rows.labels[query] == "product:2"]
-    unknown = query[~np.isin(rows.labels[query], initial)]
-    if len(registered) != 4 or set(rows.ids[evaluated]) != set(PRODUCT_2_BARCODE_UP):
-        raise ValueError("저장 촬영의 product:2 분할 또는 자세 식별자가 다릅니다.")
-    yield from compare({"case": "product:2"}, initial, train, np.sort(np.r_[evaluated, unknown]))
-    for add, remove in product(PRODUCT_2_BARCODE_UP, registered):
-        new_train = np.sort(np.r_[train[rows.ids[train] != remove], evaluated[rows.ids[evaluated] == add]])
-        new_query = np.sort(np.r_[evaluated[rows.ids[evaluated] != add], train[rows.ids[train] == remove], unknown])
-        yield from compare({"case": "product:2", "added": add, "removed": remove}, initial, new_train, new_query)
+        best = {sid: best_scores(index) for sid, index in indices.items()}
+        selections = {
+            "single": combinations(up + side, 1),
+            "one_each": product(up, side),
+            "same_face": (*combinations(up, 2), *combinations(side, 2)),
+            "two_each": (a + b for a, b in product(combinations(up, 2), combinations(side, 2))),
+        }
+        choices[label] = {}
+        for mode, selections_for_mode in selections.items():
+            registrations = choices[label][mode] = []
+            for sessions in selections_for_mode:
+                used = frozenset(groups[sid] for sid in sessions)
+                if len(used) != len(sessions):
+                    continue
+                if mode == "single":
+                    sid, = sessions
+                    index = indices[sid]
+                    held = list(_held_angles(trials[sid]))
+                    normal = np.empty(0, dtype=np.float32)
+                    scores = best_scores(index[~np.isin(rows.hashes[index], held)])
+                else:
+                    # 각 학습 사진에서 같은 상품의 다른 등록 세션과만 비교한다.
+                    normal = np.concatenate([
+                        np.maximum.reduce([best[ref][0, indices[sid]] for ref in sessions if ref != sid])
+                        for sid in sessions
+                    ])
+                    scores = np.maximum.reduce([best[sid] for sid in sessions])
+                registrations.append(PoseRegistration(sessions, used, normal, scores))
+    return choices
 
-    code = "code:2000000000084"
-    train, _ = fold_inputs(rows, dataset, initial, 42)
-    trials = {t.trial_id: t for t in dataset.trials if t.label == code}
-    if trials.keys() != CODE_084_POSES.keys():
-        raise ValueError("저장 촬영의 084 자세 식별자가 다릅니다.")
-    for pair in combinations(sorted(trials), 2):
-        add = [np.flatnonzero((rows.ids == sid) & ~np.isin(rows.hashes, list(_held_angles(trials[sid]))))
-               for sid in pair]
-        fit = np.sort(np.concatenate([train, *add]))
-        query = np.flatnonzero((rows.labels == code) & ~np.isin(rows.ids, pair))
-        poses = [CODE_084_POSES[sid] for sid in pair]
-        yield from compare({"case": "084", "registered_sessions": list(pair), "poses": poses},
-                           [*initial, code], fit, query)
+
+def pose_metrics(rows, old, added, cutoffs, scores, groups):
+    independent = ~np.isin(rows.groups, list(groups))
+    old_images = np.isin(rows.labels, old)
+    new_images = rows.labels == added if added is not None else np.zeros_like(old_images)
+    populations = {"unknown": independent & ~(old_images | new_images)}
+    if added is None:
+        populations["known"] = independent & old_images
+    else:
+        populations.update(old=independent & old_images, new=independent & new_images)
+    return {
+        rule: {
+            size: {
+                target: {"errors": int(np.count_nonzero(mask & (accepted if target == "unknown" else ~accepted))),
+                         "total": int(mask.sum())}
+                for target, mask in populations.items()
+            }
+            for size, accepted in zip(("no-size", "size"), scores >= cut, strict=True)
+        }
+        for rule, cut in cutoffs.items()
+    }
+
+
+def pose_baselines(choices, mode, max_count):
+    for count in range(1, max_count + 1):
+        for labels in combinations(choices, count):
+            for selected in product(*(choices[label][mode] for label in labels)):
+                groups = frozenset.union(*(choice.groups for choice in selected))
+                if len(groups) != sum(len(choice.groups) for choice in selected):
+                    continue
+                registered = {label: list(choice.sessions) for label, choice in zip(labels, selected, strict=True)}
+                normal = np.concatenate([choice.normal for choice in selected])
+                scores = np.maximum.reduce([choice.scores for choice in selected])
+                yield registered, groups, normal, scores
+
+
+def pose_comparison(experiment, choices):
+    """같은 방식으로 등록한 상품 부분집합의 독립 세션 조합을 전수 평가한다."""
+    for mode in ("one_each", "same_face", "two_each"):
+        for registered, groups, normal, scores in pose_baselines(choices, mode, len(choices)):
+            cutoffs = {"recalculated": threshold(normal)}
+            yield {"mode": mode, "registered": registered, "thresholds": cutoffs,
+                   "metrics": pose_metrics(experiment.rows, list(registered), None, cutoffs, scores, groups)}
+
+
+def pose_additions(experiment, choices):
+    """면마다 두 번씩 등록한 갤러리에 한 상품을 더한다."""
+    for registered, groups, normal, scores in pose_baselines(choices, "two_each", len(choices) - 1):
+        old = list(registered)
+        kept = threshold(normal)
+        for label in sorted(choices.keys() - registered.keys()):
+            for mode in ("single", "one_each", "two_each"):
+                for new in choices[label][mode]:
+                    if new.groups & groups:
+                        continue
+                    recalculated = threshold(np.concatenate((normal, new.normal)))
+                    cutoffs = {"recalculated": recalculated, "kept": kept}
+                    yield {"mode": mode, "registered": {**registered, label: list(new.sessions)},
+                           "new_label": label, "thresholds": cutoffs,
+                           "metrics": pose_metrics(experiment.rows, old, label, cutoffs,
+                                                   np.maximum(scores, new.scores), groups | new.groups)}
 
 
 def session_records(rows, query, registered, predictions):
@@ -482,7 +583,7 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--single-session", action="store_true", help="신상품 한 세션 등록 27건 평가")
     modes.add_argument("--registration-combinations", action="store_true", help="등록 상품 부분집합 전수 평가")
-    modes.add_argument("--pose-comparison", action="store_true", help="product:2 및 084의 등록 자세 비교")
+    modes.add_argument("--pose-comparison", action="store_true", help="자세별 등록과 기존 상품에 새 상품을 추가하는 조합 전수 평가")
     args = parser.parse_args()
     if args.threads < 1:
         parser.error("--threads는 1 이상이어야 합니다.")
@@ -516,7 +617,11 @@ def main():
             print(f"등록 상품 조합 seed {seed}: {len(results) // 6}건", flush=True)
         return
     if args.pose_comparison:
-        write_json(args.output / "pose-comparison.json", list(pose_comparison(experiment, dataset, initial)))
+        choices = pose_choices(experiment, dataset)
+        for name, evaluate in (("pose-comparison", pose_comparison), ("pose-mixed", pose_additions)):
+            results = list(evaluate(experiment, choices))
+            write_json(args.output / f"{name}.json", results)
+            print(f"{name}: {len(results)}건", flush=True)
         return
     for seed in args.seed or SEEDS:
         for condition in ("leave-one-product", "7+3"):
