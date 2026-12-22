@@ -52,6 +52,8 @@ class Dataset:
     excluded: dict[str, int]
     unusable_views: int
     identical_content_duplicates: int
+    label_source: dict | None = None
+    assignment_trials: tuple[Trial, ...] | None = None
 
     @property
     def duplicates(self) -> int:
@@ -135,7 +137,7 @@ def _original_trial(run: Path, box: str, raw_views: list[dict]) -> str | None:
     return None
 
 
-def load_dataset(root: Path = DEFAULT_ROOT) -> Dataset:
+def load_dataset(root: Path = DEFAULT_ROOT, *, labels: Path | None = None) -> Dataset:
     """박스 한 건이 trial이다. 복사본과 확인 가능한 같은 시드의 재촬영을 합친다."""
     root = Path(root)
     paths = sorted(root.glob("**/stage3/*/label.json"))
@@ -217,8 +219,54 @@ def load_dataset(root: Path = DEFAULT_ROOT) -> Dataset:
             image_hashes=frozenset().union(*(t.image_hashes for t in members)),
             wrist=trial.wrist or next((t.wrist for t in members if t.wrist), None),
         ))
-    return Dataset(tuple(sorted(trials, key=lambda t: t.trial_id)), len(paths), dict(excluded),
-                   unusable_views, len(candidates) - len(labels_by_content))
+    dataset = Dataset(tuple(sorted(trials, key=lambda t: t.trial_id)), len(paths), dict(excluded),
+                      unusable_views, len(candidates) - len(labels_by_content))
+    return _apply_labels(dataset, Path(labels)) if labels is not None else dataset
+
+
+def _apply_labels(dataset: Dataset, folder: Path) -> Dataset:
+    """원본과 일치하는 라벨 묶음만 적용하고, 촬영 시점의 식별을 유지한다."""
+    manifest = json.loads((folder / "labels.json").read_text(encoding="utf-8"))
+    if manifest.get("schema_version") != 1:
+        raise ValueError("지원하지 않는 라벨 묶음 버전입니다.")
+    sessions, source = manifest.get("sessions"), manifest.get("source")
+    if not isinstance(sessions, dict) or not isinstance(source, dict):
+        raise ValueError("라벨 묶음에 시점별 기록 또는 출처가 없습니다.")
+    trials = []
+    counts = Counter(dict.fromkeys(("auto", "review", "fallback", "excluded"), 0))
+    for trial in dataset.trials:
+        session = sessions.get(trial.trial_id, {})
+        if session.get("label") != trial.label:
+            raise ValueError(f"현재 자료에 해당하는 라벨 기록이 없습니다. {trial.trial_id}")
+        records = {row["image"]: row for row in session["records"]}
+        views = []
+        for view in trial.views:
+            key = f"{trial.trial_id}/{view.image.name}"
+            row = records.get(view.image.name, {})
+            if (row.get("image_hash") != view.image_hash or row.get("diff_mask_hash") != view.mask_hash
+                    or row.get("angle") != view.angle):
+                raise ValueError(f"라벨 기록이 현재 촬영 자료와 다릅니다. {key}")
+            status = row.get("status")
+            if status not in counts:
+                raise ValueError(f"알 수 없는 라벨 상태입니다. {key}")
+            counts[status] += 1
+            if status == "excluded":
+                continue
+            mask = folder / "masks" / trial.trial_id / view.image.with_suffix(".png").name
+            _, inside = read_pixels(view.image, mask)
+            mask_hash = _pixel_hash(inside)
+            if not inside.any() or row.get("mask_hash") != mask_hash:
+                raise ValueError(f"라벨 마스크가 비었거나 기록과 다릅니다. {key}")
+            views.append(replace(view, mask=mask, mask_hash=mask_hash))
+        if views:
+            trials.append(replace(trial, views=tuple(views)))
+    dropped_trials = len(dataset.trials) - len(trials)
+    excluded = dataset.excluded.copy()
+    if dropped_trials:
+        excluded["labels_excluded_all_views"] = dropped_trials
+    return replace(dataset, trials=tuple(trials), excluded=excluded,
+                   unusable_views=dataset.unusable_views + counts["excluded"],
+                   label_source={**source, "counts": dict(counts)}, assignment_trials=dataset.trials)
 
 
 def trial_groups(trials: tuple[Trial, ...]) -> list[list[Trial]]:
@@ -237,9 +285,10 @@ def split_trials(dataset: Dataset, *, seed: int = 42, eval_fraction: float = 0.2
     if not 0 < eval_fraction < 1:
         raise ValueError("eval_fraction은 0보다 크고 1보다 작아야 합니다.")
 
-    groups = trial_groups(dataset.trials)
+    assignment_trials = dataset.assignment_trials or dataset.trials
+    groups = trial_groups(assignment_trials)
     random.Random(seed).shuffle(groups)
-    counts = Counter(t.label for t in dataset.trials)
+    counts = Counter(t.label for t in assignment_trials)
     targets = {label: min(n - 1, max(1, math.floor(n * eval_fraction + 0.5)))
                for label, n in counts.items()}
     remaining = counts.copy()
@@ -258,4 +307,6 @@ def split_trials(dataset: Dataset, *, seed: int = 42, eval_fraction: float = 0.2
             remaining.subtract(members)
         else:
             train.extend(group)
-    return TrialSplit(tuple(train), tuple(evaluation))
+    usable = {trial.trial_id: trial for trial in dataset.trials}
+    return TrialSplit(tuple(usable[t.trial_id] for t in train if t.trial_id in usable),
+                      tuple(usable[t.trial_id] for t in evaluation if t.trial_id in usable))
