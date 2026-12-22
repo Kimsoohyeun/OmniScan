@@ -13,10 +13,29 @@ import cv2
 import numpy as np
 
 DIFF_LAB = 28.0  # 이웃 자리 중 가장 가까운 값과도 이만큼(Lab 거리) 넘게 다르면 바뀐 자리로 본다
+DIFF_LAB_MONO = 18.0  # 질의와 등록 사진이 모두 흑백일 때의 기준. 흑백은 색차(a*, b*)가 0이라 L* 차이만 남는다 (합성 30건: 기준 28은 컬러 29/30·흑백 22~23/30, 기준 18은 흑백 28/30·정상 최대 0.0%)
 SHIFT_PX = 3  # 어긋남을 넘겨 주는 범위
 EDGE_PX = 12  # 면 가장자리(모서리 선, 펼 때 어긋나는 곳)는 보지 않는다
 EDGE_PX_SIDE = 32  # 비스듬히(42도) 본 옆면은 가장자리 4mm를 뺀다. 그늘과 펼 때의 어긋남이 가장자리에 몰려 정상 면을 2%로 잰 일이 있었다
 MIN_AREA = 0.01  # 바뀐 자리가 면의 이 비율을 넘으면 파손으로 본다. 작은 면은 바코드가 대부분을 덮어 파손이 보이는 자리가 좁다
+
+
+def _is_monochrome(img: np.ndarray) -> bool:
+    """단일 채널이거나 3채널 R=G=B가 모두 같은 흑백 영상인지 판별한다."""
+    if img.ndim == 2 or (img.ndim == 3 and img.shape[2] == 1):
+        return True
+    if img.ndim == 3 and img.shape[2] >= 3:
+        return bool(np.array_equal(img[..., 0], img[..., 1]) and np.array_equal(img[..., 0], img[..., 2]))
+    raise ValueError(f"영상 형식이 올바르지 않습니다: shape={img.shape}")
+
+
+def _as_3ch_gray(img: np.ndarray) -> np.ndarray:
+    """2차원 또는 1채널 흑백 영상을 OpenCV RGB2LAB 입력용 3채널(R=G=B)로 맞춘다."""
+    if img.ndim == 2:
+        return np.repeat(img[..., None], 3, axis=2)
+    if img.ndim == 3 and img.shape[2] == 1:
+        return np.repeat(img, 3, axis=2)
+    return img
 
 
 def _lab(img: np.ndarray) -> np.ndarray:
@@ -28,7 +47,19 @@ def _lab(img: np.ndarray) -> np.ndarray:
 
 
 def changed_mask(flat: np.ndarray, ref: np.ndarray, edge: int = EDGE_PX) -> np.ndarray:
-    """ref와 비교해 바뀐 자리 (flat 크기의 bool). 두 영상은 같은 면을 같은 방향으로 편 것이어야 한다."""
+    """ref와 비교해 바뀐 자리 (flat 크기의 bool). 두 영상은 같은 면을 같은 방향으로 편 것이어야 한다.
+
+    질의와 등록 사진이 모두 흑백일 때만 DIFF_LAB_MONO(18)를 쓰고, 둘 다 컬러이면 기존 DIFF_LAB(28)
+    경로를 그대로 탄다. 한쪽만 흑백이면 카메라 설정 불일치나 캐시 혼입을 숨기지 않도록 ValueError를 낸다.
+    """
+    flat_mono, ref_mono = _is_monochrome(flat), _is_monochrome(ref)
+    if flat_mono != ref_mono:
+        raise ValueError("파손 검사는 질의와 등록 사진이 모두 컬러이거나 모두 흑백이어야 합니다.")
+    both_mono = flat_mono and ref_mono
+    diff_thr = DIFF_LAB_MONO if both_mono else DIFF_LAB
+    if both_mono:
+        flat = _as_3ch_gray(flat)
+        ref = _as_3ch_gray(ref)
     h, w = flat.shape[:2]
     ref = cv2.resize(ref, (w, h), interpolation=cv2.INTER_AREA) if ref.shape[:2] != (h, w) else ref
     q, r = _lab(flat), _lab(ref)
@@ -37,7 +68,7 @@ def changed_mask(flat: np.ndarray, ref: np.ndarray, edge: int = EDGE_PX) -> np.n
     for dy in range(2 * SHIFT_PX + 1):
         for dx in range(2 * SHIFT_PX + 1):
             best = np.minimum(best, np.linalg.norm(q - pad[dy:dy + h, dx:dx + w], axis=2))
-    mask = (best > DIFF_LAB).astype(np.uint8)
+    mask = (best > diff_thr).astype(np.uint8)
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     mask[:edge], mask[-edge:], mask[:, :edge], mask[:, -edge:] = 0, 0, 0, 0
     return mask.astype(bool)
