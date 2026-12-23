@@ -251,11 +251,12 @@ class RealCalibrationTest(unittest.TestCase):
             out_buf = io.StringIO()
             with redirect_stdout(out_buf):
                 rc_code = cc.main(
-                    ["lens", "top", "--config", str(cfg_path), "--board", "large", "--count", str(len(frames))],
+                    ["lens", "top", "--config", str(cfg_path), "--board", "large", "--count", str(len(frames)), "--photos", str(Path(td) / "photos")],
                     backends={"top": backend},
                     prompt_fn=lambda _: "",
                 )
             self.assertEqual(rc_code, 0, out_buf.getvalue())
+            self.assertEqual(len(list((Path(td) / "photos").glob("*.png"))), len(frames))
             # 덮어쓰기 전에 이전 값이 출력되었는지 확인
             self.assertIn("이전:", out_buf.getvalue())
             self.assertIn("400.0", out_buf.getvalue())
@@ -340,8 +341,12 @@ class RealCalibrationTest(unittest.TestCase):
         )
         pos_err_mm = float(np.linalg.norm(est_eye - eye_top))
         ang_err_deg = _rot_err_deg(est_r, r_c2w_top)
-        self.assertLess(pos_err_mm, 2.0, f"상부 카메라 위치 오차 {pos_err_mm:.3f}mm >= 2mm")
-        self.assertLess(ang_err_deg, 0.3, f"상부 카메라 각도 오차 {ang_err_deg:.3f}도 >= 0.3도")
+        self.assertLess(pos_err_mm, 5.0, f"상부 카메라 위치 오차 {pos_err_mm:.3f}mm >= 5mm")
+        self.assertLess(ang_err_deg, 0.5, f"상부 카메라 각도 오차 {ang_err_deg:.3f}도 >= 0.5도")
+        # 팔이 쓰는 것은 카메라 자리가 아니라 벨트 위 좌표다. 진짜 카메라로 본 점을 구한 위치로 되짚어 비교한다
+        area = np.stack(np.meshgrid([-200.0, 0.0, 200.0], [-40.0, 40.0], [0.0, 80.0]), -1).reshape(-1, 3)
+        back = (area - eye_top) @ r_c2w_top @ np.asarray(pose_res["R_c2w"]).T + est_eye
+        self.assertLess(float(np.linalg.norm(back - area, axis=1).max()), 2.0)
         self.assertLess(pose_res["check_max_mm"], 2.0)
 
         # 같은 위치를 검증으로 주면 거절되는지 확인
@@ -415,6 +420,83 @@ class RealCalibrationTest(unittest.TestCase):
                 v_obs = float((yy * patch).sum() / patch.sum())
                 self.assertLess(math.hypot(u_obs - u_pred, v_obs - v_pred), 1.5)
 
+    def test_fixed_pose_survives_ruler_error_and_rejects_wrong_place(self) -> None:
+        """판을 자로 놓으면 1mm쯤 틀린다. 그 오차가 카메라 기울기로 번지지 않아야 한다."""
+        res = (640, 480)
+        k_true = np.array([[554.0, 0.0, 319.5], [0.0, 554.0, 239.5], [0.0, 0.0, 1.0]], dtype=np.float64)
+        dist_true = np.array([-0.12, 0.04, 0.0, 0.0, 0.0], dtype=np.float64)
+        intr = {"fx": 554.0, "fy": 554.0, "cx": 319.5, "cy": 239.5, "dist": dist_true.tolist()}
+        eye = np.array([0.0, 60.0, 600.0])
+        r_c2w = _cam_rot_from_look_up(np.array([0.0, 0.0, -1.0]), np.array([0.0, 1.0, 0.0]))
+        spec = cc.effective_board("large")
+        tex = _build_board_texture(spec)
+        places = [cc.BoardPlacement(c, y, "up") for c, y in (((-118.0, -30.0, 43.0), 90.0), ((80.0, -30.0, 73.0), 90.0), ((-118.0, -30.0, 73.0), 75.0), ((-20.0, -30.0, 43.0), 90.0))]
+
+        def shoot(place: cc.BoardPlacement, off, rng) -> np.ndarray:
+            real = cc.BoardPlacement(tuple(np.asarray(place.center_mm) + off), place.yaw_deg + float(rng.normal(0, 0.5)), "up")
+            r_b2w, t_b2w = cc.board_to_cell_transform(spec, real)
+            return _render_board_image(tex, res, k_true, dist_true, r_c2w.T @ r_b2w, r_c2w.T @ (t_b2w - eye), rng, noise_sigma=2.0)
+
+        for seed in range(3):
+            rng = np.random.default_rng(seed)
+            shots = [(shoot(p, rng.normal(0, 1.0, 3), rng), p) for p in places]
+            out = cc.calibrate_fixed_pose(shots[:3], shots[3:], spec, intr)
+            self.assertTrue(out["ok"], out["reasons"])
+            self.assertLess(float(np.linalg.norm(np.asarray(out["pose"]["eye"]) - eye)), 6.0)
+            self.assertLess(_rot_err_deg(np.asarray(out["R_c2w"]), r_c2w), 1.0)
+        # 한 자리를 12mm 잘못 적으면 저장하지 않는다
+        shots[1] = (shoot(places[1], np.array([0.0, 12.0, 0.0]), rng), places[1])
+        self.assertFalse(cc.calibrate_fixed_pose(shots[:3], shots[3:], spec, intr)["ok"])
+
+    def test_live_capture_keeps_photos_and_asks_again(self) -> None:
+        """장수를 채워도 조건이 남으면 더 찍고, 찍은 사진은 거절돼도 남는다. 판이 안 보이면 같은 자리를 다시 찍는다."""
+        rng = np.random.default_rng(3)
+        res = (640, 480)
+        k_true = np.array([[600.0, 0.0, 320.0], [0.0, 600.0, 240.0], [0.0, 0.0, 1.0]], dtype=np.float64)
+        spec = cc.effective_board("large")
+        tex = _build_board_texture(spec)
+        r_b2c = _rot_xyz(4, -3, 0)
+        front = _render_board_image(tex, res, k_true, np.zeros(5), r_b2c, np.array([0.0, 0.0, 560.0]) - r_b2c @ spec.center_board_mm, rng)
+        blank = np.full((res[1], res[0], 3), 128, dtype=np.uint8)
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path, photos = Path(td) / "cameras.yaml", Path(td) / "photos"
+            shutil.copy(SIM_ISAAC / "real" / "cameras.example.yaml", cfg_path)
+            cc.update_camera_yaml(cfg_path, "top", {"warmup_frames": 0, "flush_frames": 0})
+            before = cfg_path.read_text(encoding="utf-8")
+
+            def run(argv: list[str], frames: list, answers: list[str]) -> tuple[int, str, int]:
+                left, buf = list(answers), io.StringIO()
+                with redirect_stdout(buf), redirect_stderr(buf):
+                    code = cc.main([*argv, "--config", str(cfg_path), "--board", "large", "--photos", str(photos), "--measured-bar-mm", "100"],
+                                   backends={"top": SequenceBackend([(f, np.full((res[1], res[0]), 0.56, np.float32)) for f in frames])}, prompt_fn=lambda _: left.pop(0))
+                return code, buf.getvalue(), len(left)
+
+            # 정면 사진만 3장: 장수(2)를 채워도 끝내지 않고, q로 그만두면 사진을 남기고 거절한다
+            code, text, left = run(["lens", "top", "--count", "2"], [front], ["", "", "", "q"])
+            self.assertEqual((code, left), (1, 0), text)
+            self.assertIn("조건이 남았습니다", text)
+            self.assertIn("--images", text)
+            self.assertEqual(len(list(photos.glob("*.png"))), 3)
+            self.assertEqual(cfg_path.read_text(encoding="utf-8"), before)
+
+            # 렌즈 보정이 없으면 찍기 전에 멈춘다
+            pose_cmd = ["pose", "top", "--fit", "live@0,0,0,0,up", "--check", "live@80,0,0,0,up"]
+            code, text, left = run(pose_cmd, [front], ["never"])
+            self.assertEqual((code, left), (2, 1), text)
+            self.assertIn("먼저 lens top", text)
+
+            # 판이 안 보인 사진은 버리고 같은 자리를 다시 묻는다
+            cc.update_camera_yaml(cfg_path, "top", {"resolution": list(res), "intrinsics": {"fx": 600.0, "fy": 600.0, "cx": 320.0, "cy": 240.0, "dist": [0.0] * 5}})
+            code, text, left = run(pose_cmd, [blank, front, front], ["", "", "q"])
+            self.assertEqual((code, left), (2, 0), text)
+            self.assertIn("판이 보이지 않습니다", text)
+            self.assertTrue((photos / "fit1.png").exists())
+
+            # 자리 적기를 틀리면 영어 오류 더미가 아니라 이유 한 줄로 끝난다
+            code, text, _ = run(["pose", "top", "--fit", "live@0,0,가,0,up", "--check", "live@80,0,0,0,up"], [front], [])
+            self.assertEqual(code, 2)
+            self.assertIn("숫자가 아닙니다", text)
+
     def test_print_scale_98_percent_restores_true_distance(self) -> None:
         rng = np.random.default_rng(98)
         res = (640, 480)
@@ -438,10 +520,19 @@ class RealCalibrationTest(unittest.TestCase):
         fit_pair = [(shoot_98(fit_p1), fit_p1), (shoot_98(fit_p2), fit_p2)]
         chk_pair = [(shoot_98(chk_p), chk_p)]
 
-        # 배율 보정 없이(100% 가정) 계산하면 판 크기 불일치로 z 거리가 크게 틀어진다(>4mm)
+        # 배율 보정 없이(100% 가정) 계산하면 카메라 높이가 크게 틀어지는데 검증 자리에서는 거의 드러나지 않는다.
         res_unscaled = cc.calibrate_fixed_pose(fit_pair, chk_pair, cc.effective_board("large"), intr, max_check_mm=50.0)
         self.assertGreater(abs(res_unscaled["pose"]["eye"][2] - 600.0), 4.0)
-        self.assertGreater(res_unscaled["check_max_mm"], 4.0)
+        # 그래서 명령에서는 막대를 잰 값이 없으면 시작하지 않는다
+        with tempfile.TemporaryDirectory() as td:
+            cfg_path = Path(td) / "cameras.yaml"
+            shutil.copy(SIM_ISAAC / "real" / "cameras.example.yaml", cfg_path)
+            cc.update_camera_yaml(cfg_path, "top", {"resolution": list(res), "intrinsics": intr})
+            buf = io.StringIO()
+            with redirect_stderr(buf):
+                code = cc.main(["pose", "top", "--config", str(cfg_path), "--board", "large", "--fit", "a.png@0,0,0", "--check", "b.png@80,0,0"])
+            self.assertEqual(code, 2)
+            self.assertIn("--measured-bar-mm", buf.getvalue())
 
         # 자로 잰 98.0mm를 넣으면 원래 거리 600mm가 2mm 안으로 복원됨
         res_scaled = cc.calibrate_fixed_pose(fit_pair, chk_pair, cc.effective_board("large", measured_bar_mm=98.0), intr)
@@ -492,7 +583,7 @@ class RealCalibrationTest(unittest.TestCase):
             out_buf = io.StringIO()
             with redirect_stdout(out_buf):
                 code = cc.main(
-                    ["pose", "top", "--config", str(cfg_path), "--board", "large", "--fit", "live@0,0,0,0,up", "--check", "live@80,0,0,0,up", "--depth"],
+                    ["pose", "top", "--config", str(cfg_path), "--board", "large", "--fit", "live@0,0,0,0,up", "--check", "live@80,0,0,0,up", "--depth", "--measured-bar-mm", "100", "--photos", str(Path(td) / "photos")],
                     backends={"top": SequenceBackend([(rgb_f, depth_f), (rgb_c, depth_f)])},
                     prompt_fn=lambda _: "",
                 )
@@ -557,7 +648,7 @@ class RealCalibrationTest(unittest.TestCase):
 
             out_buf = io.StringIO()
             with redirect_stdout(out_buf):
-                code = cc.main(["wrist", "wrist", "--config", str(cfg_path), "--dataset", str(ds_path)])
+                code = cc.main(["wrist", "wrist", "--config", str(cfg_path), "--dataset", str(ds_path), "--measured-bar-mm", "100"])
             self.assertEqual(code, 0, out_buf.getvalue())
 
             saved = rc.load_camera_config(cfg_path)["cameras"]["wrist"]
@@ -580,9 +671,24 @@ class RealCalibrationTest(unittest.TestCase):
 
             # 회전이 1축(모두 동일 방향)뿐인 퇴화 입력은 거절되는지 확인
             _, _, loaded = cc.load_wrist_dataset(ds_path)
-            degenerate = [cc.WristSample(gripper_pose=loaded[0].gripper_pose, image=s.image) for s in loaded[:8]]
+            degenerate = [cc.WristSample(gripper_pose=loaded[0].gripper_pose, image=s.image) for s in loaded]
             deg_res = cc.calibrate_wrist_hand_eye(degenerate, spec, intr)
             self.assertFalse(deg_res["ok"])
+            self.assertIn("회전 방향", deg_res["reasons"][0])
+
+            def shaken(deg: float, mm: float) -> list:
+                """관절 유격처럼 팔 자세 기록만 조금씩 틀린 자료."""
+                r = np.random.default_rng(5)
+                return [cc.WristSample(s.gripper_pose @ cc._make_T(cv2.Rodrigues(np.radians(r.normal(0, deg, 3)))[0], r.normal(0, mm, 3)), s.image) for s in loaded]
+
+            # 실제 팔만큼 흔들려도 답을 내고, 그 오차는 스스로 추정한 값의 세 배 안이다
+            real = cc.calibrate_wrist_hand_eye(shaken(0.3, 1.0), spec, intr)
+            self.assertTrue(real["ok"], real["reasons"])
+            err = float(np.linalg.norm(np.asarray(real["T_gripper_from_cam"])[:3, 3] - eye_l))
+            self.assertLess(err, 3.0)
+            self.assertLess(err, 3.0 * real["sigma_mm"])
+            # 자세 기록이 크게 틀리면 저장하지 않는다
+            self.assertFalse(cc.calibrate_wrist_hand_eye(shaken(4.0, 15.0), spec, intr)["ok"])
 
     def test_yaml_preserves_comments_and_other_cameras_and_shows_previous(self) -> None:
         with tempfile.TemporaryDirectory() as td:

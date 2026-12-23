@@ -4,7 +4,7 @@
     python -m real.calibrate_cameras board --out out/boards
     python -m real.calibrate_cameras lens top --config real/cameras.yaml --board large
     python -m real.calibrate_cameras pose top --config real/cameras.yaml --board large \\
-        --fit live@0,0,0,0,up --check live@80,0,0,0,up --depth
+        --fit live@-118,-30,43,90,up --fit live@80,-30,73,90,up --check live@-20,-30,43,90,up
     python -m real.calibrate_cameras wrist wrist --config real/cameras.yaml --dataset out/wrist.json
 """
 
@@ -14,9 +14,12 @@ import argparse
 from dataclasses import dataclass
 import json
 import math
+import os
 from pathlib import Path
 import re
+import shlex
 import sys
+import time
 from typing import Any
 
 import cv2
@@ -24,7 +27,7 @@ import numpy as np
 from PIL import Image
 import yaml
 
-from real.cameras import CameraConfigError, CameraManager, has_complete_intrinsics, load_camera_config
+from real.cameras import CameraConfigError, CameraError, CameraManager, has_complete_intrinsics, load_camera_config
 
 A4_MM = (210.0, 297.0)
 SCALE_BAR_MM = 100.0
@@ -218,6 +221,9 @@ def detect_board(image: np.ndarray, spec: BoardSpec) -> dict[str, Any] | None:
     if corners is None or ids is None or len(ids) < MIN_CORNERS:
         return None
     ids_flat = ids.reshape(-1)
+    grid = board.getChessboardCorners()[ids_flat][:, :2]
+    if len(np.unique(grid[:, 0])) < 2 or len(np.unique(grid[:, 1])) < 2:
+        return None  # 한 줄로만 보이면 판의 기울기를 정할 수 없다
     # 창 반지름을 인접 코너 간격의 ~10%(2~5px)로 제한해 옆 ArUco 마커 테두리에 끌리지 않게 정밀화
     raw_pts = corners.reshape(-1, 2).astype(np.float64)
     dists = np.linalg.norm(raw_pts[:, None, :] - raw_pts[None, :, :], axis=2)
@@ -299,14 +305,16 @@ def coverage_guidance(
 
 
 def calibrate_lens(
-    images: list[np.ndarray], spec: BoardSpec, *, max_reproj_px: float = 1.0, max_zone_px: float = 2.0, min_frames: int = 8
+    images: list[np.ndarray], spec: BoardSpec, *, max_reproj_px: float = 1.0, max_zone_px: float = 2.0, min_frames: int = 8,
+    names: list[str] | None = None,
 ) -> dict[str, Any]:
-    """원본 영상 묶음에서 카메라 초점거리·주점·왜곡 계수를 구하고 품질을 판정한다."""
+    """원본 영상 묶음에서 카메라 초점거리·주점·왜곡 계수를 구하고 품질을 판정한다. names: 사진 이름 (오차가 큰 사진을 알릴 때 쓴다)"""
     if not images:
         return {"ok": False, "reasons": ["입력 영상이 없습니다."], "used_frames": 0}
     h0, w0 = _to_gray(images[0]).shape[:2]
     res = (w0, h0)
     detections: list[dict[str, Any]] = []
+    used_names: list[str] = []
     for idx, img in enumerate(images):
         gray = _to_gray(img)
         if (gray.shape[1], gray.shape[0]) != res:
@@ -314,6 +322,7 @@ def calibrate_lens(
         det = detect_board(gray, spec)
         if det is not None:
             detections.append(det)
+            used_names.append(names[idx] if names else f"{idx + 1}번")
 
     cov = coverage_guidance(detections, res, min_frames=min_frames)
     if not cov["ok"]:
@@ -327,10 +336,12 @@ def calibrate_lens(
     dist5 = dist.reshape(-1)[:5].astype(float)
     zone_sq: list[list[float]] = [[] for _ in range(9)]
     all_sq: list[float] = []
-    for d, rv, tv in zip(detections, rvecs, tvecs):
+    frame_rms: dict[str, float] = {}
+    for name, d, rv, tv in zip(used_names, detections, rvecs, tvecs):
         proj = cv2.projectPoints(d["obj_pts"], rv, tv, k, dist5)[0].reshape(-1, 2)
         err2 = np.sum((proj - d["img_pts"]) ** 2, axis=1)
         all_sq.extend(err2.tolist())
+        frame_rms[name] = round(float(math.sqrt(np.mean(err2))), 4)
         zx = np.clip((d["img_pts"][:, 0] / w0 * 3.0).astype(int), 0, 2)
         zy = np.clip((d["img_pts"][:, 1] / h0 * 3.0).astype(int), 0, 2)
         for zi, e2 in zip(zy * 3 + zx, err2):
@@ -354,7 +365,7 @@ def calibrate_lens(
 
     intr = {"fx": round(fx, 4), "fy": round(fy, 4), "cx": round(cx, 4), "cy": round(cy, 4), "dist": [round(float(v), 6) for v in dist5]}
     return {"ok": not reasons, "reasons": reasons, "resolution": [w0, h0], "intrinsics": intr,
-            "rms_px": round(rms_px, 4), "zone_rms_px": zone_rms, "used_frames": len(detections), "coverage": cov}
+            "rms_px": round(rms_px, 4), "zone_rms_px": zone_rms, "frame_rms_px": frame_rms, "used_frames": len(detections), "coverage": cov}
 
 
 # ---- 고정 카메라 외부 위치 보정 + 상부 RGB-D 깊이 점검 (요구 3, 4) ----
@@ -406,9 +417,14 @@ def calibrate_fixed_pose(
     spec: BoardSpec,
     intrinsics: dict[str, Any],
     *,
-    max_check_mm: float = 5.0,
+    max_check_mm: float = 4.0,
 ) -> dict[str, Any]:
-    """고정 카메라의 셀 좌표(mm) 위치를 적합하고 별도 검증 위치에서 오차(mm)를 확인한다."""
+    """고정 카메라의 셀 좌표(mm) 위치를 구하고 별도 검증 위치에서 오차(mm)를 확인한다.
+
+    판 한 장이 보인 모양은 정확하지만 판을 놓은 자리는 자로 재어 1mm쯤 틀린다. 모든 자리의 화소 오차를 한꺼번에 줄이면
+    그 1mm를 카메라 기울기로 맞추려다 작업 영역에서 5~10mm까지 틀어진다. 그래서 자리마다 카메라 방향을 따로 구해 평균 내고,
+    위치는 그 방향에서 판 가운데들이 평균으로 맞는 곳에 둔다 (같은 조건에서 2~4mm).
+    """
     if not fit_samples:
         raise ValueError("위치 계산용 촬영 자료(--fit)가 하나 이상 필요합니다.")
     if not check_samples:
@@ -417,58 +433,52 @@ def calibrate_fixed_pose(
         raise ValueError("검증 위치(--check)는 적합 위치(--fit)와 다른 자리여야 합니다.")
 
     k, dist = _k_dist_from_dict(intrinsics)
-    fit_cell, fit_img = [], []
-    init: tuple[int, np.ndarray, np.ndarray, float] | None = None
-    for idx, (img, place) in enumerate(fit_samples):
+
+    def solve_board(tag: str, idx: int, img: np.ndarray) -> tuple[dict[str, Any], np.ndarray, np.ndarray]:
         det = detect_board(img, spec)
         if det is None:
-            raise ValueError(f"적합 {idx + 1}번 영상에서 ChArUco 판을 찾지 못했습니다.")
-        r_b2w, t_b2w = board_to_cell_transform(spec, place)
-        fit_cell.append(det["obj_pts"] @ r_b2w.T + t_b2w)
-        fit_img.append(det["img_pts"])
-        rv_b, tv_b = _solve_board_pnp(det["obj_pts"], det["img_pts"], k, dist)
-        r_w2c = cv2.Rodrigues(rv_b)[0] @ r_b2w.T
-        t_w2c = tv_b.reshape(3) - r_w2c @ t_b2w
-        if init is None or len(det["ids"]) > init[0]:
-            init = (len(det["ids"]), r_w2c, t_w2c, float(np.linalg.norm(tv_b)))
+            raise ValueError(f"{tag} {idx + 1}번 영상에서 ChArUco 판을 찾지 못했습니다.")
+        rv, tv = _solve_board_pnp(det["obj_pts"], det["img_pts"], k, dist)
+        return det, cv2.Rodrigues(rv)[0], tv.reshape(3)
 
-    assert init is not None
-    all_cell, all_img = np.vstack(fit_cell), np.vstack(fit_img)
-    ok, rvec, tvec = cv2.solvePnP(all_cell, all_img, k, dist, cv2.Rodrigues(init[1])[0], init[2].reshape(3, 1), useExtrinsicGuess=True)
-    if not ok:
-        raise ValueError("셀 좌표 기준 카메라 위치 최적화에 실패했습니다.")
-    rvec, tvec = cv2.solvePnPRefineLM(all_cell, all_img, k, dist, rvec, tvec)
-    r_c2w = cv2.Rodrigues(rvec)[0].T
-    eye = (-r_c2w @ tvec.reshape(3)).reshape(3)
-    fit_proj = cv2.projectPoints(all_cell, rvec, tvec, k, dist)[0].reshape(-1, 2)
-    fit_reproj_px = float(np.sqrt(np.mean(np.sum((fit_proj - all_img) ** 2, axis=1))))
+    fits = [solve_board("적합", i, img) for i, (img, _) in enumerate(fit_samples)]
+    centers_cam = [r_b2c @ spec.center_board_mm + t_b2c for _, r_b2c, t_b2c in fits]
+    per_board = [_make_T(board_to_cell_transform(spec, place)[0] @ r_b2c.T, np.zeros(3)) for (_, place), (_, r_b2c, _) in zip(fit_samples, fits)]
+    r_c2w = _average_se3(per_board)[:3, :3]
+    eye = np.mean([np.asarray(place.center_mm, float) - r_c2w @ c for (_, place), c in zip(fit_samples, centers_cam)], axis=0)
+    rvec, tvec = cv2.Rodrigues(r_c2w.T)[0], (-r_c2w.T @ eye).reshape(3, 1)
+    look_dist = float(np.mean([np.linalg.norm(c) for c in centers_cam]))
 
-    check_reports: list[dict[str, Any]] = []
-    for idx, (img, place) in enumerate(check_samples):
-        det = detect_board(img, spec)
-        if det is None:
-            raise ValueError(f"검증 {idx + 1}번 영상에서 ChArUco 판을 찾지 못했습니다.")
+    def report(tag: str, idx: int, img: np.ndarray, place: BoardPlacement) -> dict[str, Any]:
+        """판을 놓은 자리(자로 잰 값)와 이 카메라 위치로 되짚은 판 자리의 차이."""
+        det, r_b2c, t_b2c = solve_board(tag, idx, img)
         r_b2w, t_b2w = board_to_cell_transform(spec, place)
         pts_true = det["obj_pts"] @ r_b2w.T + t_b2w
         proj = cv2.projectPoints(pts_true, rvec, tvec, k, dist)[0].reshape(-1, 2)
         reproj_px = float(np.sqrt(np.mean(np.sum((proj - det["img_pts"]) ** 2, axis=1))))
-        rv_c, tv_c = _solve_board_pnp(det["obj_pts"], det["img_pts"], k, dist)
-        r_b2c = cv2.Rodrigues(rv_c)[0]
-        pts_est = (det["obj_pts"] @ r_b2c.T + tv_c.reshape(3)) @ r_c2w.T + eye
+        pts_est = (det["obj_pts"] @ r_b2c.T + t_b2c) @ r_c2w.T + eye
         errs = np.linalg.norm(pts_est - pts_true, axis=1)
-        center_est = r_c2w @ (r_b2c @ spec.center_board_mm + tv_c.reshape(3)) + eye
-        center_err = float(np.linalg.norm(center_est - np.asarray(place.center_mm, float)))
-        check_reports.append({
+        center_est = r_c2w @ (r_b2c @ spec.center_board_mm + t_b2c) + eye
+        diff = center_est - np.asarray(place.center_mm, float)
+        return {
             "center_mm": list(place.center_mm), "reproj_px": round(reproj_px, 4),
-            "center_err_mm": round(center_err, 3), "corner_rms_mm": round(float(np.sqrt(np.mean(errs ** 2))), 3),
-            "corner_max_mm": round(float(errs.max()), 3),
-        })
+            "center_err_mm": round(float(np.linalg.norm(diff)), 3), "center_diff_mm": [round(float(v), 2) for v in diff],
+            "corner_rms_mm": round(float(np.sqrt(np.mean(errs ** 2))), 3), "corner_max_mm": round(float(errs.max()), 3),
+        }
 
+    fit_reports = [report("적합", i, img, place) for i, (img, place) in enumerate(fit_samples)]
+    check_reports = [report("검증", i, img, place) for i, (img, place) in enumerate(check_samples)]
+    fit_max_mm = max(r["center_err_mm"] for r in fit_reports)
     check_max_mm = max(r["center_err_mm"] for r in check_reports)
-    reasons = [f"별도 검증 위치 오차({check_max_mm:.2f}mm)가 기준({max_check_mm:.2f}mm)보다 큽니다."] if check_max_mm > max_check_mm else []
+    reasons = []
+    if fit_max_mm > max_check_mm:
+        reasons.append(f"적합 위치끼리 서로 맞지 않습니다 ({fit_max_mm:.2f}mm, 기준 {max_check_mm:.2f}mm). 적은 x, y, z, yaw와 실제로 놓은 자리를 다시 확인하세요.")
+    if check_max_mm > max_check_mm:
+        reasons.append(f"별도 검증 위치 오차({check_max_mm:.2f}mm)가 기준({max_check_mm:.2f}mm)보다 큽니다.")
     return {
-        "ok": not reasons, "reasons": reasons, "pose": pose_from_rt(r_c2w, eye, target_dist_mm=init[3]),
-        "R_c2w": r_c2w.tolist(), "fit_reproj_px": round(fit_reproj_px, 4),
+        "ok": not reasons, "reasons": reasons, "pose": pose_from_rt(r_c2w, eye, target_dist_mm=look_dist),
+        "R_c2w": r_c2w.tolist(),
+        "fit_reports": fit_reports, "fit_max_mm": round(fit_max_mm, 3),
         "check_reports": check_reports, "check_max_mm": round(check_max_mm, 3),
     }
 
@@ -553,48 +563,42 @@ def _average_se3(mats: list[np.ndarray]) -> np.ndarray:
     return _make_T(u @ np.diag([1.0, 1.0, np.linalg.det(u @ vt)]) @ vt, np.mean([m[:3, 3] for m in mats], axis=0))
 
 
-def _refine_hand_eye_lm(
-    x0: np.ndarray, z0: np.ndarray, t_b2g: list[np.ndarray], obj_list: list[np.ndarray],
-    img_list: list[np.ndarray], k: np.ndarray, dist: np.ndarray, max_iter: int = 20,
-) -> tuple[np.ndarray, np.ndarray]:
-    """재투영 오차 최소화(LM, numpy 전용)로 X(T_gripper_from_cam)와 Z(T_base_from_board)를 정밀화한다."""
-    params = np.concatenate([cv2.Rodrigues(x0[:3, :3])[0].ravel(), x0[:3, 3], cv2.Rodrigues(z0[:3, :3])[0].ravel(), z0[:3, 3]])
-    t_g2b = [_inv_T(m) for m in t_b2g]
+def _solve_hand_eye(t_b2g: list[np.ndarray], t_c2b: list[np.ndarray]) -> tuple[np.ndarray, np.ndarray] | None:
+    """팔 자세와 카메라가 본 판 자세에서 (T_gripper_from_cam, T_base_from_board)를 구한다. 세 방법 가운데 판 자리가 가장 잘 모이는 해를 쓴다."""
+    args = [m[:3, :3] for m in t_b2g], [m[:3, 3:4] for m in t_b2g], [m[:3, :3] for m in t_c2b], [m[:3, 3:4] for m in t_c2b]
+    best, best_score = None, float("inf")
+    for method in (cv2.CALIB_HAND_EYE_PARK, cv2.CALIB_HAND_EYE_DANIILIDIS, cv2.CALIB_HAND_EYE_TSAI):
+        try:
+            rot, t = cv2.calibrateHandEye(*args, method=method)
+        except cv2.error:
+            continue
+        if rot is None or not (np.isfinite(rot).all() and np.isfinite(t).all()):
+            continue
+        x = _make_T(rot, t)
+        zs = [g @ x @ c for g, c in zip(t_b2g, t_c2b)]
+        z = _average_se3(zs)
+        score = float(np.mean([np.linalg.norm(m[:3, 3] - z[:3, 3]) for m in zs]))
+        if score < best_score:
+            best, best_score = (x, z), score
+    return best
 
-    def residuals(p: np.ndarray) -> np.ndarray:
-        x_inv = _inv_T(_make_T(cv2.Rodrigues(p[0:3])[0], p[3:6]))
-        z_mat = _make_T(cv2.Rodrigues(p[6:9])[0], p[9:12])
-        errs = []
-        for g2b, obj, obs in zip(t_g2b, obj_list, img_list):
-            t_cb = x_inv @ g2b @ z_mat
-            proj = cv2.projectPoints(obj, cv2.Rodrigues(t_cb[:3, :3])[0], t_cb[:3, 3].reshape(3, 1), k, dist)[0]
-            errs.append((proj.reshape(-1, 2) - obs).ravel())
-        return np.concatenate(errs)
 
-    r0, lam = residuals(params), 1e-3
-    cost = float(r0 @ r0)
-    eps = np.array([1e-5, 1e-5, 1e-5, 1e-3, 1e-3, 1e-3] * 2)
-    for _ in range(max_iter):
-        jac = np.column_stack([(residuals(params + np.eye(12)[j] * eps[j]) - r0) / eps[j] for j in range(12)])
-        jtj = jac.T @ jac
-        step = -np.linalg.solve(jtj + lam * np.diag(np.maximum(np.diag(jtj), 1e-8)), jac.T @ r0)
-        rc = residuals(params + step)
-        if float(rc @ rc) < cost:
-            params, r0, cost, lam = params + step, rc, float(rc @ rc), max(lam * 0.3, 1e-7)
-            if float(np.linalg.norm(step)) < 1e-7:
-                break
-        else:
-            lam = min(lam * 5.0, 1e6)
-    return _make_T(cv2.Rodrigues(params[0:3])[0], params[3:6]), _make_T(cv2.Rodrigues(params[6:9])[0], params[9:12])
+def _rot_deg(a: np.ndarray, b: np.ndarray) -> float:
+    return math.degrees(math.acos(float(np.clip((np.trace(a[:3, :3].T @ b[:3, :3]) - 1.0) / 2.0, -1.0, 1.0))))
 
 
 def calibrate_wrist_hand_eye(
     samples: list[WristSample], spec: BoardSpec, intrinsics: dict[str, Any], *,
-    mount: str = "arm2", min_samples: int = 6, max_reproj_px: float = 1.5,
+    mount: str = "arm2", min_samples: int = 10, max_scatter_mm: float = 8.0, max_sigma_mm: float = 3.0, max_sigma_deg: float = 1.0,
 ) -> dict[str, Any]:
-    """팔 자세(gripper_link)와 고정 보드 사진 짝에서 그리퍼 기준 손목 카메라 위치를 구한다."""
+    """팔 자세(gripper_link)와 고정 보드 사진 짝에서 그리퍼 기준 손목 카메라 위치를 구한다.
+
+    이 팔은 관절 유격 때문에 자세 자체가 몇 mm 틀린다. 화소 오차를 최소로 하는 정밀화는 그 오차를 카메라 위치에 밀어 넣어
+    답을 더 나쁘게 만들어(0.5도 흔들림에서 1.3mm -> 7.1mm) 쓰지 않는다. 합격 여부는 두 값으로 가른다.
+    scatter: 자세마다 되짚은 판 자리가 흩어진 정도. sigma: 사진을 하나씩 빼 보며 잰 답의 흔들림.
+    """
     k, dist = _k_dist_from_dict(intrinsics)
-    r_g2b, t_g2b, r_b2c, t_b2c, t_b2g, t_c2b, obj_l, img_l = [], [], [], [], [], [], [], []
+    t_b2g, t_c2b = [], []
     for s in samples:
         if s.image is None:
             raise ValueError("WristSample.image가 비어 있습니다.")
@@ -602,58 +606,39 @@ def calibrate_wrist_hand_eye(
         if det is None:
             continue
         rv, tv = _solve_board_pnp(det["obj_pts"], det["img_pts"], k, dist)
-        rot_bc = cv2.Rodrigues(rv)[0]
-        pose = np.asarray(s.gripper_pose, dtype=np.float64)
-        r_g2b.append(pose[:3, :3])
-        t_g2b.append(pose[:3, 3].reshape(3, 1))
-        r_b2c.append(rot_bc)
-        t_b2c.append(tv.reshape(3, 1))
-        t_b2g.append(pose)
-        t_c2b.append(_make_T(rot_bc, tv))
-        obj_l.append(det["obj_pts"])
-        img_l.append(det["img_pts"])
+        t_b2g.append(np.asarray(s.gripper_pose, dtype=np.float64))
+        t_c2b.append(_make_T(cv2.Rodrigues(rv)[0], tv))
 
-    if len(t_b2g) < min_samples:
-        return {"ok": False, "reasons": [f"유효한 손목 자세-사진 짝이 부족합니다 ({len(t_b2g)}/{min_samples}개)."], "used_samples": len(t_b2g)}
-    sv = np.linalg.svd(np.array([cv2.Rodrigues(r_g2b[0].T @ r)[0].ravel() for r in r_g2b[1:]]), compute_uv=False)
+    n = len(t_b2g)
+    if n < min_samples:
+        return {"ok": False, "reasons": [f"유효한 손목 자세-사진 짝이 부족합니다 ({n}/{min_samples}개)."], "used_samples": n}
+    sv = np.linalg.svd(np.array([cv2.Rodrigues(t_b2g[0][:3, :3].T @ m[:3, :3])[0].ravel() for m in t_b2g[1:]]), compute_uv=False)
     if len(sv) < 2 or sv[0] < math.radians(10.0) or sv[1] < math.radians(5.0):
-        return {"ok": False, "reasons": ["팔 자세의 회전 방향이 부족합니다. 손목을 서로 다른 두 축 이상으로 돌려 찍어 주세요."], "used_samples": len(t_b2g)}
+        return {"ok": False, "reasons": ["팔 자세의 회전 방향이 부족합니다. 손목을 서로 다른 두 축 이상으로 돌려 찍어 주세요."], "used_samples": n}
+    full = _solve_hand_eye(t_b2g, t_c2b)
+    parts = [_solve_hand_eye(t_b2g[:i] + t_b2g[i + 1 :], t_c2b[:i] + t_c2b[i + 1 :]) for i in range(n)]
+    if full is None or any(p is None for p in parts):
+        return {"ok": False, "reasons": ["손목 카메라 위치 계산에 실패했습니다. 자세를 더 다양하게 해서 다시 찍어 주세요."], "used_samples": n}
 
-    best_x = best_z = None
-    best_score = float("inf")
-    for method in (cv2.CALIB_HAND_EYE_PARK, cv2.CALIB_HAND_EYE_DANIILIDIS, cv2.CALIB_HAND_EYE_TSAI):
-        try:
-            rx_m, tx_m = cv2.calibrateHandEye(r_g2b, t_g2b, r_b2c, t_b2c, method=method)
-            xc = _make_T(rx_m, tx_m)
-            zs = [g @ xc @ c for g, c in zip(t_b2g, t_c2b)]
-            za = _average_se3(zs)
-            sc = float(np.mean([np.linalg.norm(z[:3, 3] - za[:3, 3]) for z in zs]))
-            if math.isfinite(sc) and sc < best_score:
-                best_score, best_x, best_z = sc, xc, za
-        except cv2.error:
-            continue
-    if best_x is None or best_z is None:
-        return {"ok": False, "reasons": ["Hand-Eye 초기해 계산에 실패했습니다."], "used_samples": len(t_b2g)}
-
-    x_opt, z_opt = _refine_hand_eye_lm(best_x, best_z, t_b2g, obj_l, img_l, k, dist)
-    x_inv = _inv_T(x_opt)
-    sq_errs, pos_devs, ang_devs = [], [], []
-    for g, c_mat, obj, obs in zip(t_b2g, t_c2b, obj_l, img_l):
-        t_cb = x_inv @ _inv_T(g) @ z_opt
-        proj = cv2.projectPoints(obj, cv2.Rodrigues(t_cb[:3, :3])[0], t_cb[:3, 3].reshape(3, 1), k, dist)[0].reshape(-1, 2)
-        sq_errs.extend(np.sum((proj - obs) ** 2, axis=1).tolist())
-        zi = g @ x_opt @ c_mat
-        pos_devs.append(float(np.linalg.norm(zi[:3, 3] - z_opt[:3, 3])))
-        ang_devs.append(math.degrees(math.acos(float(np.clip((np.trace(zi[:3, :3].T @ z_opt[:3, :3]) - 1.0) / 2.0, -1.0, 1.0)))))
-
-    reproj_rms = float(math.sqrt(np.mean(sq_errs)))
-    reasons = [f"손목 재투영 오차({reproj_rms:.3f}px)가 기준({max_reproj_px:.2f}px)보다 큽니다."] if reproj_rms > max_reproj_px else []
-    pose = pose_from_rt(x_opt[:3, :3], x_opt[:3, 3], target_dist_mm=150.0)
+    x, z = full
+    zs = [g @ x @ c for g, c in zip(t_b2g, t_c2b)]
+    scatter_mm = float(math.sqrt(np.mean([np.sum((m[:3, 3] - z[:3, 3]) ** 2) for m in zs])))
+    scatter_deg = float(math.sqrt(np.mean([_rot_deg(m, z) ** 2 for m in zs])))
+    jack = (n - 1) / n  # 하나씩 뺀 해들의 흩어짐에서 답의 표준오차를 구한다
+    mid = np.mean([p[0][:3, 3] for p in parts], axis=0)
+    sigma_mm = float(math.sqrt(jack * sum(np.sum((p[0][:3, 3] - mid) ** 2) for p in parts)))
+    sigma_deg = float(math.sqrt(jack * sum(_rot_deg(p[0], x) ** 2 for p in parts)))
+    reasons = []
+    if scatter_mm > max_scatter_mm:
+        reasons.append(f"자세마다 되짚은 판 자리가 {scatter_mm:.1f}mm씩 흩어집니다 (기준 {max_scatter_mm:.1f}mm). 판이 움직였거나 팔 영점·자세 기록이 틀렸는지 확인하세요.")
+    if sigma_mm > max_sigma_mm or sigma_deg > max_sigma_deg:
+        reasons.append(f"답이 사진에 따라 흔들립니다 (±{sigma_mm:.1f}mm, ±{sigma_deg:.2f}도; 기준 {max_sigma_mm:.1f}mm, {max_sigma_deg:.1f}도). 손목을 더 다양하게 돌려 가며 사진을 더 찍어 주세요.")
+    pose = pose_from_rt(x[:3, :3], x[:3, 3], target_dist_mm=150.0)
     return {
         "ok": not reasons, "reasons": reasons, "mount": mount, "frame": "gripper_link",
-        "pose": pose, "workcell_entry": {"mount": mount, **pose}, "T_gripper_from_cam": x_opt.tolist(),
-        "reproj_rms_px": round(reproj_rms, 4), "board_consistency_mm": round(float(np.max(pos_devs)), 3),
-        "board_consistency_deg": round(float(np.max(ang_devs)), 3), "used_samples": len(t_b2g),
+        "pose": pose, "workcell_entry": {"mount": mount, **pose}, "T_gripper_from_cam": x.tolist(),
+        "scatter_mm": round(scatter_mm, 3), "scatter_deg": round(scatter_deg, 3),
+        "sigma_mm": round(sigma_mm, 3), "sigma_deg": round(sigma_deg, 3), "used_samples": n,
     }
 
 
@@ -769,7 +754,9 @@ def update_camera_yaml(path: str | Path, cam_name: str, updates: dict[str, Any],
         if other != cam_name and after["cameras"].get(other) != oval:
             raise CameraConfigError(f"다른 카메라({other}) 설정이 의도치 않게 변경되어 쓰기를 중단했습니다.")
     if not dry_run:
-        cfg_path.write_text(new_text, encoding="utf-8")
+        tmp = cfg_path.with_name(cfg_path.name + ".tmp")
+        tmp.write_text(new_text, encoding="utf-8")
+        os.replace(tmp, cfg_path)  # 쓰다가 끊겨도 옛 파일이 그대로 남는다
     return {"previous": previous, "updated": updates, "written": not dry_run}
 
 
@@ -787,7 +774,11 @@ def parse_placement_arg(text: str) -> tuple[str, BoardPlacement]:
     facing = parts[4].lower() if len(parts) == 5 else "up"
     if facing not in ("up", "down"):
         raise argparse.ArgumentTypeError("방향은 up 또는 down이어야 합니다.")
-    return src, BoardPlacement((float(parts[0]), float(parts[1]), float(parts[2])), float(parts[3]) if len(parts) >= 4 else 0.0, facing)
+    try:
+        x, y, z, yaw = (float(v) for v in (parts[:4] if len(parts) >= 4 else [*parts, "0"]))
+    except ValueError:
+        raise argparse.ArgumentTypeError(f"좌표가 숫자가 아닙니다: {rest}") from None
+    return src, BoardPlacement((x, y, z), yaw, facing)
 
 
 def _load_image(path: str | Path) -> np.ndarray:
@@ -805,10 +796,24 @@ def _save_with_preview(cfg_path: str | Path, cam_name: str, updates: dict[str, A
         print(f"저장 완료: {cfg_path}")
 
 
-def _capture_lens_live(manager: CameraManager, cam_name: str, spec: BoardSpec, count: int, prompt_fn=input) -> list[np.ndarray]:
-    images, detections = [], []
-    print(f"[{cam_name}] 원본 영상으로 {count}장 수집을 시작합니다. Enter로 촬영, q로 종료합니다.")
-    while len(images) < count:
+def _photo_dir(args: argparse.Namespace) -> Path:
+    """찍은 원본을 두는 폴더. 계산이 거절돼도 다시 찍지 않고 --images나 파일 이름으로 이어서 쓴다."""
+    out = Path(args.photos) if args.photos else Path("out/calib") / f"{args.camera}_{args.command}_{time.strftime('%Y%m%d-%H%M%S')}"
+    out.mkdir(parents=True, exist_ok=True)
+    return out
+
+
+def _check_resolution(cam_name: str, cam_cfg: dict[str, Any], image: np.ndarray, label: str) -> None:
+    want, got = tuple(int(v) for v in cam_cfg.get("resolution") or ()), (int(image.shape[1]), int(image.shape[0]))
+    if want != got:
+        raise ValueError(f"[{cam_name}] 렌즈 보정값은 {want} 해상도 기준인데 {label} 사진은 {got}입니다. 같은 해상도로 찍거나 lens를 다시 하세요.")
+
+
+def _capture_lens_live(manager: CameraManager, cam_name: str, spec: BoardSpec, count: int, out_dir: Path, prompt_fn=input) -> tuple[list[np.ndarray], list[str]]:
+    """장수와 구역·기울기 조건을 모두 채울 때까지 찍는다. q를 누르면 그때까지 찍은 것으로 계산한다."""
+    images, names, detections, ready = [], [], [], False
+    print(f"[{cam_name}] 원본 영상을 {count}장 이상 찍습니다. Enter로 촬영, q로 종료합니다. 사진은 {out_dir}에 남습니다.")
+    while len(images) < count or not ready:
         if prompt_fn(f"  촬영 ({len(images)}/{count}) [Enter=찍기, q=종료]: ").strip().lower() == "q":
             break
         rgb = manager.shoot(cam_name, depth=False, rectify=False)["rgb"]
@@ -817,10 +822,28 @@ def _capture_lens_live(manager: CameraManager, cam_name: str, spec: BoardSpec, c
             print("    판이 보이지 않거나 코너가 6개 미만입니다. 다시 찍어 주세요.")
             continue
         images.append(rgb)
+        names.append(f"{len(images):02d}.png")
+        Image.fromarray(rgb).save(out_dir / names[-1])
         detections.append(det)
         cov = coverage_guidance(detections, det["res"])
+        ready = cov["ok"]
         print(f"    검출 성공: 코너 {len(det['ids'])}개, 기울기 {det['tilt_deg']:.1f}도 | {cov['summary_ko']}")
-    return images
+        if len(images) >= count and not ready:
+            print("    장수는 채웠지만 조건이 남았습니다. 위에 적힌 부족한 곳만 더 찍어 주세요.")
+    return images, names
+
+
+def _capture_pose_live(manager: CameraManager, cam_name: str, spec: BoardSpec, tag: str, place: BoardPlacement, path: Path, depth: bool, prompt_fn=input) -> dict[str, Any]:
+    """판이 보일 때까지 같은 자리를 다시 찍는다."""
+    while True:
+        answer = prompt_fn(f"  [{tag}] 판을 {place.center_mm}mm (yaw={place.yaw_deg}도, {place.facing})에 놓고 Enter (q=그만): ")
+        if answer.strip().lower() == "q":
+            raise ValueError("촬영을 그만두었습니다. 설정은 바꾸지 않았습니다.")
+        shot = manager.shoot(cam_name, depth=depth, rectify=False)
+        if detect_board(shot["rgb"], spec) is not None:
+            Image.fromarray(shot["rgb"]).save(path)
+            return shot
+        print("    판이 보이지 않습니다. 가려진 곳이나 초점을 확인하고 같은 자리에서 다시 찍어 주세요.")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -837,6 +860,9 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--measured-square-mm", type=float, default=None, help="자로 잰 한 칸 실제 크기(mm)")
         p.add_argument("--dry-run", action="store_true", help="YAML에 저장하지 않고 결과만 확인")
 
+    def add_photos(p: argparse.ArgumentParser) -> None:
+        p.add_argument("--photos", default=None, help="직접 찍은 원본을 남길 폴더 (비우면 out/calib/ 아래에 새로 만듦)")
+
     pl = sub.add_parser("lens", help="단일 카메라 렌즈 초점거리·왜곡 보정")
     pl.add_argument("camera")
     pl.add_argument("--config", required=True)
@@ -845,6 +871,7 @@ def build_parser() -> argparse.ArgumentParser:
     pl.add_argument("--count", type=int, default=18)
     pl.add_argument("--max-reproj-px", type=float, default=1.0)
     add_common(pl)
+    add_photos(pl)
 
     pp = sub.add_parser("pose", help="고정 카메라의 셀 좌표(mm) 위치 보정 및 별도 검증")
     pp.add_argument("camera")
@@ -853,8 +880,9 @@ def build_parser() -> argparse.ArgumentParser:
     pp.add_argument("--fit", action="append", required=True, help="이미지(또는 live)@x,y,z[,yaw[,up|down]]")
     pp.add_argument("--check", action="append", required=True, help="별도 검증: 이미지(또는 live)@x,y,z[,yaw[,up|down]]")
     pp.add_argument("--depth", action="store_true", help="상부 RGB-D 깊이 치우침·흔들림 보고")
-    pp.add_argument("--max-check-mm", type=float, default=5.0)
+    pp.add_argument("--max-check-mm", type=float, default=4.0, help="적합·검증 자리에서 허용할 판 중심 오차 (mm)")
     add_common(pp)
+    add_photos(pp)
 
     pw = sub.add_parser("wrist", help="손목 카메라 Hand-Eye 변환 계산 (JSON 자료 입력)")
     pw.add_argument("camera")
@@ -864,87 +892,151 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _run_lens(args: argparse.Namespace, backends: dict[str, Any] | None, prompt_fn) -> int:
+    cam_cfg = _camera_entry(args)
+    spec = effective_board(args.board, measured_bar_mm=args.measured_bar_mm, measured_square_mm=args.measured_square_mm)
+    if args.images:
+        folder = Path(args.images)
+        paths = sorted(p for p in folder.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".bmp")) if folder.is_dir() else []
+        if not paths:
+            raise ValueError(f"사진 폴더가 없거나 비어 있습니다: {folder}")
+        images, names = [_load_image(p) for p in paths], [p.name for p in paths]
+    else:
+        folder = _photo_dir(args)
+        with CameraManager(args.config, backends=backends) as mgr:
+            images, names = _capture_lens_live(mgr, args.camera, spec, args.count, folder, prompt_fn=prompt_fn)
+    res = calibrate_lens(images, spec, max_reproj_px=args.max_reproj_px, names=names)
+    worst = sorted((res.get("frame_rms_px") or {}).items(), key=lambda kv: -kv[1])[:3]
+    if not res["ok"]:
+        _reject(args.camera, "렌즈", res["reasons"])
+        if worst:
+            print("  오차가 큰 사진: " + ", ".join(f"{n}({v:.2f}px)" for n, v in worst), file=sys.stderr)
+        if images:
+            print(f"  찍은 사진은 {folder}에 있습니다. 나쁜 사진을 지우거나 더 넣은 뒤 --images {shlex.quote(str(folder))}로 다시 계산할 수 있습니다.", file=sys.stderr)
+        return 1
+    print(f"[{args.camera}] 렌즈 보정 완료: {res['used_frames']}장, 재투영 오차 {res['rms_px']:.4f}px")
+    print("  구역별 오차(px): " + ", ".join(f"{k}={v}" for k, v in res["zone_rms_px"].items() if v is not None))
+    print("  오차가 큰 사진: " + ", ".join(f"{n}({v:.2f}px)" for n, v in worst))
+    if cam_cfg.get("resolution") and list(cam_cfg["resolution"]) != res["resolution"]:
+        print(f"  주의: 설정의 해상도 {list(cam_cfg['resolution'])}를 사진 해상도 {res['resolution']}로 바꿉니다. 앞으로 이 해상도로 찍습니다.")
+    if (cam_cfg.get("pose") or {}).get("eye"):
+        print(f"  주의: 지금 적힌 {args.camera}의 위치(pose)는 옛 렌즈 값으로 잰 것입니다. 위치 보정을 다시 하세요.")
+    _save_with_preview(args.config, args.camera, {"resolution": res["resolution"], "intrinsics": res["intrinsics"]}, args.dry_run)
+    return 0
+
+
+def _run_pose(args: argparse.Namespace, backends: dict[str, Any] | None, prompt_fn) -> int:
+    cam_cfg = _camera_entry(args, need_lens=True)
+    _require_measured_print(args)
+    spec = effective_board(args.board, measured_bar_mm=args.measured_bar_mm, measured_square_mm=args.measured_square_mm)
+    parsed = [("적합", "fit", *parse_placement_arg(t)) for t in args.fit] + [("검증", "check", *parse_placement_arg(t)) for t in args.check]
+    if len(args.fit) < 3:
+        print(f"  주의: 적합 자리가 {len(args.fit)}곳입니다. 자로 놓은 오차를 평균 내려면 3곳 이상을 권합니다.")
+    live = any(src == "live" for _, _, src, _ in parsed)
+    folder = _photo_dir(args) if live else None
+    use_depth = args.depth or str(cam_cfg.get("kind", "")).lower() == "astra"
+    samples: dict[str, list[tuple[np.ndarray, BoardPlacement]]] = {"fit": [], "check": []}
+    depth_lines, rerun = [], []
+
+    def add(kind: str, src: str, place: BoardPlacement, rgb: np.ndarray) -> None:
+        _check_resolution(args.camera, cam_cfg, rgb, src)
+        samples[kind].append((rgb, place))
+        x, y, z = place.center_mm
+        rerun.append(f"--{kind} {shlex.quote(f'{src}@{x:g},{y:g},{z:g},{place.yaw_deg:g},{place.facing}')}")
+
+    with CameraManager(args.config, backends=backends) as mgr:
+        for tag, kind, src, place in parsed:
+            if src != "live":
+                add(kind, src, place, _load_image(src))
+                continue
+            path = folder / f"{kind}{len(samples[kind]) + 1}.png"
+            shot = _capture_pose_live(mgr, args.camera, spec, tag, place, path, use_depth, prompt_fn=prompt_fn)
+            add(kind, str(path), place, shot["rgb"])
+            if shot.get("depth") is not None:
+                try:
+                    dr = check_rgbd_depth(shot["rgb"], shot["depth"], spec, cam_cfg["intrinsics"])
+                except ValueError as exc:
+                    depth_lines.append(f"  [RGB-D 깊이 점검] {place.center_mm}mm: {exc}")
+                    continue
+                depth_lines.append(f"  [RGB-D 깊이 점검 - 수정 안 함] {place.center_mm}mm: 거리 {dr['rgb_mean_mm']:.0f}mm, 유효 {dr['valid_ratio'] * 100:.1f}%, "
+                                   f"치우침 평균 {dr['bias_mean_mm']:+.2f}mm (중앙값 {dr['bias_median_mm']:+.2f}mm), 흔들림(std) {dr['std_mm']:.2f}mm")
+
+    res = calibrate_fixed_pose(samples["fit"], samples["check"], spec, cam_cfg["intrinsics"], max_check_mm=args.max_check_mm)
+    print(f"[{args.camera}] 적합 최대 중심 오차: {res['fit_max_mm']:.3f}mm | 별도 검증 최대 중심 오차: {res['check_max_mm']:.3f}mm")
+    for tag, reports in (("적합", res["fit_reports"]), ("검증", res["check_reports"])):
+        for r in reports:
+            print(f"  {tag} {r['center_mm']}mm -> 중심 {r['center_err_mm']:.2f}mm (x, y, z 차이 {r['center_diff_mm']}), 코너 RMS {r['corner_rms_mm']:.2f}mm, 재투영 {r['reproj_px']:.2f}px")
+    for line in depth_lines:
+        print(line)
+    if live:
+        print(f"  찍은 사진: {folder}. 자리 값만 고쳐 다시 계산하려면 live 대신 이 사진을 씁니다: {' '.join(rerun)}")
+    if not res["ok"]:
+        _reject(args.camera, "위치", res["reasons"])
+        return 1
+    _save_with_preview(args.config, args.camera, {"pose": res["pose"]}, args.dry_run)
+    return 0
+
+
+def _run_wrist(args: argparse.Namespace) -> int:
+    cam_cfg = _camera_entry(args, need_lens=True)
+    _require_measured_print(args)
+    mount, board_name, samples = load_wrist_dataset(args.dataset)
+    spec = effective_board(board_name, measured_bar_mm=args.measured_bar_mm, measured_square_mm=args.measured_square_mm)
+    for s in samples:
+        _check_resolution(args.camera, cam_cfg, s.image, Path(s.image_path).name)
+    res = calibrate_wrist_hand_eye(samples, spec, cam_cfg["intrinsics"], mount=mount)
+    if "scatter_mm" in res:
+        print(f"[{args.camera}] 손목 카메라 위치 계산 ({res['used_samples']}개, {res['mount']}/{res['frame']}): "
+              f"판 자리 흩어짐 {res['scatter_mm']:.2f}mm / {res['scatter_deg']:.2f}도, 답의 흔들림 ±{res['sigma_mm']:.2f}mm / ±{res['sigma_deg']:.2f}도")
+    if not res["ok"]:
+        _reject(args.camera, "손목", res["reasons"])
+        return 1
+    _save_with_preview(args.config, args.camera, {"mount": res["mount"], "pose": res["pose"]}, args.dry_run)
+    return 0
+
+
+def _reject(camera: str, what: str, reasons: list[str]) -> None:
+    print(f"[{camera}] {what} 보정 거절 (저장하지 않음):", file=sys.stderr)
+    for r in reasons:
+        print(f"  - {r}", file=sys.stderr)
+
+
+def _require_measured_print(args: argparse.Namespace) -> None:
+    """인쇄 배율이 틀리면 모든 자리가 같은 비율로 틀어져 검증 자리에서도 드러나지 않는다. 그래서 잰 값을 반드시 받는다."""
+    if args.measured_bar_mm is None and args.measured_square_mm is None:
+        raise ValueError("인쇄한 100mm 막대를 자로 재서 --measured-bar-mm에 넣으세요. 정확히 100mm면 100을 적습니다.")
+
+
+def _camera_entry(args: argparse.Namespace, need_lens: bool = False) -> dict[str, Any]:
+    cams = load_camera_config(args.config)["cameras"]
+    if args.camera not in cams:
+        raise CameraConfigError(f"설정에 없는 카메라입니다: {args.camera} (있는 이름: {', '.join(cams)})")
+    entry = cams[args.camera] or {}
+    if need_lens and not has_complete_intrinsics(entry.get("intrinsics")):
+        raise CameraConfigError(f"[{args.camera}] 렌즈 보정값이 없습니다. 먼저 lens {args.camera}를 하세요.")
+    return entry
+
+
 def main(argv: list[str] | None = None, *, backends: dict[str, Any] | None = None, prompt_fn=input) -> int:
     args = build_parser().parse_args(argv)
-    if args.command == "board":
+    try:
+        if args.command == "lens":
+            return _run_lens(args, backends, prompt_fn)
+        if args.command == "pose":
+            return _run_pose(args, backends, prompt_fn)
+        if args.command == "wrist":
+            return _run_wrist(args)
         paths = save_board_files(["large", "small"] if args.size == "both" else [args.size], args.out, fmt=args.format, dpi=args.dpi)
         print(f"ChArUco A4 인쇄 판 {len(paths)}개 생성 완료:")
         for p in paths:
             print(f"  - {p}")
         return 0
-
-    if args.command == "lens":
-        spec = effective_board(args.board, measured_bar_mm=args.measured_bar_mm, measured_square_mm=args.measured_square_mm)
-        if args.images:
-            images = [_load_image(p) for p in sorted(Path(args.images).iterdir()) if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".bmp")]
-        else:
-            with CameraManager(args.config, backends=backends) as mgr:
-                images = _capture_lens_live(mgr, args.camera, spec, args.count, prompt_fn=prompt_fn)
-        res = calibrate_lens(images, spec, max_reproj_px=args.max_reproj_px)
-        if not res["ok"]:
-            print(f"[{args.camera}] 렌즈 보정 거절 (저장하지 않음):", file=sys.stderr)
-            for r in res["reasons"]:
-                print(f"  - {r}", file=sys.stderr)
-            return 1
-        print(f"[{args.camera}] 렌즈 보정 완료: {res['used_frames']}장, 재투영 오차 {res['rms_px']:.4f}px")
-        print("  구역별 오차(px): " + ", ".join(f"{k}={v}" for k, v in res["zone_rms_px"].items() if v is not None))
-        _save_with_preview(args.config, args.camera, {"resolution": res["resolution"], "intrinsics": res["intrinsics"]}, args.dry_run)
-        return 0
-
-    cfg = load_camera_config(args.config)
-    cam_cfg = cfg["cameras"].get(args.camera)
-    if cam_cfg is None:
-        raise CameraConfigError(f"설정에 없는 카메라입니다: {args.camera}")
-
-    if args.command == "pose":
-        spec = effective_board(args.board, measured_bar_mm=args.measured_bar_mm, measured_square_mm=args.measured_square_mm)
-        fit_p, chk_p = [parse_placement_arg(s) for s in args.fit], [parse_placement_arg(s) for s in args.check]
-        fit_s, chk_s, depth_pair = [], [], None
-        if any(src == "live" for src, _ in fit_p + chk_p):
-            with CameraManager(args.config, backends=backends) as mgr:
-                use_depth = args.depth or str(cam_cfg.get("kind", "")).lower() == "astra"
-                for tag, parsed, dst in (("적합", fit_p, fit_s), ("검증", chk_p, chk_s)):
-                    for src, pl in parsed:
-                        if src == "live":
-                            prompt_fn(f"  [{tag}] 판을 {pl.center_mm}mm (yaw={pl.yaw_deg}도, {pl.facing})에 놓고 Enter: ")
-                            shot = mgr.shoot(args.camera, depth=use_depth and depth_pair is None, rectify=False)
-                            dst.append((shot["rgb"], pl))
-                            if shot.get("depth") is not None and depth_pair is None:
-                                depth_pair = (shot["rgb"], shot["depth"])
-                        else:
-                            dst.append((_load_image(src), pl))
-        else:
-            fit_s = [(_load_image(s), p) for s, p in fit_p]
-            chk_s = [(_load_image(s), p) for s, p in chk_p]
-
-        res = calibrate_fixed_pose(fit_s, chk_s, spec, cam_cfg.get("intrinsics"), max_check_mm=args.max_check_mm)
-        print(f"[{args.camera}] 적합 재투영 오차: {res['fit_reproj_px']:.4f}px | 별도 검증 최대 중심 오차: {res['check_max_mm']:.3f}mm")
-        for cr in res["check_reports"]:
-            print(f"  검증 {cr['center_mm']}mm -> 중심 {cr['center_err_mm']:.3f}mm, 코너 RMS {cr['corner_rms_mm']:.3f}mm, 재투영 {cr['reproj_px']:.3f}px")
-        if depth_pair is not None:
-            dr = check_rgbd_depth(depth_pair[0], depth_pair[1], spec, cam_cfg.get("intrinsics"))
-            print(f"  [RGB-D 깊이 점검 - 수정 안 함] 유효 {dr['valid_pixels']}px({dr['valid_ratio'] * 100:.1f}%), 치우침 평균 {dr['bias_mean_mm']:+.2f}mm (중앙값 {dr['bias_median_mm']:+.2f}mm), 흔들림(std) {dr['std_mm']:.2f}mm")
-        if not res["ok"]:
-            print(f"[{args.camera}] 위치 보정 거절 (저장하지 않음):", file=sys.stderr)
-            for r in res["reasons"]:
-                print(f"  - {r}", file=sys.stderr)
-            return 1
-        _save_with_preview(args.config, args.camera, {"pose": res["pose"]}, args.dry_run)
-        return 0
-
-    if args.command == "wrist":
-        mount, board_name, samples = load_wrist_dataset(args.dataset)
-        w_spec = effective_board(board_name, measured_bar_mm=args.measured_bar_mm, measured_square_mm=args.measured_square_mm)
-        res = calibrate_wrist_hand_eye(samples, w_spec, cam_cfg.get("intrinsics"), mount=mount)
-        if not res["ok"]:
-            print(f"[{args.camera}] 손목 보정 거절 (저장하지 않음):", file=sys.stderr)
-            for r in res["reasons"]:
-                print(f"  - {r}", file=sys.stderr)
-            return 1
-        print(f"[{args.camera}] 손목 Hand-Eye 완료 ({res['used_samples']}개, {res['mount']}/{res['frame']}): 재투영 {res['reproj_rms_px']:.4f}px, 보드 일관성 {res['board_consistency_mm']:.3f}mm / {res['board_consistency_deg']:.3f}도")
-        _save_with_preview(args.config, args.camera, {"mount": res["mount"], "pose": res["pose"]}, args.dry_run)
-        return 0
-    return 1
+    except (CameraError, ValueError, OSError, argparse.ArgumentTypeError) as exc:
+        print(f"멈춤: {exc}", file=sys.stderr)
+        return 2
+    except KeyboardInterrupt:
+        print("\n사용자가 멈췄습니다. 설정은 바꾸지 않았습니다.", file=sys.stderr)
+        return 130
 
 
 if __name__ == "__main__":
