@@ -703,6 +703,8 @@ class MotionController:
         effective_timeout = self.config.command_timeout_s if timeout_s is None else timeout_s
 
         with self._io_lock:
+            if command not in ("PING", "BSTOP", "STOP"):
+                self._raise_if_heartbeat_error()
             self._seq += 1
             seq = self._seq
             frame = encode_frame(seq, command)
@@ -782,6 +784,13 @@ class MotionController:
             raise MotionError(
                 "이전 정지 확인 실패로 벨트 제어가 잠겼습니다. 연결을 닫고 다시 연결한 뒤 사용하세요."
             )
+
+    def _raise_if_heartbeat_error(self) -> None:
+        with self._io_lock:
+            err = self._heartbeat_error
+            self._heartbeat_error = None
+        if err is not None:
+            raise MotionError(f"백그라운드 하트비트(PING) 중 오류가 발생했습니다: {err}") from err
 
     # -----------------------------------------------------------------------
     # 백그라운드 하트비트 (워치독 유지)
@@ -908,6 +917,7 @@ class MotionController:
 
         if aborted:
             raise MotionStoppedError("벨트 이동 중 정지 명령으로 중단되었습니다.")
+        self._raise_if_heartbeat_error()
 
         actual_run = max(0.0, self._clock() - start)
         estimated_dist = direction * (actual_run * speed_mm_s + coast_mm)

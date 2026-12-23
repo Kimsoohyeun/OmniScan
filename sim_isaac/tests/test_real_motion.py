@@ -894,6 +894,32 @@ class MotionControllerTest(unittest.TestCase):
             m2.belt_run(1)
             self.assertEqual(fake_reconnected.belt_target, 50)
 
+    def test_heartbeat_error_surfaces_on_next_command_without_blocking_stop(self) -> None:
+        belt = BeltCalibration(default_command=50)
+        fake = FakeArduinoSerial(watchdog_ms=400)
+        cfg = _fast_config(belt=belt)
+        cfg.command_timeout_s = 0.04
+        cfg.heartbeat_interval_s = 0.03
+        with MotionController(cfg, serial_conn=fake, enable_heartbeat=True) as m:
+            m.belt_run(1)
+            fake.drop_response_for_cmd["PING"] = 1
+            deadline = time.monotonic() + 0.5
+            while m._heartbeat_error is None and time.monotonic() < deadline:
+                time.sleep(0.01)
+            self.assertIsNotNone(m._heartbeat_error)
+
+            # 정지 명령은 하트비트 오류가 있더라도 막히지 않고 벨트를 세운다
+            m.belt_stop()
+            self.assertEqual(fake.belt_target, 0)
+
+            # 다음 상태 조회·일반 명령에서는 하트비트 오류가 주 흐름에 드러난다
+            with self.assertRaisesRegex(MotionError, "하트비트"):
+                m.status()
+
+            # 한 번 드러난 뒤 연결이 정상이면 다음 조회는 다시 성공한다
+            st = m.status()
+            self.assertEqual(st.belt_cmd, 0)
+
     def test_cli_status_motion_announcements_and_belt_calibration_yaml(self) -> None:
         # 1) frame 하위 명령 (시리얼 연결 불필요)
         out = io.StringIO()
