@@ -987,6 +987,46 @@ class MotionControllerTest(unittest.TestCase):
                 self.assertAlmostEqual(est.run_seconds, 0.8, places=6)
                 self.assertAlmostEqual(est.estimated_mm, 76.0, places=3)
 
+    def test_non_blocking_turn_start_and_turning_allow_parallel_work_and_report_abort(self) -> None:
+        belt = BeltCalibration(default_command=50)
+        fake = FakeArduinoSerial(steps_per_rev=4096, steps_per_poll=300)
+        with MotionController(_fast_config(belt=belt), serial_conn=fake, enable_heartbeat=False) as m:
+            # 홈 전에는 turn_start도 거절
+            with self.assertRaises(NotHomedError):
+                m.turn_start(90.0)
+
+            m.home()
+            # 1) 비차단 시작 직후 바로 돌아오고, 아직 회전 중(turning() == True)
+            m.turn_start(90.0)
+            self.assertEqual(fake.tt_state, "MOVING")
+            self.assertTrue(m.turning())
+
+            # 도는 동안 다른 일(벨트 구동·정지)을 할 수 있고, 중복 회전은 TT_BUSY로 거절
+            m.belt_run(1)
+            self.assertEqual(fake.belt_target, 50)
+            m.belt_stop()
+            self.assertEqual(fake.belt_target, 0)
+            with self.assertRaises(DeviceCommandError) as busy_ctx:
+                m.turn_start(180.0)
+            self.assertEqual(busy_ctx.exception.code, "TT_BUSY")
+
+            # 끝날 때까지 turning() 확인
+            while m.turning():
+                pass
+            self.assertEqual(m.status().tt_pos, 1024)
+
+            # 2) 이미 같은 각도면 바로 완료(False)
+            m.turn_start(90.0)
+            self.assertFalse(m.turning())
+
+            # 3) 회전 중 전체 정지(stop_all)로 중단되면 turning()이 MotionStoppedError를 냄
+            fake.steps_per_poll = 0
+            m.turn_start(180.0)
+            self.assertTrue(m.turning())
+            m.stop_all()
+            with self.assertRaises(MotionStoppedError):
+                m.turning()
+
     def test_cli_status_motion_announcements_and_belt_calibration_yaml(self) -> None:
         # 1) frame 하위 명령 (시리얼 연결 불필요)
         out = io.StringIO()

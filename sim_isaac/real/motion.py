@@ -470,6 +470,7 @@ class MotionController:
         self._seq = 0
         self._verified = False
         self._firmware: FirmwareInfo | None = None
+        self._last_status: MotionStatus | None = None
         self._last_tx_time = 0.0
 
         self._hb_stop = threading.Event()
@@ -833,7 +834,7 @@ class MotionController:
             raise ProtocolError(f"STAT 응답 형식이 잘못되었습니다: {body!r}")
         kv = _parse_kv(body[1:])
         try:
-            return MotionStatus(
+            st = MotionStatus(
                 belt_cmd=int(kv["belt_cmd"]),
                 belt_cur=int(kv["belt_cur"]),
                 tt_pos=int(kv["tt_pos"]),
@@ -848,6 +849,8 @@ class MotionController:
             )
         except (KeyError, ValueError) as exc:
             raise ProtocolError(f"STAT 응답 필드가 누락되었거나 잘못되었습니다: {kv}") from exc
+        self._last_status = st
+        return st
 
     def belt_run(self, direction: int, speed_cmd: int | None = None) -> int:
         """벨트를 지정 방향(+1 정방향 / -1 역방향)으로 구동한다. 반환값은 전송한 명령%."""
@@ -931,19 +934,7 @@ class MotionController:
         limit = self.config.turntable.home_timeout_s if timeout_s is None else timeout_s
         self._stop_event.clear()
         self._send_command("HOME")
-        st = self._wait_turntable_idle(limit, action_label="홈 찾기")
-        if st.tt_res == "HOME_TIMEOUT":
-            raise HomingError(
-                "턴테이블이 한 바퀴 넘게 돌았지만 홈 센서가 감지되지 않았습니다. "
-                "ONE022 센서 배선, 감지편 위치, HOME_ACTIVE_HIGH 설정을 확인하세요."
-            )
-        if st.tt_res == "HOME_STUCK":
-            raise HomingError(
-                "홈 센서가 계속 가려진 상태라 홈 찾기를 끝낼 수 없습니다. "
-                "센서 슬롯과 감지편 간섭 또는 극성 설정을 확인하세요."
-            )
-        if st.tt_res == "ABORTED":
-            raise MotionStoppedError("홈 찾기 중 전체 정지가 실행되었습니다.")
+        st = self._wait_turntable_done(limit, action_label="홈 찾기")
         if not st.homed:
             raise HomingError(f"홈 찾기가 정상 완료되지 않았습니다(tt_res={st.tt_res}).")
         return st
@@ -957,12 +948,7 @@ class MotionController:
         limit = self.config.turntable.turn_timeout_s if timeout_s is None else timeout_s
         self._stop_event.clear()
         self._send_command(f"TREL {steps}")
-        st = self._wait_turntable_idle(limit, action_label="턴테이블 회전")
-        if st.tt_res == "ABORTED":
-            raise MotionStoppedError("턴테이블 회전 중 전체 정지가 실행되었습니다.")
-        if st.tt_res != "OK":
-            raise MotionError(f"턴테이블 회전이 비정상 종료되었습니다(tt_res={st.tt_res}).")
-        return st
+        return self._wait_turntable_done(limit, action_label="턴테이블 회전")
 
     def turn_relative_deg(self, deg: float, *, timeout_s: float | None = None) -> MotionStatus:
         """턴테이블을 현재 위치에서 지정 각도만큼 상대 회전한다(홈 전 수동 점검용)."""
@@ -971,14 +957,8 @@ class MotionController:
         steps = int(round((deg / 360.0) * self.firmware.steps_per_rev))
         return self.turn_relative_steps(steps, timeout_s=timeout_s)
 
-    def turn_to(
-        self,
-        deg: float,
-        *,
-        timeout_s: float | None = None,
-        shortest: bool = False,
-    ) -> MotionStatus:
-        """홈 기준 절대 각도(도)로 이동한다. 누적 반올림 오차가 쌓이지 않는다."""
+    def turn_start(self, deg: float, *, shortest: bool = False) -> int:
+        """홈 기준 절대 각도(도)로 비차단 회전을 시작하고 전송한 스텝 차이를 반환한다."""
         if not math.isfinite(deg):
             raise ValueError("목표 각도는 유한한 숫자여야 합니다.")
         cur = self.status()
@@ -995,7 +975,45 @@ class MotionController:
             delta = int(delta)
         else:
             delta = target_step - cur.tt_pos
-        return self.turn_relative_steps(delta, timeout_s=timeout_s)
+        self._stop_event.clear()
+        self._send_command(f"TREL {delta}")
+        return delta
+
+    def turning(self) -> bool:
+        """턴테이블이 아직 움직이는 중이면 True, 정상 완료면 False를 반환한다.
+
+        정지 명령으로 중단되었거나 홈 찾기 등에 실패한 상태면 예외를 낸다.
+        """
+        st = self.status()
+        if st.tt_state != "IDLE":
+            return True
+        if st.tt_res == "ABORTED":
+            raise MotionStoppedError("턴테이블 동작 중 전체 정지가 실행되었습니다.")
+        if st.tt_res == "HOME_TIMEOUT":
+            raise HomingError(
+                "턴테이블이 한 바퀴 넘게 돌았지만 홈 센서가 감지되지 않았습니다. "
+                "ONE022 센서 배선, 감지편 위치, HOME_ACTIVE_HIGH 설정을 확인하세요."
+            )
+        if st.tt_res == "HOME_STUCK":
+            raise HomingError(
+                "홈 센서가 계속 가려진 상태라 홈 찾기를 끝낼 수 없습니다. "
+                "센서 슬롯과 감지편 간섭 또는 극성 설정을 확인하세요."
+            )
+        if st.tt_res != "OK":
+            raise MotionError(f"턴테이블 동작이 비정상 종료되었습니다(tt_res={st.tt_res}).")
+        return False
+
+    def turn_to(
+        self,
+        deg: float,
+        *,
+        timeout_s: float | None = None,
+        shortest: bool = False,
+    ) -> MotionStatus:
+        """홈 기준 절대 각도(도)로 이동하고 완료될 때까지 기다린다."""
+        self.turn_start(deg, shortest=shortest)
+        limit = self.config.turntable.turn_timeout_s if timeout_s is None else timeout_s
+        return self._wait_turntable_done(limit, action_label="턴테이블 회전")
 
     def stop_all(self) -> None:
         """벨트와 턴테이블을 즉시 모두 정지한다."""
@@ -1003,13 +1021,10 @@ class MotionController:
         self._stop_event.set()
         self._send_stop_command("STOP")
 
-    def _wait_turntable_idle(self, timeout_s: float, *, action_label: str) -> MotionStatus:
+    def _wait_turntable_done(self, timeout_s: float, *, action_label: str) -> MotionStatus:
         deadline = self._clock() + timeout_s
         poll_s = self.config.turntable.poll_interval_s
-        while True:
-            st = self.status()
-            if st.tt_state == "IDLE":
-                return st
+        while self.turning():
             remaining = deadline - self._clock()
             if remaining <= 0:
                 try:
@@ -1020,6 +1035,8 @@ class MotionController:
                     f"{action_label}이(가) {timeout_s:.1f}초 안에 끝나지 않아 전체 정지를 보냈습니다."
                 )
             self._sleep(min(poll_s, remaining))
+        assert self._last_status is not None
+        return self._last_status
 
 
 # ---------------------------------------------------------------------------
