@@ -9,6 +9,7 @@
 
 max_open: 2              # 동시에 열어 둘 최대 카메라 수 (USB 3.0 허브 대역 보호; null이면 제한 없음)
 default_timeout_s: 2.0   # 한 장 읽기 제한 시간 (초)
+default_open_timeout_s: 10.0  # 카메라를 여는 데 기다릴 시간 (초, Astra S는 시작이 느릴 수 있음)
 default_retry_open: 1    # 타임아웃·읽기 실패 시 다시 열어 볼 횟수
 
 cameras:

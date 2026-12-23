@@ -2,6 +2,7 @@
 
 시뮬레이션 흐름 코드(`flow_line.py`)가 기대하는 형식과 같은 모양으로 실제 카메라 영상을 넘긴다.
 - `shoot(name, depth=False, res=None)` -> `{"rgb": (H, W, 3) uint8 RGB, "depth": (H, W) float32 미터, ...}`
+  깊이 값이 없는 화소는 NaN이다.
 - `camera_model(name)` -> `{"eye", "look", "up", "hfov", "res"}`
 
 실행 예시 (`sim_isaac` 디렉터리에서):
@@ -28,12 +29,19 @@ import time
 from typing import Any, Callable, Protocol
 import warnings
 
+# 멈춘 UVC 카메라의 읽기가 스스로 끝나는 시간(초). OpenCV 기본값은 10초라 다시 열기까지 오래 걸린다.
+# OpenCV를 불러오기 전에 정해야 한다.
+os.environ.setdefault("OPENCV_VIDEOIO_V4L_SELECT_TIMEOUT", "1")
+
 import cv2
 import numpy as np
 from PIL import Image
 import yaml
 
 logger = logging.getLogger(__name__)
+
+_READ_MARGIN_S = 0.5  # 백엔드가 스스로 시간 초과를 알릴 여유
+_RELEASE_WAIT_S = 3.0  # 멈췄던 호출이 끝나 장치가 풀릴 때까지 다시 열기를 미루는 시간
 
 # V4L2 OpenCV 자동 노출 표준 메뉴 값 (CAP_V4L2 기준: 1=수동, 3=자동)
 _V4L2_AE_MANUAL = 1.0
@@ -54,6 +62,10 @@ class CameraError(RuntimeError):
 
 class CameraTimeoutError(CameraError):
     """제한 시간 안에 카메라 응답이 없을 때 발생하는 오류."""
+
+
+class _AbandonedCallError(CameraTimeoutError):
+    """제한 시간이 지났지만 장치 호출이 아직 끝나지 않은 상태. 호출이 끝난 뒤에야 장치를 닫을 수 있다."""
 
 
 class CameraConfigError(CameraError):
@@ -82,7 +94,7 @@ class CameraBackend(Protocol):
         """장치를 열고 실제로 적용된 설정(resolution, controls 등)을 돌려준다."""
 
     def read(self, depth: bool = False, timeout_s: float = 2.0) -> RawFrame:
-        """한 장 읽는다. depth=True면 깊이(float32 미터, 값 없음은 0)를 함께 읽는다."""
+        """한 장 읽는다. depth=True면 깊이(float32 미터, 값 없음은 0이나 NaN)를 함께 읽는다."""
 
     def close(self) -> None:
         """장치를 닫는다."""
@@ -248,14 +260,14 @@ def rectify_rgb(rgb: np.ndarray, plan: RectificationPlan) -> np.ndarray:
 
 
 def rectify_depth(depth: np.ndarray, plan: RectificationPlan) -> np.ndarray:
-    """깊이 영상을 최근접 보간으로 편다. 빈 값(0)과 유효 깊이가 섞이지 않는다."""
+    """깊이 영상을 최근접 보간으로 편다. 빈 값(NaN)과 유효 깊이가 섞이지 않는다."""
     out = cv2.remap(
         depth,
         plan.map1,
         plan.map2,
         interpolation=cv2.INTER_NEAREST,
         borderMode=cv2.BORDER_CONSTANT,
-        borderValue=0.0,
+        borderValue=float("nan"),
     )
     return np.asarray(out, dtype=np.float32)
 
@@ -294,13 +306,16 @@ def _normalize_rgb(image: np.ndarray, color_order: str, mono: bool) -> np.ndarra
 
 
 def _normalize_depth(depth: np.ndarray) -> np.ndarray:
-    """깊이 배열을 (H, W) float32 미터로 정리하고 값 없음(음수·NaN·Inf)을 0.0으로 맞춘다."""
+    """깊이 배열을 (H, W) float32 미터로 정리하고 값 없음(0·음수·Inf)을 NaN으로 맞춘다.
+
+    흐름 코드는 `np.isfinite`로 빈 화소를 거른다. 0으로 두면 카메라에 붙은 물체로 읽힌다.
+    """
     arr = np.asarray(depth, dtype=np.float32)
     if arr.ndim != 2:
         raise CameraError(f"깊이 배열은 2차원이어야 합니다: {arr.shape}")
     out = arr.copy()
     invalid = ~np.isfinite(out) | (out <= 0.0)
-    out[invalid] = 0.0
+    out[invalid] = np.nan
     return np.ascontiguousarray(out, dtype=np.float32)
 
 
@@ -396,9 +411,16 @@ def verify_applied_settings(
     return issues
 
 
-def _call_with_timeout(fn: Callable[[], Any], timeout_s: float, label: str) -> Any:
-    """블로킹 호출을 별도 daemon 스레드에서 실행해 제한 시간이 지나면 즉시 오류를 낸다."""
+def _call_with_timeout(
+    fn: Callable[[], Any], timeout_s: float, label: str, *, on_late: Callable[[], None] | None = None
+) -> Any:
+    """블로킹 호출을 별도 daemon 스레드에서 실행해 제한 시간이 지나면 즉시 오류를 낸다.
+
+    on_late: 제한 시간을 넘긴 호출이 나중에 끝났을 때 그 스레드에서 부른다.
+    """
     done = threading.Event()
+    lock = threading.Lock()
+    abandoned = False
     box: dict[str, Any] = {}
 
     def _worker() -> None:
@@ -406,15 +428,19 @@ def _call_with_timeout(fn: Callable[[], Any], timeout_s: float, label: str) -> A
             box["value"] = fn()
         except BaseException as exc:  # noqa: BLE001
             box["error"] = exc
-        finally:
+        with lock:
             done.set()
+            late = abandoned
+        if late and on_late is not None:
+            on_late()
 
     thread = threading.Thread(target=_worker, name=f"cam-{label}", daemon=True)
     thread.start()
     if not done.wait(timeout=max(0.01, float(timeout_s))):
-        raise CameraTimeoutError(
-            f"[{label}] 카메라에서 {timeout_s:.2f}초 안에 응답이 없습니다."
-        )
+        with lock:
+            abandoned = not done.is_set()
+        if abandoned:
+            raise _AbandonedCallError(f"[{label}] 카메라에서 {timeout_s:.2f}초 안에 응답이 없습니다.")
     if "error" in box:
         raise box["error"]
     return box["value"]
@@ -814,12 +840,14 @@ class CameraManager:
         if self.max_open is not None and int(self.max_open) < 1:
             raise CameraConfigError("max_open은 1 이상의 정수이거나 null이어야 합니다.")
         self.default_timeout_s = float(self.cfg.get("default_timeout_s", 2.0))
+        self.default_open_timeout_s = float(self.cfg.get("default_open_timeout_s", 10.0))
         self.default_retry_open = max(0, int(self.cfg.get("default_retry_open", 1)))
         self._injected_backends = dict(backends or {})
         self._backend_factory = backend_factory or default_backend_factory
 
         self._mgr_lock = threading.Lock()
         self._open: OrderedDict[str, _OpenHandle] = OrderedDict()
+        self._stuck: dict[str, threading.Event] = {}  # 제한 시간을 넘긴 호출이 끝나 장치가 닫히면 set
         self._rect_cache: dict[tuple[str, tuple[int, int], tuple[int, int]], RectificationPlan] = {}
         self.warnings_log: list[str] = []
 
@@ -862,6 +890,37 @@ class CameraManager:
         handle, _ = self._ensure_open(name, enforce_max_open=enforce_max_open)
         return list(handle.open_warnings)
 
+    def _device_call(
+        self, name: str, backend: CameraBackend, fn: Callable[[], Any], timeout_s: float, label: str
+    ) -> Any:
+        """장치 호출을 제한 시간 안에서 한다. 넘기면 손을 떼고, 그 호출이 끝난 뒤에 장치를 닫는다.
+
+        읽는 중인 장치를 다른 스레드에서 닫으면 프로세스가 죽을 수 있다.
+        """
+        released = threading.Event()
+
+        def close_late() -> None:
+            try:
+                backend.close()
+            except Exception as exc:  # noqa: BLE001
+                logger.debug("[%s] 늦은 닫기 중 무시된 예외: %s", name, exc)
+            finally:
+                released.set()
+
+        with self._mgr_lock:
+            self._stuck[name] = released
+        try:
+            result = _call_with_timeout(fn, timeout_s, label, on_late=close_late)
+        except _AbandonedCallError:
+            with self._mgr_lock:
+                self._open.pop(name, None)
+            raise
+        except BaseException:
+            released.set()
+            raise
+        released.set()
+        return result
+
     def _ensure_open(self, name: str, *, enforce_max_open: bool = True) -> tuple[_OpenHandle, bool]:
         cam_cfg = self._cam_cfg(name)
         timeout_s = float(cam_cfg.get("timeout_s", self.default_timeout_s))
@@ -879,6 +938,12 @@ class CameraManager:
         for old_name, old_handle in evicted:
             self._safe_close_handle(old_name, old_handle)
 
+        stuck = self._stuck.get(name)
+        if stuck is not None and not stuck.wait(_RELEASE_WAIT_S):
+            raise CameraTimeoutError(
+                f"[{name}] 앞서 멈춘 카메라 호출이 아직 끝나지 않아 다시 열 수 없습니다. USB 케이블을 뽑았다 꽂아 주세요."
+            )
+
         open_warnings: list[str] = []
         if str(cam_cfg.get("kind", "")).lower() == "uvc":
             dev = cam_cfg.get("device")
@@ -891,20 +956,30 @@ class CameraManager:
                 self._record_warning(msg)
 
         backend = self._get_backend(name, cam_cfg)
-        applied = _call_with_timeout(backend.open, timeout_s, f"{name}-open") or {}
-        for msg in verify_applied_settings(name, cam_cfg, applied):
-            open_warnings.append(msg)
-            self._record_warning(msg)
+        open_timeout_s = float(cam_cfg.get("open_timeout_s", self.default_open_timeout_s))
+        try:
+            applied = self._device_call(name, backend, backend.open, open_timeout_s, f"{name}-open") or {}
+            for msg in verify_applied_settings(name, cam_cfg, applied):
+                open_warnings.append(msg)
+                self._record_warning(msg)
 
-        # 연 직후 첫 장 몇 장은 노출 안정화·깨진 프레임 제거를 위해 버린다 (Astra는 깊이 버퍼도 함께 비움)
-        warmup = max(0, int(cam_cfg.get("warmup_frames", 0)))
-        warm_depth = str(cam_cfg.get("kind", "")).lower() == "astra"
-        for _ in range(warmup):
-            _call_with_timeout(
-                lambda: backend.read(depth=warm_depth, timeout_s=timeout_s),
-                timeout_s,
-                f"{name}-warmup",
-            )
+            # 연 직후 첫 장 몇 장은 노출 안정화·깨진 프레임 제거를 위해 버린다 (Astra는 깊이 버퍼도 함께 비움)
+            warmup = max(0, int(cam_cfg.get("warmup_frames", 0)))
+            warm_depth = str(cam_cfg.get("kind", "")).lower() == "astra"
+            for _ in range(warmup):
+                self._device_call(
+                    name,
+                    backend,
+                    lambda: backend.read(depth=warm_depth, timeout_s=timeout_s),
+                    timeout_s + _READ_MARGIN_S,
+                    f"{name}-warmup",
+                )
+        except _AbandonedCallError:
+            raise  # 멈춘 호출이 끝나면 그쪽에서 닫는다
+        except BaseException:
+            # 아직 목록에 없는 장치라 여기서 닫지 않으면 다시 열 때 "사용 중"으로 막힌다
+            self._safe_close(name, backend)
+            raise
 
         handle = _OpenHandle(backend=backend, applied=applied, open_warnings=open_warnings)
         with self._mgr_lock:
@@ -927,8 +1002,12 @@ class CameraManager:
             self._safe_close_handle(name, handle)
 
     def _safe_close_handle(self, name: str, handle: _OpenHandle) -> None:
+        self._safe_close(name, handle.backend)
+
+    @staticmethod
+    def _safe_close(name: str, backend: CameraBackend) -> None:
         try:
-            _call_with_timeout(handle.backend.close, 1.0, f"{name}-close")
+            _call_with_timeout(backend.close, 1.0, f"{name}-close")
         except Exception as exc:  # noqa: BLE001
             logger.debug("[%s] 닫기 중 무시된 예외: %s", name, exc)
 
@@ -938,6 +1017,12 @@ class CameraManager:
         intr = cam_cfg.get("intrinsics")
         if not has_complete_intrinsics(intr):
             return None
+        calibrated = tuple(int(v) for v in cam_cfg.get("resolution") or ())
+        if calibrated != src_res:
+            raise CameraError(
+                f"[{name}] 내부 보정값은 {calibrated} 해상도 기준인데 카메라가 {src_res}로 보냈습니다. "
+                "그대로 펴면 위치가 틀어지므로 멈춥니다."
+            )
         key = (name, src_res, out_res)
         with self._mgr_lock:
             plan = self._rect_cache.get(key)
@@ -977,14 +1062,18 @@ class CameraManager:
                         if not freshly_opened and flush_frames > 0:
                             flush_depth = depth or (str(cam_cfg.get("kind", "")).lower() == "astra")
                             for _ in range(flush_frames):
-                                _call_with_timeout(
+                                self._device_call(
+                                    name,
+                                    handle.backend,
                                     lambda: handle.backend.read(depth=flush_depth, timeout_s=timeout_s),
-                                    timeout_s,
+                                    timeout_s + _READ_MARGIN_S,
                                     f"{name}-flush",
                                 )
-                        raw = _call_with_timeout(
+                        raw = self._device_call(
+                            name,
+                            handle.backend,
                             lambda: handle.backend.read(depth=depth, timeout_s=timeout_s),
-                            timeout_s,
+                            timeout_s + _READ_MARGIN_S,
                             name,
                         )
                     break
@@ -996,9 +1085,7 @@ class CameraManager:
                         self._record_warning(msg)
                         continue
                     if isinstance(exc, CameraTimeoutError):
-                        raise CameraTimeoutError(
-                            f"[{name}] 카메라가 응답하지 않아 다시 열었으나 {timeout_s:.2f}초 제한 시간을 초과했습니다."
-                        ) from exc
+                        raise CameraTimeoutError(f"[{name}] 카메라가 응답하지 않습니다. {exc}") from exc
                     if isinstance(exc, CameraError):
                         raise
                     raise CameraError(f"[{name}] 카메라 읽기 실패: {exc}") from exc
@@ -1192,7 +1279,7 @@ def save_snapshot(
 
     if "depth" in shot and shot["depth"] is not None:
         depth_m = np.asarray(shot["depth"], dtype=np.float32)
-        depth_mm = np.clip(np.rint(depth_m * 1000.0), 0, 65535).astype(np.uint16)
+        depth_mm = np.clip(np.rint(np.nan_to_num(depth_m, nan=0.0) * 1000.0), 0, 65535).astype(np.uint16)
         raw_path = out_path / f"{name}_depth_mm.png"
         cv2.imwrite(str(raw_path), depth_mm)
         saved["depth_raw"] = raw_path
@@ -1218,7 +1305,7 @@ def save_snapshot(
 
 
 def colorize_depth(depth_m: np.ndarray) -> np.ndarray:
-    """깊이(미터)를 사람이 보기 쉬운 RGB 컬러맵으로 바꾼다. 값 없음(0)은 검정으로 둔다."""
+    """깊이(미터)를 사람이 보기 쉬운 RGB 컬러맵으로 바꾼다. 값 없음은 검정으로 둔다."""
     d = np.asarray(depth_m, dtype=np.float32)
     valid = np.isfinite(d) & (d > 0.0)
     vis_u8 = np.zeros(d.shape, dtype=np.uint8)

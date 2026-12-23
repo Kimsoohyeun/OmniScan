@@ -45,6 +45,7 @@ class FakeBackend:
         applied: dict | None = None,
         frame_fn=None,
         hang_opens: set[int] | None = None,
+        hang_s: float = 1.0,
         sync_diff_ms: float | None = None,
     ) -> None:
         self.res = res
@@ -54,6 +55,7 @@ class FakeBackend:
         self.applied = applied if applied is not None else {"resolution": res, "controls": {}}
         self.frame_fn = frame_fn
         self.hang_opens = set(hang_opens or set())
+        self.hang_s = hang_s
         self.sync_diff_ms = sync_diff_ms
 
         self.is_open = False
@@ -61,17 +63,22 @@ class FakeBackend:
         self.close_count = 0
         self.read_count = 0
         self.seq = 0
-        self._release_hang = threading.Event()
+        self.reading = False
+        self.closed_while_reading = False
+        self.unhang = threading.Event()
 
     def open(self) -> dict:
         self.open_count += 1
+        if self.is_open:
+            raise rc.CameraError("장치 사용 중")
         self.is_open = True
-        self._release_hang = threading.Event()
         return self.applied
 
     def read(self, depth: bool = False, timeout_s: float = 2.0) -> rc.RawFrame:
         if self.open_count in self.hang_opens:
-            self._release_hang.wait(timeout=5.0)
+            self.reading = True
+            self.unhang.wait(timeout=self.hang_s)
+            self.reading = False
             raise rc.CameraError("테스트 중단")
         self.read_count += 1
         idx = self.seq
@@ -103,8 +110,8 @@ class FakeBackend:
 
     def close(self) -> None:
         self.close_count += 1
+        self.closed_while_reading |= self.reading
         self.is_open = False
-        self._release_hang.set()
 
 
 class RealCamerasTest(unittest.TestCase):
@@ -112,7 +119,7 @@ class RealCamerasTest(unittest.TestCase):
         warnings.simplefilter("ignore", UserWarning)
 
     def test_color_order_depth_units_and_timestamp(self) -> None:
-        # BGR [B=10, G=20, R=200] -> RGB [R=200, G=20, B=10], 깊이는 미터·무효값 0
+        # BGR [B=10, G=20, R=200] -> RGB [R=200, G=20, B=10], 깊이는 미터·무효값 NaN
         def make_frame(idx: int, depth: bool) -> rc.RawFrame:
             bgr = np.zeros((40, 60, 3), dtype=np.uint8)
             bgr[:, :] = (10, 20, 200)
@@ -145,7 +152,7 @@ class RealCamerasTest(unittest.TestCase):
         self.assertEqual(shot["depth"].dtype, np.float32)
         self.assertAlmostEqual(float(shot["depth"][10, 10]), 0.72, places=5)
         for col in range(4):
-            self.assertEqual(float(shot["depth"][0, col]), 0.0)
+            self.assertTrue(np.isnan(shot["depth"][0, col]))
         self.assertAlmostEqual(shot["timestamp"], 1700000123.5)
 
     def test_mono_camera_expands_to_3ch_rgb(self) -> None:
@@ -286,18 +293,19 @@ class RealCamerasTest(unittest.TestCase):
                 rgb=raw_rgb, depth=raw_depth if depth else None, color_order="RGB"
             ),
         )
-        allowed = {0.0, 0.60, 0.85}
+        allowed = {0.60, 0.85}
         with rc.CameraManager(cfg, backends={"top": fb}) as mgr:
             for req_res in (None, (160, 120)):
                 shot = mgr.shoot("top", depth=True, res=req_res)
-                uniq = {round(float(v), 4) for v in np.unique(shot["depth"])}
+                valid = np.isfinite(shot["depth"])
+                uniq = {round(float(v), 4) for v in np.unique(shot["depth"][valid])}
                 self.assertTrue(
                     uniq.issubset(allowed),
                     f"깊이 빈 값과 유효 값이 보간으로 섞였습니다: {uniq - allowed}",
                 )
                 self.assertIn(0.60, uniq)
                 self.assertIn(0.85, uniq)
-                self.assertIn(0.0, uniq)
+                self.assertFalse(valid.all())
 
     def test_warmup_and_flush_drop_stale_frames(self) -> None:
         cfg = {
@@ -354,6 +362,55 @@ class RealCamerasTest(unittest.TestCase):
                 mgr.shoot("wrist")
         self.assertIn("wrist", str(ctx.exception))
         self.assertEqual(always_stuck.open_count, 2)
+        self.assertFalse(recovering.closed_while_reading or always_stuck.closed_while_reading)
+
+        # 3) 멈춘 읽기가 끝나지 않으면 읽는 중에 닫거나 다시 열지 않고 케이블을 확인하라고 알린다
+        frozen = FakeBackend(res=(64, 48), hang_opens={1}, hang_s=30.0)
+        with patch.object(rc, "_RELEASE_WAIT_S", 0.05):
+            with rc.CameraManager(cfg, backends={"wrist": frozen}) as mgr:
+                with self.assertRaisesRegex(rc.CameraTimeoutError, "USB 케이블"):
+                    mgr.shoot("wrist")
+                self.assertEqual((frozen.open_count, frozen.close_count), (1, 0))
+                frozen.unhang.set()
+
+    def test_failure_while_opening_closes_device_so_retry_can_open(self) -> None:
+        cfg = {
+            "cameras": {
+                "wrist": {
+                    "kind": "uvc",
+                    "device": "/dev/v4l/by-path/pci-1-video-index0",
+                    "resolution": [64, 48],
+                    "warmup_frames": 2,
+                }
+            }
+        }
+        failed = []
+
+        def first_warmup_fails(idx: int, depth: bool) -> rc.RawFrame:
+            if not failed:
+                failed.append(idx)
+                raise rc.CameraError("첫 장 읽기 실패")
+            return rc.RawFrame(rgb=np.zeros((48, 64, 3), np.uint8))
+
+        fb = FakeBackend(res=(64, 48), frame_fn=first_warmup_fails)
+        with rc.CameraManager(cfg, backends={"wrist": fb}) as mgr:
+            self.assertEqual(mgr.shoot("wrist")["res"], (64, 48))
+        self.assertEqual(fb.open_count, 2)
+
+    def test_intrinsics_from_other_resolution_stop_instead_of_warping(self) -> None:
+        cfg = {
+            "cameras": {
+                "top": {
+                    "kind": "astra",
+                    "resolution": [320, 240],
+                    "intrinsics": {"fx": 280.0, "fy": 280.0, "cx": 160.0, "cy": 120.0, "dist": [0, 0, 0, 0, 0]},
+                }
+            }
+        }
+        fb = FakeBackend(res=(160, 120))
+        with rc.CameraManager(cfg, backends={"top": fb}) as mgr:
+            with self.assertRaisesRegex(rc.CameraError, "해상도 기준"):
+                mgr.shoot("top")
 
     def test_control_and_resolution_readback_mismatch_warns(self) -> None:
         cfg = {
@@ -598,7 +655,7 @@ class RealCamerasTest(unittest.TestCase):
         self.assertFalse(c_stream.get_mirroring_enabled())
         self.assertFalse(d_stream.get_mirroring_enabled())
         self.assertAlmostEqual(float(shot["depth"][5, 5]), 0.62, places=5)
-        self.assertEqual(float(shot["depth"][0, 0]), 0.0)
+        self.assertTrue(np.isnan(shot["depth"][0, 0]))
         self.assertAlmostEqual(shot["sync_diff_ms"], 10.0, places=3)
         self.assertTrue(calls.get("unloaded"))
 
