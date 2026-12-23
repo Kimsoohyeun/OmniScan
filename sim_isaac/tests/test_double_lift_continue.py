@@ -18,7 +18,6 @@ class FakeLineCell:
     def __init__(self, boxes: list):
         self._boxes = {b.id: b for b in boxes}
         self.meta = {b.id: {"product": 0, "size": b.size} for b in boxes}
-        self.cams = {}
         self.ticks = 0
         self.track_bodies = {}
         self.removed: list[str] = []
@@ -35,6 +34,9 @@ class FakeLineCell:
 
     def wait(self, seconds: float) -> None:
         self.ticks += round(seconds * 60)
+
+    def has_camera(self, name: str) -> bool:
+        return False
 
     def shoot(self, cam: str, **kwargs):
         return {"rgb": np.zeros((8, 8, 3), dtype=np.uint8)}
