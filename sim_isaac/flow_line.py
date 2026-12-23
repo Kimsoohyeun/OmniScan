@@ -1588,7 +1588,12 @@ class LineFlow(Stage1Planning, flow.Flow):
         seen |= self._inspect_attempted
         bot = face_toward(b, (0, 0, -1))
         ends = [f for f in FACES if f not in rollable_faces(b)]
-        unseen = [f for f in (bot, *ends) if f not in seen]
+        is_cube = max(b.size) - min(b.size) < 1
+        if is_cube:
+            up = face_toward(b, (0, 0, 1))
+            unseen = [f for f in (bot, *(f for f in FACES if f not in (up, bot))) if f not in seen]
+        else:
+            unseen = [f for f in (bot, *ends) if f not in seen]
         if not unseen:
             return (None, None, [], False, None) if keep_held else (None, None, [], False)
         if not self._inspect_view_clear():
@@ -1614,6 +1619,17 @@ class LineFlow(Stage1Planning, flow.Flow):
                 self._inspect_capture_s = (self._inspect_capture_s or 0.0) + (self.cell.ticks - t0) / 60
             log("검사 카메라", f"Arm 2가 {name}을 검사 카메라에 보이려고 집지 못했다. 건너뛴다", box=name)
             return (None, None, [], False, None) if keep_held else (None, None, [], False)
+        if is_cube:
+            revealed = [
+                f for f in (bot, *(x for x in FACES if x != bot))
+                if abs((box_in_grip[:3, :3] @ face_frame(f, b.size)[1])[0]) <= 0.7
+                and (box_in_grip[:3, :3] @ face_frame(f, b.size)[1])[2] <= 0.7
+            ]
+            unseen = [f for f in revealed if f not in seen]
+            if not unseen:
+                if not keep_held:
+                    self._place_held_at_scan(name, box_in_grip, yaw0, turns)
+                return (None, None, [], False, (box_in_grip, yaw0, turns)) if keep_held else (None, None, [], False)
         found_ref = [known_code]
 
         def should_stop(face: str, read_code: str | None, flat: np.ndarray) -> bool:
