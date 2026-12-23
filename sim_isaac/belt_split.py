@@ -42,7 +42,7 @@ def contact_distance(poly, obstacle, direction):
 
 
 def split_options(boxes: list[Box], *, bounds, floor, gate_size, eligible, layer0, reaches_gate, reaches_box, pickable,
-                  side_ledge: float = 0.0, hand_turn=lambda *args: False):
+                  side_ledge: float = 0.0, hand_turn=lambda *args: False, expired=None):
     """다른 상자를 관통하지 않고 집을 수 있는 상자가 늘어나는 분리만 제안한다.
     hand_turn(접촉점, 방향, 상자 id, 이동): 손 전체가 상자를 치지 않는 손목 방향 (BeltSplit.turned). 없으면 None.
     side_ledge: 상자가 벨트 옆으로 이만큼(mm)까지 나와도 중심이 벨트 안이면 벨트를 탄다고 본다. 막대는 늘 벨트 안에 세운다."""
@@ -59,6 +59,8 @@ def split_options(boxes: list[Box], *, bounds, floor, gate_size, eligible, layer
     candidates = []
     for direction in (1, -1):
         for box in boxes:
+            if expired is not None and expired():
+                break
             if box.id not in eligible or box.tilt > CONTACT_TILT or abs(math.remainder(box.yaw, math.pi)) > CONTACT_TILT:
                 continue
             # 면에서 1mm 띄워 내린다. 손끝은 면 중앙을 겨누고 다른 상자와 10mm의 삽입 여유를 둔다.
@@ -79,6 +81,8 @@ def split_options(boxes: list[Box], *, bounds, floor, gate_size, eligible, layer
             spacing = {(b.id, o.id): contact_distance(footprints[b.id], footprints[o.id], direction)
                        for b in boxes for o in boxes if b.id != o.id}
             for distance in DISTANCES:
+                if expired is not None and expired():
+                    break
                 travel = {b.id: min(distance, gate_limits[b.id]) for b in boxes}
                 # 막대에 멈춘 상자의 뒤쪽까지 제약을 전파한다.
                 for _ in boxes:

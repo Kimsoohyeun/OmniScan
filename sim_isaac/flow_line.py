@@ -2526,9 +2526,21 @@ class LineFlow(Stage1Planning, flow.Flow):
                     if not elevated:
                         self.note_command(decision, boxes, push=payload)
                     return "pushed"
+                if action == "stuck" and decision.get("plan_timed_out"):
+                    return "plan_timeout"
                 if action == "stuck":
                     self.explain_stuck(boxes, todo)
                 return action
+        budget = self.plan_budget()
+
+        def timed_out(action):
+            if budget is None or not budget.expired():
+                return False
+            log("Stage 1", "Arm 1 계획 시간 제한에 도달", plan_timed_out=True, action=action)
+            return True
+
+        if timed_out("stuck"):
+            return "plan_timeout"
         if self.human_remove:
             pick_ok = lambda b: self.box_pick_fails.get(b.id, 0) < 2 and (self.perception == "gt" or self._stage1_picks.get(b.id, 0) < 3)  # noqa: E731
         else:
@@ -2537,9 +2549,12 @@ class LineFlow(Stage1Planning, flow.Flow):
         log("Stage 1", f"벨트 위 {len(boxes)}개 중 줄 서지 않은 박스 {[b.id for b in todo]}, 집을 수 있는 것 {[b.id for b, _ in pickable]}",
             boxes={b.id: b.center for b in boxes}, todo=[b.id for b in todo])
         if pickable:
-            choice = self.choose_slot(boxes, pickable)
+            choice = self.choose_slot(boxes, pickable, budget=budget)
             if choice is not None:
+                timed_out("pick")
                 return self._stage1_pick(boxes, [], choice=choice)
+            if timed_out("stuck"):
+                return "plan_timeout"
             if not self.cfg.get("stage1", {}).get("belt_split") or self.no_push:
                 return "no_room"
         if self.no_push:
@@ -2552,6 +2567,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                     direct.append((b, g, self._grasp_neighbor_overlap(g[0], b, boxes)))
             if direct:
                 direct.sort(key=lambda x: (self.is_layer0(x[0]), x[2], abs(x[1][0].shift)))
+                timed_out("pick")
                 log("Stage 1", f"--no-push: 밀기 없이 이웃과 덜 겹치는 집기 시도 {[f'{b.id}(겹침 {ov:.0f}mm^2)' for b, _, ov in direct]}",
                     direct=[b.id for b, _, _ in direct])
                 return self._stage1_pick(boxes, [(b, g) for b, g, _ in direct], direct_fallback=True, presorted=True)
@@ -2559,17 +2575,24 @@ class LineFlow(Stage1Planning, flow.Flow):
                       and (g := self.arm1_grasps_direct(b, boxes, max_tilt=PILE_MAX_TILT))]
             if tilted:
                 tilted.sort(key=lambda x: (self.is_layer0(x[0]), self._grasp_neighbor_overlap(x[1][0], x[0], boxes), abs(x[1][0].shift)))
+                timed_out("pick")
                 log("Stage 1", f"--no-push: 기운 위층 박스 {[b.id for b, _ in tilted]}을 집어 본다", tilted=[b.id for b, _ in tilted])
                 return self._stage1_pick(boxes, tilted, max_tilt=PILE_MAX_TILT, direct_fallback=True, presorted=True)
+            if timed_out("stuck"):
+                return "plan_timeout"
             self.explain_stuck(boxes, todo)
             return "stuck"
-        for p in self.push_options(boxes, todo)[:4]:
+        pushes = self.push_options(boxes, todo, budget=budget)
+        if timed_out("push" if pushes else "stuck") and not pushes:
+            return "plan_timeout"
+        for p in pushes[:4]:
             try:
                 self._log_planned("밀기", p.box_id)
                 if self.push_scorer is not None and getattr(self, "last_push_scores", None):
                     top = [(q.box_id, round(float(q.distance)), round(s, 2)) for q, s in self.last_push_scores[:3]]
                     log("Stage 1", f"학습 모델 밀기 점수 상위 {top}", push_scores=top)
-                self.push(p)
+                with budget.pause() if budget is not None else contextlib.nullcontext():
+                    self.push(p)
                 if p.gain < 1:
                     self._prep_pushes += 1
                     log("Stage 1", f"{p.box_id} 준비 밀기 ({self._prep_pushes}번째): 바로 집기는 늘지 않는 밀기 ("
@@ -2578,18 +2601,30 @@ class LineFlow(Stage1Planning, flow.Flow):
                 return "pushed"
             except Unreachable as error:
                 log("Stage 1", f"{p.box_id} 밀기 자세가 닿지 않음 ({error}). 다음 후보", box=p.box_id)
-                arm.park()
-        for split in self.belt_split_options(boxes, todo):
-            distance = self.separate_on_belt(split)
+                with budget.pause() if budget is not None else contextlib.nullcontext():
+                    arm.park()
+        if timed_out("stuck"):
+            return "plan_timeout"
+        splits = self.belt_split_options(boxes, todo, budget=budget)
+        if timed_out("split" if splits else "stuck") and not splits:
+            return "plan_timeout"
+        for split in splits:
+            with budget.pause() if budget is not None else contextlib.nullcontext():
+                distance = self.separate_on_belt(split)
             if distance is not None:
                 return "advanced" if distance else "stuck"
+        if timed_out("stuck"):
+            return "plan_timeout"
         # 반듯이 놓인 집기·밀기·분리 후보가 모두 없으면, 위층에 비스듬히 얹힌(15~25도) 박스를 집어 더미를 푼다 (seed 15)
         tilted = [(b, g) for b in todo if MAX_TILT < b.tilt <= PILE_MAX_TILT and pick_ok(b)
                   and (g := self.arm1_grasps(b, boxes, max_tilt=PILE_MAX_TILT))]
         if tilted:
+            timed_out("pick")
             log("Stage 1", f"반듯한 집기·밀기 후보가 없어 기운 위층 박스 {[b.id for b, _ in tilted]}을 집어 본다",
                 tilted=[b.id for b, _ in tilted])
             return self._stage1_pick(boxes, tilted, max_tilt=PILE_MAX_TILT)
+        if timed_out("stuck"):
+            return "plan_timeout"
         if pickable:
             return "no_room"
         self.explain_stuck(boxes, todo)
@@ -3662,7 +3697,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                         todo_ids_set = {b.id for b in todo}
                         gt_todo_now = [b for b in self.belt_boxes() if b.id not in self.done and b.id in todo_ids_set]
                         if gt_todo_now:
-                            why = "밀기만 4번 이어짐" if result == "pushed" else "Arm 1 stuck"
+                            why = {"pushed": "밀기만 4번 이어짐", "plan_timeout": "Arm 1 계획 시간 초과"}.get(result, "Arm 1 stuck")
                             s1_t0 = getattr(self.cell, "ticks", 0)
                             self.human_remove_one(gt_todo_now, why)
                             self._stage1_ticks += getattr(self.cell, "ticks", 0) - s1_t0
