@@ -75,6 +75,8 @@ FLAG_MOUNT_DEPTH = 8
 FLAG_MOUNT_HEIGHT = 7.5
 FLAG_MOUNT_BOLT_Z = 4
 FLAG_HEIGHT = 12.5
+FLAG_TOP_EXTEND = 2.0
+FLAG_TRAVEL = 1.0
 SENSOR_Y = FLAG_RADIUS
 SENSOR_Z = 51
 SENSOR_BACK_Y = 13.5
@@ -181,8 +183,8 @@ PARTS = (
          notes="PCB를 위로 향하게 삽입. 5 mm 홈 중심 반경 48 mm, 접선은 X축."),
     Part("15", "flag_mount", "감지편_체결블록", (22, FLAG_MOUNT_DEPTH, FLAG_MOUNT_HEIGHT), material="PLA", small=True,
          notes="회전판 아랫면에 M3 두 개로 고정. −Y 면에서 가로 M3 볼트로 감지편 고정."),
-    Part("15", "flag", "홈센서_감지편", (20, 4, FLAG_HEIGHT), material="PLA", orientation=INVERTED,
-         small=True, notes="M3 가로 볼트와 와셔로 높이 조절. 5 mm 홈 가운데로 지나가게 조절."),
+    Part("15", "flag", "홈센서_감지편", (20, 4, FLAG_HEIGHT + FLAG_TOP_EXTEND), material="PLA", orientation=INVERTED,
+         small=True, notes="M3 가로 볼트와 와셔로 높이 ±1 mm 조절. 5 mm 홈 가운데로 지나가게 조절."),
     Part("16", "flip", "뒤집기_경사받침", (190, 125, FLIP_FAR_Z), qty=2, supports=True,
          notes="25 mm 평탄부를 벨트 쪽에 설치. M4 나사발 또는 심으로 높이 조절."),
     *(Part("16", "lip", f"뒤집기_탈착립{rise:+d}", (176, 12, 12 + max(0, rise)), value=rise,

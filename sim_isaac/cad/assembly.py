@@ -224,13 +224,31 @@ def _check_home_sensor(clearance, height, minimum, housing, platter):
     outer = specs.FLAG_RADIUS + specs.FLAG_THICKNESS / 2
     # 판과 함께 도는 감지편의 날, 두꺼운 체결부, 체결블록의 회전 포락체.
     blade_sweep = bore_sweep(inner, outer, flag_z, flag_z + 5)
-    shank_sweep = bore_sweep(flag_y - 4, hypot(flag_y, 10), flag_z + 5, specs.TABLE_BOTTOM)
+    shank_sweep = bore_sweep(flag_y - 4, hypot(flag_y, 10), flag_z + 5,
+                             specs.TABLE_BOTTOM + specs.FLAG_TOP_EXTEND)
     block_sweep = bore_sweep(flag_y, hypot(flag_y + specs.FLAG_MOUNT_DEPTH, 11),
                              block_z, specs.TABLE_BOTTOM)
     for label, swept in (("감지편 날", blade_sweep), ("감지편 체결부", shank_sweep),
                          ("감지편 블록", block_sweep)):
         for other_label, other_shape in fixed:
             clearance(f"{label} 한 바퀴와 {other_label}", swept, other_shape)
+    for offset in (-specs.FLAG_TRAVEL, specs.FLAG_TRAVEL):
+        shifted = flag.translate((0, 0, offset))
+        tag = f"감지편 ({offset:+.1f} mm)"
+        clearance(f"{tag}과 회전 상판", shifted, platter)
+        clearance(f"{tag}과 조절 M3 볼트", shifted, flag_bolt)
+        for other_label, other_shape in fixed:
+            clearance(f"{tag}과 {other_label}", shifted, other_shape)
+        shifted_blade = bore_sweep(inner, outer, flag_z + offset, flag_z + 5 + offset)
+        shifted_shank = bore_sweep(flag_y - 4, hypot(flag_y, 10), flag_z + 5 + offset,
+                                   specs.TABLE_BOTTOM + specs.FLAG_TOP_EXTEND + offset)
+        for label, swept in ((f"{tag} 날", shifted_blade), (f"{tag} 체결부", shifted_shank)):
+            for other_label, other_shape in fixed:
+                clearance(f"{label} 한 바퀴와 {other_label}", swept, other_shape)
+        shifted_inserted = slot & shifted
+        minimum(f"{tag} 광학 슬롯 삽입 깊이",
+                shifted_inserted.bounding_box().size.Z if shifted_inserted else 0, 1)
+        minimum(f"{tag} 광학 슬롯 바닥 여유", flag_z + offset - gate_base, 1)
 
     height("ONE022 슬롯과 감지편의 중심 반경", (inner + outer) / 2, sensor_y)
     minimum("감지편 좌우 중 작은 슬롯 여유",

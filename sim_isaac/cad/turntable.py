@@ -6,9 +6,10 @@ from .geometry import Hole, Model, box, cylinder, double_d, hex_prism, prism, sl
 from .specs import (BEARING_BORE, BEARING_CENTERS, BEARING_RING_FLANGE,
                     BEARING_RING_PILOT, BEARING_THICKNESS, COUPLER_HEIGHT, COUPLER_NUT_FLOOR,
                     FLAG_HEIGHT, FLAG_MOUNT_BOLT_Z, FLAG_MOUNT_DEPTH, FLAG_MOUNT_HEIGHT,
-                    FLAG_MOUNT_Y, FLAG_RADIUS, FLAG_THICKNESS, M8_HEAD_SEAT_Z, MOTOR_D_DEPTH,
-                    MOTOR_EAR_PITCH, MOTOR_FACE, MOTOR_OFFSET, SENSOR_BACK_Y, SENSOR_MOUNT_Z,
-                    SENSOR_Y, SENSOR_Z, SPACER_ID, SPACER_OD, TABLE_BOTTOM, TABLE_HEIGHT)
+                    FLAG_MOUNT_Y, FLAG_RADIUS, FLAG_THICKNESS, FLAG_TOP_EXTEND, FLAG_TRAVEL,
+                    M8_HEAD_SEAT_Z, MOTOR_D_DEPTH, MOTOR_EAR_PITCH, MOTOR_FACE, MOTOR_OFFSET,
+                    SENSOR_BACK_Y, SENSOR_MOUNT_Z, SENSOR_Y, SENSOR_Z, SPACER_ID, SPACER_OD,
+                    TABLE_BOTTOM, TABLE_HEIGHT)
 
 
 def platter(_):
@@ -134,14 +135,23 @@ def flag(_):
     # 회전 중에도 센서 홈에서 방사 방향 2 mm 폭을 유지한다.
     outer = FLAG_RADIUS + FLAG_THICKNESS / 2
     inner = FLAG_RADIUS - FLAG_THICKNESS / 2
+    total_height = FLAG_HEIGHT + FLAG_TOP_EXTEND
     arc = cylinder(2 * outer, 6, y=-outer) - cylinder(2 * inner, 6.2, y=-outer, z=-0.1)
     blade = prism([(-8, -4, 0), (8, -4, 0), (10, -4, 2),
                    (10, -4, 6), (-10, -4, 6), (-10, -4, 2)], 4, (0, 1, 0))
-    shape = box(20, 4, FLAG_HEIGHT - 5, y=-2, z=5) + (arc & blade)
+    shape = box(20, 4, total_height - 5, y=-2, z=5) + (arc & blade)
+    # 상판 보스(Y=48.9)와 겹치지 않도록 위로 올라가는 상단 뒷면을 0.3 mm 도피시킨다.
+    step_z = FLAG_HEIGHT - FLAG_TRAVEL - 0.1
+    shape -= prism([(-10.1, -0.3, step_z), (-10.1, 0.01, step_z - 0.3),
+                    (-10.1, 0.01, total_height + 0.1), (-10.1, -0.3, total_height + 0.1)],
+                   20.2, (1, 0, 0))
     model = Model(shape)
     bolt_z = FLAG_HEIGHT - FLAG_MOUNT_HEIGHT + FLAG_MOUNT_BOLT_Z
-    cut = slot(3.4, 4.6, 0, 0, -0.1, 4.2)
+    slot_length = 3.4 + 2 * FLAG_TRAVEL
+    cut = slot(3.4, slot_length, 0, 0, -0.1, 4.2)
     model.shape -= cut.rotate(Axis.Z, 90).rotate(Axis.X, 90).translate((0, 0, bolt_z))
     model.holes.append(Hole(3.4, (0, -4, bolt_z), (0, 0, bolt_z), "z"))
     model.wall("감지편", (0, -FLAG_THICKNESS, 3), (0, 0, 3), minimum=FLAG_THICKNESS)
+    model.wall("장공 아래 벽", (0, -3, 5), (0, -3, bolt_z - slot_length / 2))
+    model.wall("장공 위 벽", (0, -3, bolt_z + slot_length / 2), (0, -3, total_height))
     return model
