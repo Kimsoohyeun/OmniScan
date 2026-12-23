@@ -71,13 +71,14 @@ from lift_rgbd import check_lift, side_boxes  # noqa: E402
 from incline import input_area, resting_z  # noqa: E402
 from stage1_feedback import landed_on_belt, lifted_body  # noqa: E402
 from stage1_plan import BELT_MOVE_MARGIN, DEFAULT_PUSH_LOOKAHEAD, FORK_HEIGHT, Stage1Planning, Tracks, stall_action, x_span, LINE_GAP, LINE_GAP_TIGHT, LINE_GAP_OK, YAW_OK, SLOT_MIN_X, PILE_MAX_TILT  # noqa: E402
-from arms import Unreachable, park_q  # noqa: E402
+from arms import PARK_GRIPPER_DEG, Unreachable, park_q  # noqa: E402
 from belt_split import END_MARGIN, BeltSplit  # noqa: E402
 from place_path import BELT_CLEAR  # noqa: E402
 from box_model import FACES, barcode_scale, ean13, matrix_to_wxyz  # noqa: E402
 from cell_logic import FACE_KO, LOOK, MAX_TILT, Box, Tray, _sep_axis_overlap, covered, face_frame, face_normal, face_toward, grasps, grip_depth, judge, moved, project, rollable_faces, view_pose  # noqa: E402
 from config import load_config  # noqa: E402
 from flow import CLEAR_ABOVE, CLOSED, FIXED_GAP, MATCH_THRESHOLD, OPEN_GAP, decode, flatten_face, log, save  # noqa: E402
+from inspect_view import BLOCKED_AREA, inspect_blockage  # noqa: E402
 from PIL import Image  # noqa: E402
 from prescan import PrescanROI, run_prescan  # noqa: E402
 from so101 import GRIP_DEPTH, rot_z  # noqa: E402
@@ -405,6 +406,10 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.step = 0
         self.stats |= {"line_picks": 0, "belt_moves": 0, "scanned": 0, "rolls": 0, "roll_fails": 0, "wrist_shots": 0, "misplaced": 0, "straightened": 0,
                        "end_reads": 0, "unrollable": 0, "replaced": 0, "handed_off": 0}
+        self._inspect_dirty = False
+        self._inspect_blocked = False
+        if "inspect" in cfg["cameras"]:
+            self.stats |= {"inspect_checks": 0, "inspect_blocked": 0, "inspect_cleared": 0, "inspect_check_s": 0.0}
         self.belt_start = cfg["belt"]["center_x"] - cfg["belt"]["length"] / 2
         self.kinematics = {n: a.kin for n, a in self.cell.arms.items()}
         self.slot_xs = self.slot_band()
@@ -1498,6 +1503,73 @@ class LineFlow(Stage1Planning, flow.Flow):
             self.stats["replaced"] += 1
             self.recenter(name, phase, yaw=yaw0, retry=False)
 
+    def _shoot_empty_inspect(self) -> np.ndarray:
+        # Arm 2의 접힌 링크 일부가 화면 모서리에 보인다. 두 팔을 같은 대기 자세로 두고 찍어
+        # 기준 영상과 실제 확인 영상에 그 부분이 같은 위치에 오게 한다.
+        moved = False
+        for arm in self.cell.arms.values():
+            if not np.allclose(arm.target[:-1], arm.park_q, atol=1e-6):
+                arm.park()
+                moved = True
+        arm = self.cell.arms["arm2"]
+        jaw = math.radians(PARK_GRIPPER_DEG)
+        if not math.isclose(arm.target[-1], jaw, abs_tol=1e-6):
+            arm.gripper(jaw, 0.3)
+            moved = True
+        if moved:
+            self.cell.wait(0.2)  # 관절이 목표각에 안착할 시간을 준다.
+        return self.cell.shoot("inspect", subframes=24)["rgb"]
+
+    def _inspect_removal_candidates(self) -> list[Box]:
+        """정답 자세는 사람 역할이 치울 격리 상자를 고르는 데만 쓴다."""
+        cam = self.cell.camera_model("inspect")
+        eye, look = cam["eye"], cam["look"]
+        right = np.cross(look, cam["up"])
+        right /= np.linalg.norm(right)
+        down = np.cross(look, right)
+        tx = math.tan(math.radians(cam["hfov"] / 2))
+        ty = tx * cam["res"][1] / cam["res"][0]
+        planes = np.array([right - tx * look, -right - tx * look, down - ty * look, -down - ty * look, -look, look])
+        limits = np.array([0, 0, 0, 0, -1, 225])  # 실제로 면을 보여 주는 최대 거리 225mm까지의 시야.
+        candidates = []
+        for name in sorted(self.finished):
+            box = self.cell.box(name)
+            near = planes @ (box.center - eye) - np.abs(planes @ box.rot) @ (np.asarray(box.size) / 2)
+            if np.all(near <= limits):
+                candidates.append(box)
+        return sorted(candidates, key=lambda box: np.linalg.norm(box.center - eye))
+
+    def _inspect_view_clear(self) -> bool:
+        if not (self._inspect_dirty or self._inspect_blocked):
+            return True
+
+        start = self.cell.ticks
+
+        def compare() -> float:
+            self.stats["inspect_checks"] += 1
+            return inspect_blockage(self._inspect_empty, self._shoot_empty_inspect())
+
+        changed = compare()
+        if changed >= BLOCKED_AREA:
+            self.stats["inspect_blocked"] += not self._inspect_blocked  # 이어지는 가림은 한 번으로 센다
+            log("검사 카메라", f"빈 화면과 비교해 가려짐 ({changed:.1%})", changed=changed, reason="inspect_blocked")
+            if self.human_remove:
+                for victim in self._inspect_removal_candidates():
+                    # 이미 판정이 끝난 상자라 결과(outcome)와 더미에서 치운 수(human_removed)는 바꾸지 않는다
+                    self.cell.put_away(victim.id)
+                    self.cell.wait(0.3)  # 기대어 있던 박스가 가라앉게
+                    self.stats["inspect_cleared_boxes"] = [*self.stats.get("inspect_cleared_boxes", []), victim.id]
+                    log("사람 개입", f"사람이 검사 카메라 앞의 격리 상자 {victim.id}을 치움", box=victim.id, reason="inspect_blocked")
+                    changed = compare()
+                    if changed < BLOCKED_AREA:
+                        self.stats["inspect_cleared"] += 1
+                        log("검사 카메라", f"사람이 치운 뒤 시야 회복 ({changed:.1%})", changed=changed)
+                        break
+        self._inspect_blocked = changed >= BLOCKED_AREA
+        self._inspect_dirty = False
+        self.stats["inspect_check_s"] += (self.cell.ticks - start) / 60
+        return not self._inspect_blocked
+
     def show_at_inspect(self, name: str, known_code: str | None = None,
                         appearance: tuple[int | None, float | None] | None = None,
                         keep_held: bool = False):
@@ -1516,6 +1588,9 @@ class LineFlow(Stage1Planning, flow.Flow):
         unseen = [f for f in (bot, *ends) if f not in seen]
         if not unseen:
             return (None, None, [], False, None) if keep_held else (None, None, [], False)
+        if not self._inspect_view_clear():
+            skipped = [{"face": "inspect", "result": "가려짐", "reason": "inspect_blocked"}]
+            return (None, None, skipped, False, None) if keep_held else (None, None, skipped, False)
         t0 = self.cell.ticks
         mono_wrist = self.wrist_color_mode == "mono"
         registered_name, registered_faces = self.registered_inspect.get(self.db.get(known_code), (None, ()))
@@ -1738,6 +1813,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         log("벨트", f"{name}은 다음 박스를 옮길 때 벨트 끝으로 나간다", box=name)
 
     def dropped(self, name: str, phase: str) -> None:
+        self._inspect_dirty = True
         self.stats["dropped"] += 1
         self.release_attach(name)
         for arm in self.cell.arms.values():
@@ -1885,6 +1961,8 @@ class LineFlow(Stage1Planning, flow.Flow):
         if job.movie is not None:
             self.cell.movies.remove(job.movie)
         name, verdict, views = job.name, job.verdict, job.views
+        inspect_blocked = verdict.get("reason") == "inspect_blocked"
+        reason = "검사 카메라 가려짐으로 보류. " if inspect_blocked else ""
         size = self.cell.meta[name]["size"]
         want_code = ean13(self.cell.meta[name]["product"])[0]
         if any(v["code"] == want_code for v in views):
@@ -1906,6 +1984,8 @@ class LineFlow(Stage1Planning, flow.Flow):
         label = {"box": name, "result": verdict["result"], "product": verdict.get("product"), "code": verdict.get("code"),
                  "views": [{k: v for k, v in view.items() if k not in ("rgb", "mask")} for view in views],
                  "labeler": "턴테이블 고정 RGB 카메라, 같은 각도의 빈 턴테이블과의 색 차이 (Grounding DINO, SAM 2 아님)"}
+        if inspect_blocked:
+            label["reason"] = "inspect_blocked"
         (flow.OUT / f"stage3/{name}/label.json").write_text(__import__("json").dumps(label, ensure_ascii=False, indent=1), encoding="utf-8")
         if verdict["result"] == "new_product":
             new_id = 100 + len(self.db)
@@ -1940,7 +2020,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                     added_refs += 1
             log("등록", f"{name}을 신상품 {new_id}(바코드 {verdict['code']})로 등록: 턴테이블 사진 {sum(bool(v['bbox']) for v in views)}장 + "
                        f"파손 검사용 면 사진 {added_refs}장. 사람의 첫 등록 승인은 자동으로 승인한 것으로 처리", box=name, product=new_id)
-            self.outcome(name, "registered", f"신상품 {new_id}로 등록")
+            self.outcome(name, "registered", f"{reason}신상품 {new_id}로 등록")
             self.reinduct(name, "등록한 신상품")
             return
         codes = {v["code"] for v in views if v["code"]}
@@ -1952,17 +2032,17 @@ class LineFlow(Stage1Planning, flow.Flow):
                 log("판정", f"{name}: 턴테이블에서 바코드 {known[0]}를 읽었으나 앞서 본 면에서 파손 확인 "
                            f"({dface} {dmg:.1%}, {', '.join(checked)}) → item_damage", box=name, code=known[0], damage=dmg, damage_face=dface)
                 self.isolate(name, "item_damage")
-                self.outcome(name, "item_damage", f"턴테이블 바코드 정정 후 파손 확인({dface} {dmg:.1%}), item_damage 트레이로 격리")
+                self.outcome(name, "item_damage", f"{reason}턴테이블 바코드 정정 후 파손 확인({dface} {dmg:.1%}), item_damage 트레이로 격리")
                 return
             # 집게나 끝면 때문에 못 읽었던 바코드를 턴테이블에서 읽었고 외관과도 맞는다: 그 바코드를 붙여 둔 채 다시 줄에 넣는다
             self.tracked[name] = known[0]
             log("판정", f"{name}: 턴테이블에서 바코드 {known[0]}를 읽음. 외관과 같은 상품 {self.db[known[0]]}이라 "
                        f"{verdict['result']} → 정정. 바코드를 붙여 두고 벨트에 다시 올린다", box=name, code=known[0])
-            self.outcome(name, "corrected", f"{verdict['result']}에서 턴테이블 바코드로 정정")
+            self.outcome(name, "corrected", f"{reason}{verdict['result']}에서 턴테이블 바코드로 정정")
             self.reinduct(name, "바코드를 정정한 박스")
             return
         self.isolate(name, verdict["result"])
-        self.outcome(name, verdict["result"], f"{flow.TRAYS[verdict['result']]} 트레이로 격리")
+        self.outcome(name, verdict["result"], f"{reason}{flow.TRAYS[verdict['result']]} 트레이로 격리")
 
     def pile_left(self) -> bool:
         """벨트에 아직 줄 세우지 않은 더미 박스가 있는가."""
@@ -2041,6 +2121,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             if box_in_grip is None:
                 raise RuntimeError(f"{arm_name}가 턴테이블의 {name}을 집지 못했다")
             self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
+            if arm_name == "arm2":
+                self._inspect_dirty = True
             self.place(arm, name, box_in_grip, tray["xy"], 0.0, self.z0)
         self.finished.add(name)
         log("격리", f"{'Arm 1' if arm_name == 'arm1' else 'Arm 2'}가 {name}을 {tray['name']} 트레이로 옮김", box=name, tray=tray["name"])
@@ -2049,17 +2131,18 @@ class LineFlow(Stage1Planning, flow.Flow):
         dims = self.cell.box(name).dims
         radius = math.hypot(*dims[:2]) / 2
         gap = abs(self.cfg["turntable"]["center_xy"][0] - self.riser[0][0]) - 56  # 턴테이블 가운데에서 베이스 받침 옆면까지
+        reason = "검사 카메라 가려짐으로 보류. " if verdict.get("reason") == "inspect_blocked" else ""
         if radius > gap - 5:
             # 긴 박스(150mm)는 두 팔의 받침 사이(138mm)에서 돌지 못하고, 옮기다 받침에 부딪혀 떨어졌다
             log("Stage 3", f"{name}은 돌 때 반지름이 {radius:.0f}mm라 턴테이블에서 돌릴 수 없다 (받침까지 {gap:.0f}mm). 사람 호출", box=name, verdict=verdict)
-            self.outcome(name, "사람 호출", f"{verdict['result']} 판정, 턴테이블에 들어가지 않는 크기")
+            self.outcome(name, "사람 호출", f"{reason}{verdict['result']} 판정, 턴테이블에 들어가지 않는 크기")
             self.finish(name)
             return
         if self.reinducted.get(name):
             # 다시 올린 박스가 또 예외: 되풀이하지 않고 판정대로 트레이로 보낸다
             log("Stage 3", f"{name}은 이미 다시 올린 박스다. {verdict['result']} 판정대로 트레이로 보낸다", box=name)
             self.isolate(name, verdict["result"] if verdict["result"] in flow.TRAYS else "hold")
-            self.outcome(name, verdict["result"], f"다시 올린 뒤에도 예외. {flow.TRAYS.get(verdict['result'], 'barcode_damage')} 트레이로 격리")
+            self.outcome(name, verdict["result"], f"{reason}다시 올린 뒤에도 예외. {flow.TRAYS.get(verdict['result'], 'barcode_damage')} 트레이로 격리")
             return
         self.wait_table()  # 앞 박스가 턴테이블을 쓰고 있으면 끝나기를 기다린다
         if not self.backgrounds:
@@ -2766,9 +2849,13 @@ class LineFlow(Stage1Planning, flow.Flow):
         m = self.cell.meta[name]
         damage, faces_checked, damage_face, damaged = 0.0, [], None, False
         seen_for_table = list(self.seen_flats[1]) if self.seen_flats is not None and self.seen_flats[0] == name else []
+        inspect_blocked = any(item.get("reason") == "inspect_blocked" for item in shown)
+        if inspect_blocked:
+            appearance = (None, None)
+            note += " 검사 카메라 가려짐으로 보류"
         appearance_unavailable = appearance[1] is None
         appearance_source = "wrist" if not appearance_unavailable else None
-        if appearance_unavailable and self.wrist_color_mode == "mono":
+        if not inspect_blocked and appearance_unavailable and self.wrist_color_mode == "mono":
             ins_mode = normalize_camera_mode((self.cfg.get("cameras") or {}).get("inspect", {}).get("color_mode", "color")) or "color"
             color_candidates = [
                 ("inspect", fl, None, ins_mode)
@@ -2798,7 +2885,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                 note += " 외관 판정 불가(흑백 손목·컬러 영상 없음)"
             elif appearance_source:
                 note += f" 외관 컬러 대체({appearance_source})"
-        if code in self.db and seen_for_table:
+        if not inspect_blocked and code in self.db and seen_for_table:
             damage, faces_checked, damage_face, damaged = self.check_flats_damage(name, self.db[code], seen_for_table, save_imgs=True)
             if faces_checked:
                 self.stats["damage_checked"] += 1
@@ -2811,14 +2898,17 @@ class LineFlow(Stage1Planning, flow.Flow):
         else:
             self.final_barcode_reads.setdefault(name, False)
         appearance_threshold = INSPECT_MATCH_THRESHOLD if appearance_source == "inspect" else MATCH_THRESHOLD
-        verdict = judge(
-            code,
-            self.db,
-            appearance,
-            appearance_threshold,
-            damaged,
-            appearance_unavailable=appearance_unavailable,
-        )
+        if inspect_blocked:
+            verdict = {"result": "hold", "product": self.db.get(code), "reason": "inspect_blocked"}
+        else:
+            verdict = judge(
+                code,
+                self.db,
+                appearance,
+                appearance_threshold,
+                damaged,
+                appearance_unavailable=appearance_unavailable,
+            )
         hurt = f"파손 {m['damage']}({m['damage_face']})" if m.get("damage") else "파손 없음"
         app_txt = f"{appearance[0]} ({appearance[1]:.3f})" if appearance[1] is not None else "판정 불가"
         extra_log = {"appearance_unavailable": True} if appearance_unavailable else {}
@@ -2975,6 +3065,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             if self.check_hold(arm, name, box_in_grip, "한 번 집기 격리 트레이 이동 직전") > 40:
                 self.dropped(name, "한 번 집기 격리 트레이 이동")
                 return
+            self._inspect_dirty = True
             self.place(arm, name, box_in_grip, tray["xy"], 0.0, self.z0)
         self.finished.add(name)
         self.stats["one_grip_to_tray"] += 1
@@ -3361,6 +3452,11 @@ class LineFlow(Stage1Planning, flow.Flow):
         if not self.baseline and not self.stage1_only:
             self.setup_db()
             self.empty_turntable()
+            if "inspect" in self.cfg["cameras"]:
+                start = self.cell.ticks
+                self._inspect_empty = self._shoot_empty_inspect()
+                self.stats["inspect_check_s"] += (self.cell.ticks - start) / 60
+                save("inspect_empty.png", self._inspect_empty)
         with self.film("overview", "movie_wide", 45):
             if self.baseline:
                 self.run_baseline()
