@@ -5,8 +5,14 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass, replace
 import math
+from pathlib import Path
+import sys
 
 import numpy as np
+
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.append(_HERE)
 
 from arm_motion import ArmMotion
 from box_model import barcode_scale
@@ -42,6 +48,7 @@ class Held:
     rot: np.ndarray
     stop: float
     up_axis: int
+    on_plate: bool
     attached: bool = False
 
 
@@ -98,7 +105,7 @@ class MockArm(ArmMotion):
         for name, held in list(self.held.items()):
             if not held.attached and jaw > held.stop + math.radians(0.7):
                 del self.held[name]
-                self.cell.land(name, previous_up=held.up_axis)
+                self.cell.land(name, previous_up=held.up_axis if held.on_plate else None)
         self.actual[:] = self.target
         self.actual[-1] = max((jaw, *(h.stop for h in self.held.values() if not h.attached)))
 
@@ -163,6 +170,11 @@ class MockCell:
         self._active = []
         self.hidden_names = []
         self._fixed = fixtures(cfg)
+        for arm in self.arms.values():
+            base = arm.kin.base
+            x, y = (base[:3, :3] @ [21, 0, 0] + base[:3, 3])[:2]
+            h = self.z0 + cfg["arm_riser"]
+            self._fixed.append(Solid((x, y, h / 2), (112, 90, h)))
         self._backgrounds = {}
         self._cameras = {}
         self._setup_cameras()
@@ -332,7 +344,7 @@ class MockCell:
         b = self._boxes[name]
         beta = self._plate_pitch(b)
         angle = math.acos(min(1.0, abs(b.rot[2, previous_up]))) if previous_up is not None else 0
-        roll = beta and angle > math.radians(26)
+        roll = angle > math.radians(26)
         fault = self._fault("roll" if roll else "place", name)
         rot = b.rot
         if roll:
@@ -341,9 +353,12 @@ class MockCell:
             lateral[previous_up] = -1
             side = int(np.argmax(lateral))
             threshold = math.atan2(b.size[side], b.size[previous_up])
-            next_up = int(np.argmax(np.abs(b.rot[2])))
-            if next_up != previous_up and (fault or angle < threshold):
-                rot = rpy_matrix(math.pi / 2, 0, 0) @ rot
+            target_up = previous_up if fault or angle < threshold else side
+            plate_rot = rpy_matrix(-beta, 0, 0)
+            if target_up != int(np.argmax(np.abs((plate_rot.T @ rot)[2]))):
+                direction = math.copysign(1.0, rot[1, previous_up] * rot[2, previous_up])
+                correction = direction if target_up == previous_up else -direction
+                rot = rpy_matrix(correction * math.pi / 2, 0, 0) @ rot
         tilt = rpy_matrix(-beta, 0, 0)
         rot = tilt @ _align_up(tilt.T @ rot, np.array([0.0, 0.0, 1.0]))
         center = b.center + ([0, 22, 0] if fault and not roll else np.zeros(3))
@@ -356,7 +371,10 @@ class MockCell:
     def _bind(self, arm, name, hand, stop, attached=False):
         b = self._boxes[name]
         inv = hand[:3, :3].T
-        arm.held[name] = Held(inv @ (b.center - hand[:3, 3]), inv @ b.rot, stop, int(np.argmax(np.abs(b.rot[2]))), attached)
+        plate = self.cfg.get("flip_plate")
+        on_plate = bool(plate and self._center_in(b, plate["center_xy"], plate["size"]))
+        arm.held[name] = Held(inv @ (b.center - hand[:3, 3]), inv @ b.rot, stop,
+                              int(np.argmax(np.abs(b.rot[2]))), on_plate, attached)
 
     def attach(self, arm, name):
         name = self.track_bodies.get(name, name)
@@ -444,6 +462,11 @@ class MockCell:
         self._riders = [n for n in self._active if n not in held and self._on_belt(self._boxes[n], 3)]
         fault = next((f for n in self._riders if (f := self._fault("belt", n))), None)
         self._belt = direction * self.cfg["belt"]["speed"] / 60 * (0.12 if fault else 1)
+        arm = self.arms["arm1"]
+        hand = arm.links["gripper_link"]
+        self._gate = [(hand[:3, :3] @ p + hand[:3, 3], hand[:3, :3] @ rot, half)
+                      for _, p, rot, half in arm.pads()
+                      if hand[2, 3] + finger_tip_z(self.trim) < self.z0 + 50 and hand[2, 2] > 0.96]
         self.record("belt", direction=direction)
 
     def belt_stop(self):
@@ -454,8 +477,20 @@ class MockCell:
         held = self._held_names()
         for n in self._riders:
             b = self._boxes[n]
-            if n not in held and self._on_belt(b, 3) and b.bottom >= self.z0 - 3:
-                self._boxes[n] = replace(b, center=b.center + [self._belt, 0, 0])
+            if n in held or not self._on_belt(b, 3) or b.bottom < self.z0 - 3:
+                continue
+            shift = np.array([self._belt, 0.0, 0.0])
+            if any(self._hits_gate(b, shift, pad) for pad in self._gate):
+                continue
+            self._boxes[n] = replace(b, center=b.center + shift)
+
+    @staticmethod
+    def _hits_gate(b, shift, pad):
+        center, rot, half = pad
+        if np.max(np.abs(center - b.center)) > 110:
+            return False
+        ext = np.asarray(b.size) / 2 + np.abs(b.rot.T @ rot) @ half
+        return bool(np.all(np.abs(b.rot.T @ (center - b.center - shift)) < ext))
 
     def turn_to(self, deg):
         if (table := self.cfg.get("turntable")) and self._turn != deg:
@@ -564,8 +599,14 @@ class MockCell:
             color = (196, 199, 204) if arm.name == "arm1" else (56, 59, 65)
             for link, parts in collision_boxes(self.trim, self.thickness).items():
                 t = links[link]
+                instance = len(labels) + 1
+                labels[instance] = f"/World/{arm.name}/{link}/Mesh"
                 for _, center, size, _ in parts:
-                    frame.draw(Solid(t[:3, :3] @ center + t[:3, 3], size, color, t[:3, :3]))
+                    frame.draw(Solid(t[:3, :3] @ center + t[:3, 3], size, color, t[:3, :3], instance))
+            t = links["gripper_link"]
+            for _, center, rot, half in arm._blade:
+                frame.draw(Solid(t[:3, :3] @ center + t[:3, 3], 2 * half, color, t[:3, :3] @ rot))
+
         return frame.result(depth, segment, labels)
 
     def belt_slope(self):
@@ -573,3 +614,53 @@ class MockCell:
 
     def close(self, exit_code=0):
         """모의 셀에는 종료할 외부 장비가 없다."""
+
+
+def main(argv=None):
+    import argparse
+    from copy import deepcopy
+    import json
+
+    import flow_line
+    from config import OUT, load_config
+
+    flow = flow_line.flow
+
+    if argv is None:
+        argv = sys.argv[1:]
+    parser = argparse.ArgumentParser(prog="mock_cell.py", description=MODE, add_help=False,
+                                     parents=[deepcopy(flow.parser), deepcopy(flow_line._extra)],
+                                     conflict_handler="resolve")
+    parser.set_defaults(config="workcell_line.yaml")
+    opts = parser.parse_args(argv)
+    argv = [part for arg in argv for part in (arg.split("=", 1) if arg.startswith("--config=") else (arg,))]
+    if "--config" not in argv:
+        argv = [*argv, "--config", opts.config]
+    if not opts.out:
+        argv = [*argv, "--out", str(OUT / "mock_cell")]
+    flow_line.configure_cli(argv)
+    cfg = load_config(opts.config)
+    cell = MockCell(cfg, [Fault(**f) for f in cfg.get("mock_faults", [])])
+
+    class MockLineFlow(flow_line.LineFlow):
+        def db_cache_path(self):
+            # 매 실행의 등록 촬영도 명령 기록에 포함하고 Isaac 캐시와 분리한다.
+            return flow.OUT / "reference_photos.pkl"
+
+    flow.log("실행 환경", MODE, cell=MODE)
+    try:
+        MockLineFlow(cfg, cell=cell).run()
+        path = flow.OUT / "summary.json"
+        summary = json.loads(path.read_text(encoding="utf-8"))
+        summary["cell"] = MODE
+        path.write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
+    finally:
+        (flow.OUT / "commands.json").write_text(
+            json.dumps(dict(cell=MODE, commands=cell.commands), ensure_ascii=False, indent=1), encoding="utf-8")
+        flow.open_log().file.close()
+        flow._logger = None
+        cell.close()
+
+
+if __name__ == "__main__":
+    main()

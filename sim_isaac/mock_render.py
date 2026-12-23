@@ -146,9 +146,10 @@ def fixtures(cfg):
     if feed := cfg.get("feed_stage_mm"):
         solids.append(Solid((center - (length + feed) / 2, 0, z - 10), (feed, width, 20)))
     if guide := belt.get("guide_mm"):
-        t, h = guide
+        ledge, h = guide
+        t = 4
         for side in (-1, 1):
-            solids.append(Solid((center, side * (width + t) / 2, z + h / 2),
+            solids.append(Solid((center, side * (width / 2 + ledge + t / 2), z + h / 2),
                                 (length, t, h), (110, 130, 150)))
     if plate := cfg.get("flip_plate"):
         solids.append(Solid((*plate["center_xy"], z / 2), (*plate["size"], z), (140, 145, 153)))
