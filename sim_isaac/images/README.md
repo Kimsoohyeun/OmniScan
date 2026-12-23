@@ -4,6 +4,7 @@
 
 | 파일 | 설명 | 출처 | 커밋 | 날짜 | 크기 |
 | --- | --- | --- | --- | --- | --- |
+| [cad_layout_clearance.png](cad_layout_clearance.png) | 발주 v2→v3의 전체 평면과 05·16 모서리 및 12a 카메라 높이 변경 | CAD 명목 배치 | 이 변경 | 2026-12-23 | 184KB |
 | [flip_inside.png](flip_inside.png) | 박스를 앞뒤로 넘길 때 속 물건(공과 네모)이 쏠리는 모습 | box_motion_test.py --flip | 1fd12bf | 2026-12-11 | 464KB |
 | [line_flow.png](line_flow.png) | 일렬 배치 흐름: 더미 도착, Arm 1 줄 세우기, 손목 카메라 바코드 탐색, 굴려 뒤집기, 신상품 턴테이블 촬영, 끝 | flow_line.py | 1b3a976 | 2026-12-14 | 764KB |
 | [line_layout.png](line_layout.png) | 일렬 배치와 카메라 화면: 전체, 상부 카메라, 보조 카메라, Arm 2 손목 카메라 (턴테이블 카메라를 넣기 전) | workcell_scene.py --config workcell_line.yaml | 1b3a976 | 2026-12-14 | 727KB |
@@ -42,3 +43,7 @@
 | [stage2_flow_change.png](stage2_flow_change.png) | Stage 2 동작 순서 비교(기존 방식 vs one-grip + prescan)와 기존 시뮬레이션 판정 359회 기록 기반 추정 절감량. 먼저 읽기(prescan)는 거울을 설치할 수 없어 뺐다 | `stage2_logic.py`, `prescan.py`, 기존 `flow_trial_*` 62 trial 원자료 | 이 변경 | 2026-12-22 | 462 KB |
 | [handling_card_gain.png](handling_card_gain.png) | 상품별 취급 카드 적용 시 바코드 면별 본 면 수 비교 (시뮬레이션 기록 재계산, 상한, 외관 오거부 1.75% 반영: 평균 3.24→1.70면, 굴림 0.84→0.63회) | 저장된 `flow_trial_*` 62회·판정 359건 로그 재계산 (`handling.py`) | 이 변경 | 2026-12-22 | 153 KB |
 | [mono_damage_before_after.png](mono_damage_before_after.png) | Isaac의 찢긴 면을 컬러·흑백·변화 표시로 비교. 바뀐 자리 0.7%를 옛 기준은 정상 통과, 새 기준은 파손 판정 | 저장한 손목 영상과 등록 사진에 `surface_check.damage_score` 적용 | 이 변경 | 2026-12-22 | 197 KB |
+| [stage1_two_layer_steps.jpg](stage1_two_layer_steps.jpg) | 2단 더미를 푸는 순서: 위 상자부터 내리고, 받침 상자는 위가 빈 뒤에 집는다 (시뮬레이션) | Isaac Sim 6.2, 밤샘 반복 실행의 2단 더미 장면 | 이 변경 | 2026-12-23 | 215 KB |
+| [stage1_leaning_pile_steps.jpg](stage1_leaning_pile_steps.jpg) | 비스듬히 기댄 더미를 푸는 순서: 맨 위와 옆의 반듯한 상자를 먼저 치우고, 남은 기댄 상자를 집는다 (시뮬레이션) | Isaac Sim 6.2, 밤샘 반복 실행의 기댄 더미 장면 | 이 변경 | 2026-12-23 | 310 KB |
+| [inspect_view_blocked.jpg](inspect_view_blocked.jpg) | 떨어진 격리 상자가 검사 카메라를 가린 화면과 사람이 치운 뒤의 화면 (시뮬레이션) | Isaac Sim 6.2, 무작위 더미 302번 | 이 변경 | 2026-12-23 | 92 KB |
+| [damage_tray_marked.jpg](damage_tray_marked.jpg) | 상품 파손 트레이의 위치와, 상자 두 개가 들어가 넘친 모습 (시뮬레이션) | Isaac Sim 6.2 전체 화면에 위치 표시 | 이 변경 | 2026-12-23 | 319 KB |

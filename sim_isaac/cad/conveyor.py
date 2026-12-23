@@ -15,11 +15,16 @@ def flip(_):
         shape += prism([(x-2, -20, 4), (x-2, 100, 4), (x-2, 100, FLIP_FAR_Z-4),
                         (x-2, 0, BELT_Z-4), (x-2, -20, BELT_Z-4)], 4, (1, 0, 0))
     shape += box(190, 120, 5, y=40)
+    # 립 뒤의 상판을 보존하고, 잘린 리브는 45°로 다시 이어 붙인다.
+    x_cut, y_cut, z_cut = specs.FLIP_NOTCH
+    shape -= prism([(-96, -20, -1), (-96, y_cut, -1), (-96, y_cut, z_cut),
+                    (-96, -20, z_cut + 13)],
+                   x_cut + 96, (1, 0, 0))
     model = Model(shape)
     for x in (-71, 71):
         model.bore("M3", (x, -25, 67), "y", 5)
     for x in (-82, 82):
-        for y in (-13, 93):
+        for y in ((specs.FLIP_MOVED_M4[1], 93) if x < 0 else (-13, 93)):
             model.bore("M4", (x, y, 0), "z", 5)
             model.shape -= hex_prism(7.2, 3.5, 2).translate((x, y, 0))
             # 매립 너트를 놓을 수 있도록 위쪽으로 연다.
