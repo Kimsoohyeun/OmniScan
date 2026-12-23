@@ -29,13 +29,12 @@ ARM_TOP_THICKNESS = 10
 ARM_TOP_BOTTOM = ARM_Z - ARM_TOP_THICKNESS
 ARM_SOCKET_D = 14
 ARM_WASHER_D = 12
-ARM1_HOLE_RADII = (72.0, 75.0)
+ARM1_HOLE_RADII = (76.0, 79.0)  # 마주 보는 귀 홀 간격 실물 실측 155 mm, 152~158 mm 허용
 ARM1_ARC_CENTERS = (45, 135, 225, 315)
-ARM1_ARC_TRAVEL = 15
-ARM1_SPARE_ANGLES = (90, 180, 270)
+ARM1_ARC_TRAVEL = 10
 ARM1_TOP_INBOARD = 72
-ARM1_EAR_WIDTH = 27
-ARM1_EAR_TIP_RADIUS = 86.5
+ARM1_EAR_WIDTH = 28.5
+ARM1_EAR_TIP_RADIUS = 91.2
 ARM1_EAR_THICKNESS = 10
 # so101_new_calib.urdf의 base_so101_v2 visual을 base_link로 변환한 실측 메시 치수.
 # 받침 로컬 X = base_link Y, 로컬 Y = 21.3 - base_link X.
@@ -197,7 +196,7 @@ PARTS = (
     Part("04", "pad", "공식손가락_패드20도", (13, 18, 8), qty=4,
          material="TPU 95A", fill=100, small=True, value=20),
     Part("05", "arm1", "흰색팔_받침", (174, 204, 125), fill=30, perimeters=4,
-         notes="45° 방향 원호 장공 4개, 예비 축 방향 장공 3개. M4×30·Ø12 큰 와셔·너트 4세트, "
+         notes="45° 방향 원호 장공 4개. M4×30·Ø12 큰 와셔·너트 4세트, "
                "책상에 고정하기 전에 바닥에서 Ø14 소켓으로 조임. 바닥판 M5 육각구멍붙이 볼트 ×4. " + ARM_STAND_PRINT_NOTES),
     Part("05", "arm2", "검은색팔_받침", (157, 172, 129), fill=30, perimeters=4,
          notes="좌우·뒤 위치결정 턱, Ø5.5 관통 홀 4개. M4×35 접시머리·와셔·너트 4세트, "

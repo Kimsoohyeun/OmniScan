@@ -56,26 +56,22 @@ def pad(angle):
 
 
 def ear_slot(angles, diameter, z, height):
-    """반지름 72~75 mm에서 원형 공구가 지나가는 장공 또는 원호 포락체."""
+    """귀 홀 반지름 범위에서 원형 공구가 지나가는 원호 장공 포락체."""
     inner, outer = specs.ARM1_HOLE_RADII
     first, last = angles
     radial = slot(diameter, outer - inner + diameter, (inner + outer) / 2, 0, z, height)
-    sweep = radial.rotate(Axis.Z, first)
-    if first != last:
-        # 원호 구간의 내·외측은 동심원이고 끝 두 곳은 반지름 방향 캡슐이다.
-        a, b = radians(first), radians(last)
-        wedge = prism([(0, 0, z), (120 * cos(a), 120 * sin(a), z),
-                       (120 * cos(b), 120 * sin(b), z)], height, (0, 0, 1))
-        sector = (cylinder(2 * outer + diameter, height, z=z)
-                  - cylinder(2 * inner - diameter, height, z=z)) & wedge
-        sweep = sweep + sector + radial.rotate(Axis.Z, last)
-    return sweep
+    # 원호 구간의 내·외측은 동심원이고 끝 두 곳은 반지름 방향 캡슐이다.
+    a, b = radians(first), radians(last)
+    wedge = prism([(0, 0, z), (120 * cos(a), 120 * sin(a), z),
+                   (120 * cos(b), 120 * sin(b), z)], height, (0, 0, 1))
+    sector = (cylinder(2 * outer + diameter, height, z=z)
+              - cylinder(2 * inner - diameter, height, z=z)) & wedge
+    return radial.rotate(Axis.Z, first) + sector + radial.rotate(Axis.Z, last)
 
 
 def ear_slot_angles():
     travel = specs.ARM1_ARC_TRAVEL
-    return (tuple((angle - travel, angle + travel) for angle in specs.ARM1_ARC_CENTERS)
-            + tuple((angle, angle) for angle in specs.ARM1_SPARE_ANGLES))
+    return tuple((angle - travel, angle + travel) for angle in specs.ARM1_ARC_CENTERS)
 
 
 def _rect(x_min, x_max, y_min, y_max, z, height):
@@ -87,7 +83,7 @@ def _white_tower(height):
     def wall(x_min, x_max, y_min, y_max):
         return _rect(x_min, x_max, y_min, y_max, 0, height)
 
-    # 바깥 벽은 축 방향 예비 장공을 피하고 M5 공구 쪽을 국소적으로 물린다.
+    # 바깥 벽은 M5 공구 쪽을 국소적으로 물린다.
     # 상류 모서리는 바닥 플랜지 릴리프를 따른다.
     tower = (wall(-83.5, -79.5, -82, -57) + wall(-86.5, -79.5, -61, -57)
              + wall(-86.5, -82.5, -61, 86)

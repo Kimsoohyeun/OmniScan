@@ -139,7 +139,8 @@ def verify_arm_mounts(white_stand, black_stand):
     white_base = cylinder(100, ear_h, z=specs.ARM_Z)
     for angle in (0, 90, 180, 270):
         white_base += ear.rotate(Axis.Z, angle)
-    for angle in (30, 45, 60):
+    travel = specs.ARM1_ARC_TRAVEL
+    for angle in (45 - travel, 45, 45 + travel):
         base = white_base.rotate(Axis.Z, angle).translate(white_origin)
         clear(f"회전 상자와 Arm 1 베이스 ({angle}°)", sweep, base)
     (x_min, y_min), (x_max, y_max) = specs.ARM2_BASE_BOUNDS
