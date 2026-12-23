@@ -104,6 +104,7 @@ from config import OUT as OUT_ROOT, load_config  # noqa: E402
 from inspect_view import BLOCKED_AREA, inspect_blockage  # noqa: E402
 from PIL import Image  # noqa: E402
 from prescan import PrescanROI, run_prescan  # noqa: E402
+from real.wrist_mask import load_wrist_mask, save_wrist_mask, wrist_mask_key  # noqa: E402
 from so101 import GRIP_DEPTH, rot_z  # noqa: E402
 from stage2_logic import (  # noqa: E402
     INSPECT_MATCH_THRESHOLD,
@@ -729,20 +730,45 @@ class LineFlow(Stage1Planning, flow.Flow):
         return [(links[n][:3, :3] @ np.array(c, float) + links[n][:3, 3], links[n][:3, :3], np.array(sz, float) / 2 + 10)
                 for n, parts in self.col_boxes.items() if n in links for _, c, sz, _ in parts]
 
+    def wrist_mask_path(self) -> Path:
+        """손목 카메라 설정(자리·화각·해상도)과 손가락 각별 손가락 가림 마스크 파일 경로."""
+        return OUT_ROOT / "db_cache" / f"{wrist_mask_key(self.wrist, CLOSED)}.png"
+
     def hidden(self) -> np.ndarray:
-        """손목 카메라 화면에서 손가락(닫은 상태)이 늘 가리는 자리. 한 번 찍어 분할로 구한다.
-        실물에서는 빈 배경 앞에서 한 번 찍어 손으로 표시해 두면 된다 (카메라가 손에 붙어 있어 바뀌지 않는다)."""
+        """손목 카메라 화면에서 손가락(닫은 상태)이 늘 가리는 자리.
+
+        순서: ① 저장된 마스크 파일이 있으면 읽는다 ② 분할이 있는 셀이면 구해서 저장한다
+        ③ 둘 다 없으면 만드는 방법을 안내하며 준비 단계에서 멈춘다.
+        """
         if self._hidden is None:
+            cache = self.wrist_mask_path()
+            if cache.exists():
+                mask = load_wrist_mask(cache)
+                if not 0.002 < mask.mean() < 0.6:
+                    raise RuntimeError(f"저장된 손목 마스크({cache})의 가림 비율이 비정상입니다 (화면의 {mask.mean():.0%}). 다시 만드세요")
+                self._hidden = mask
+                save("wrist/hidden.png", mask.astype(np.uint8) * 255)
+                log("손목 카메라", f"손가락이 가리는 자리: 화면의 {mask.mean():.0%}, 위에서 {np.nonzero(mask)[0].max() / mask.shape[0]:.0%}까지 "
+                                f"(저장된 마스크 {cache.name}). 볼 자세를 찾을 때 피한다", hidden=float(mask.mean()), mask=cache.name)
+                return self._hidden
             self.cell.arms["arm2"].gripper(CLOSED, 0.4)
             self.cell.arms["arm2"].wait(0.3)
-            ids, labels = self.cell.shoot("wrist", segment=True, res=(648, 486))["seg"]
+            shot = self.cell.shoot("wrist", segment=True, res=(648, 486))
+            seg = shot.get("seg")
+            if seg is None:
+                raise RuntimeError(
+                    f"손목 카메라의 손가락 가림 마스크 파일({cache})이 없고 이 셀은 정답 분할을 제공하지 않습니다. "
+                    f"손가락을 닫은 채 여러 자세로 찍은 사진으로 `python -m real.wrist_mask <사진 폴더> --out {cache}`를 실행해 마스크를 만든 뒤 다시 시작하세요"
+                )
+            ids, labels = seg
             mask = np.isin(ids, [k for k, v in labels.items() if "/arm2/" in v and ("gripper_link" in v or "moving_jaw" in v)])
             if not 0.002 < mask.mean() < 0.5:
                 raise RuntimeError(f"손목 카메라에서 손가락 자리를 찾지 못했다 (화면의 {mask.mean():.0%})")
             self._hidden = cv2.dilate(mask.astype(np.uint8), np.ones((11, 11), np.uint8)) > 0
+            save_wrist_mask(cache, self._hidden)
             save("wrist/hidden.png", mask.astype(np.uint8) * 255)
             log("손목 카메라", f"손가락이 가리는 자리: 화면의 {mask.mean():.0%}, 위에서 {np.nonzero(mask)[0].max() / mask.shape[0]:.0%}까지. "
-                            f"볼 자세를 찾을 때 피한다", hidden=float(mask.mean()))
+                            f"볼 자세를 찾을 때 피한다", hidden=float(mask.mean()), mask=cache.name)
         return self._hidden
 
     def wrist_look(self, b: Box, which: str):
@@ -3714,6 +3740,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             save("start_assist.png", self.cell.shoot("assist")["rgb"])
         if not self.baseline and not self.stage1_only:
             self.setup_db()
+            if not getattr(self, "basic", False) and "wrist" in self.cfg.get("cameras", {}):
+                self.hidden()
             self.empty_turntable()
             if "inspect" in self.cfg["cameras"]:
                 start = self.cell.ticks
@@ -3723,6 +3751,8 @@ class LineFlow(Stage1Planning, flow.Flow):
                     raise RuntimeError("검사 카메라의 빈 화면 기준 사진을 찍지 못했다. 카메라를 확인하고 다시 시작한다")
                 self.stats["inspect_check_s"] += (self.cell.ticks - start) / 60
                 save("inspect_empty.png", self._inspect_empty)
+        elif self.baseline and not getattr(self, "basic", False) and "wrist" in self.cfg.get("cameras", {}):
+            self.hidden()
         with self.film("overview", "movie_wide", 45):
             if self.baseline:
                 self.run_baseline()

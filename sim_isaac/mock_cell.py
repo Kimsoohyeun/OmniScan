@@ -663,6 +663,10 @@ def main(argv=None):
             # 매 실행의 등록 촬영도 명령 기록에 포함하고 Isaac 캐시와 분리한다.
             return flow.OUT / "reference_photos.pkl"
 
+        def wrist_mask_path(self):
+            # 매 실행의 손목 마스크도 출력 폴더에 저장하고 Isaac 캐시와 분리한다.
+            return flow.OUT / f"{flow_line.wrist_mask_key(self.wrist, flow.CLOSED)}.png"
+
     flow.log("실행 환경", MODE, cell=MODE)
     try:
         MockLineFlow(cfg, cell=cell).run()
