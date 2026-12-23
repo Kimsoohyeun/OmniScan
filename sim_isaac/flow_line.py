@@ -1541,8 +1541,6 @@ class LineFlow(Stage1Planning, flow.Flow):
                 self._inspect_view_unusable = True
                 log("검사 카메라", "빈 화면 확인 촬영이 비어 있어 보지 못함으로 보류", reason="unusable_photo")
                 return None
-            if is_unusable_image(self._inspect_empty):
-                self._inspect_empty = current
             return inspect_blockage(self._inspect_empty, current)
 
         changed = compare()
@@ -1801,8 +1799,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                     self.cell.tick()  # 1/60초 동안 약 1.4mm 내려오며 렌더 자세가 반영된다
                     shot, usable = self._shoot_usable("inspect", subframes=24)
                     if not usable:
-                        self.cell.teleport(name, self.cell.parking(self.cell.park_slot[name]), math.radians(self.cell.parking_yaw))
-                        continue
+                        raise RuntimeError(f"setup_db: 검사 카메라가 {name}의 등록 사진을 찍지 못했다")
                     rgb = shot["rgb"]
                     b = self.cell.box(name)
                     if np.linalg.norm(b.center[:2] - cam["eye"][:2]) > 10:
@@ -3586,6 +3583,9 @@ class LineFlow(Stage1Planning, flow.Flow):
             if "inspect" in self.cfg["cameras"]:
                 start = self.cell.ticks
                 self._inspect_empty = self._shoot_empty_inspect()
+                if is_unusable_image(self._inspect_empty):
+                    # 나중 사진을 기준으로 삼으면 가려진 화면이 빈 화면으로 굳는다
+                    raise RuntimeError("검사 카메라의 빈 화면 기준 사진을 찍지 못했다. 카메라를 확인하고 다시 시작한다")
                 self.stats["inspect_check_s"] += (self.cell.ticks - start) / 60
                 save("inspect_empty.png", self._inspect_empty)
         with self.film("overview", "movie_wide", 45):

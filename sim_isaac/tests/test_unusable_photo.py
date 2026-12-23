@@ -313,9 +313,9 @@ class ContinuousBlankMockCellTests(unittest.TestCase):
                     patch.dict(os.environ, {"SO101_DIR": str(FIXTURES)}), \
                     patch.object(flow, "Features", ColorFeatures):
                 shared_cache = Path(tmp) / "shared_reference_photos.pkl"
-                for blank_cam in ("wrist", "inspect"):
-                    with self.subTest(blank_cam=blank_cam), patch.object(flow, "_logger", None):
-                        out = Path(tmp) / f"blank_{blank_cam}"
+                for blank_cam, since in (("wrist", "run_line"), ("inspect", "run_line"), ("inspect", "setup_db")):
+                    with self.subTest(blank_cam=blank_cam, since=since), patch.object(flow, "_logger", None):
+                        out = Path(tmp) / f"blank_{blank_cam}_{since}"
                         flow_line.configure_cli(["--out", str(out), "--no-movie", "--human-remove"])
                         flow.open_log()
                         cell = AlwaysBlankMockCell(cfg, blank_cam)
@@ -325,14 +325,22 @@ class ContinuousBlankMockCellTests(unittest.TestCase):
                                 return shared_cache
 
                         runner = _TestLineFlow(cfg, cell=cell)
-                        orig_setup_db = runner.setup_db
+                        setup_db, run_line = runner.setup_db, runner.run_line
 
                         def setup_then_arm():
-                            orig_setup_db()
-                            cell.armed = True
+                            setup_db()
+                            cell.armed = since == "setup_db"
 
-                        runner.setup_db = setup_then_arm
+                        def arm_then_run():
+                            cell.armed = True
+                            run_line()
+
+                        runner.setup_db, runner.run_line = setup_then_arm, arm_then_run
                         try:
+                            if since == "setup_db":  # 빈 화면 기준 사진부터 까맣다: 시작하지 않는다
+                                with self.assertRaisesRegex(RuntimeError, "기준 사진"):
+                                    runner.run()
+                                continue
                             runner.run()
                         finally:
                             flow.open_log().file.close()
