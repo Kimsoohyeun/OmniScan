@@ -34,7 +34,7 @@ if "--config" not in sys.argv:
 if "--headless" not in sys.argv:
     sys.argv += ["--headless"]
 
-import flow  # noqa: E402  (Isaac Sim을 띄운다)
+from isaac_cell import Cell  # noqa: E402  (Isaac Sim을 띄운다)
 import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 import trials  # noqa: E402
@@ -72,7 +72,7 @@ class Scenes:
     def __init__(self, cfg: dict) -> None:
         self.rng = np.random.default_rng(args.seed)
         self.cfg = dict(cfg, pile=pool_entries(cfg, self.rng))
-        self.cell = flow.Cell(self.cfg)
+        self.cell = Cell(self.cfg)
         self.stage = self.cell.scene.stage
         self.z0 = cfg["plane_height"]
         self.pool = {}  # 상품 -> 박스 이름들
