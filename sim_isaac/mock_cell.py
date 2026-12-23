@@ -633,7 +633,10 @@ def main(argv=None):
     from copy import deepcopy
     import json
 
-    import flow_line
+    if __package__:  # flow_line과 같은 방식. 꾸러미로 부르면 부른 쪽이 가진 flow를 함께 쓴다
+        from . import flow_line
+    else:
+        import flow_line
     from config import OUT, load_config
 
     flow = flow_line.flow
