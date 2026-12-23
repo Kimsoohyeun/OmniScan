@@ -852,6 +852,16 @@ class MotionController:
         self._last_status = st
         return st
 
+    def _start_belt(self, signed_pct: int) -> None:
+        """BELT 명령을 보낸다. 응답을 확인하지 못하면 이미 켜졌을 수 있으므로 정지시킨 뒤 오류를 낸다."""
+        try:
+            self._send_command(f"BELT {signed_pct}")
+        except DeviceCommandError:
+            raise  # 아두이노가 거절했다: 이 명령으로는 켜지지 않았다
+        except MotionError:
+            self._send_stop_command("BSTOP")
+            raise
+
     def belt_run(self, direction: int, speed_cmd: int | None = None) -> int:
         """벨트를 지정 방향(+1 정방향 / -1 역방향)으로 구동한다. 반환값은 전송한 명령%."""
         self._ensure_belt_unlocked()
@@ -861,7 +871,7 @@ class MotionController:
         signed = direction * cmd_pct
         self._stop_event.clear()
         self._belt_cancel.clear()
-        self._send_command(f"BELT {signed}")
+        self._start_belt(signed)
         return signed
 
     def belt_stop(self) -> None:
@@ -893,9 +903,15 @@ class MotionController:
         direction, cmd_pct, speed_mm_s, offset_mm, run_seconds = self.config.belt.plan_move(
             mm, speed_cmd=speed_cmd
         )
+        limit_s = self.firmware.belt_max_run_ms / 1000.0
+        if run_seconds >= limit_s:
+            raise ValueError(
+                f"{abs(mm):.0f}mm 이동에는 {run_seconds:.1f}초가 필요한데 펌웨어가 {limit_s:.1f}초에 벨트를 세웁니다. "
+                "나눠서 이동하거나 더 빠른 명령값을 쓰세요."
+            )
         self._stop_event.clear()
         self._belt_cancel.clear()
-        self._send_command(f"BELT {direction * cmd_pct}")
+        self._start_belt(direction * cmd_pct)
         aborted = False
         start = self._clock()
         deadline = start + run_seconds

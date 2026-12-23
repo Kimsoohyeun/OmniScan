@@ -341,7 +341,7 @@ class FakeArduinoSerial:
             self.belt_limit_tripped = False
             if pct != 0:
                 self._belt_start_mono = time.monotonic()
-            self._emit_response(f"OK {seq} BELT {pct}")
+            self._emit_response(f"OK {seq} BELT {pct}", cmd=cmd)
             return
 
         if cmd == "BSTOP":
@@ -818,6 +818,25 @@ class MotionControllerTest(unittest.TestCase):
         with self.assertRaises(WrongDeviceError):
             with MotionController(_fast_config(), serial_conn=old_fake, enable_heartbeat=False):
                 pass
+
+    def test_lost_belt_start_response_stops_belt_before_raising(self) -> None:
+        belt = BeltCalibration(default_command=50, forward={50: BeltSpeedPoint(100.0, 0.0)})
+        for start in (lambda m: m.belt_run(1), lambda m: m.belt_move(5.0)):
+            fake = FakeArduinoSerial()
+            with MotionController(_fast_config(belt=belt), serial_conn=fake, enable_heartbeat=False) as m:
+                fake.drop_response_for_cmd["BELT"] = 1
+                with self.assertRaises(MotionTimeoutError):
+                    start(m)
+                self.assertEqual([cmd for _, cmd in fake.received_commands][-2:], ["BELT 50", "BSTOP"])
+                self.assertEqual(fake.belt_target, 0)
+
+    def test_belt_move_longer_than_firmware_limit_is_rejected_without_moving(self) -> None:
+        belt = BeltCalibration(default_command=50, forward={50: BeltSpeedPoint(100.0, 0.0)})
+        fake = FakeArduinoSerial(belt_max_run_ms=1000)
+        with MotionController(_fast_config(belt=belt), serial_conn=fake, enable_heartbeat=False) as m:
+            with self.assertRaisesRegex(ValueError, "나눠서"):
+                m.belt_move(100.0)
+            self.assertFalse([cmd for _, cmd in fake.received_commands if cmd.startswith("BELT")])
 
     def test_belt_stop_retries_on_corrupted_line_and_dropped_response(self) -> None:
         belt = BeltCalibration(
