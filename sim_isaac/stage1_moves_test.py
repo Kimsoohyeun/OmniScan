@@ -169,7 +169,7 @@ def main():
             ("standard", 0, [-30, 21]), ("flat", 5, [100, 41]),
         ]
     ]
-    line.args.no_record = True
+    line.args.record_picks = False
     cell = line.LineFlow(cfg)
     for label in (selected.move,) if selected.move else cases:
         layout, planner = cases[label]
