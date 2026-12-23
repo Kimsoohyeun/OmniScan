@@ -37,3 +37,8 @@ CLAUDE.local.md
 
 # Isaac Sim이 실행한 폴더에 만드는 파일
 ucode.elf
+
+# 장비마다 다른 실물 설정 (USB 일련번호, 보정값)
+sim_isaac/real/*.yaml
+!sim_isaac/real/*.example.yaml
+sim_isaac/real/*.json

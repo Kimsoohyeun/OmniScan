@@ -73,13 +73,14 @@ class SO101Control:
     def joints(self):
         return self.joint_map.decode(self.follower.get_observation())
 
-    def send(self, radians):
-        """현재 위치와 차이가 너무 큰 목표는 거절한다. 반환값은 전송된 목표다."""
+    def send(self, radians, *, step_reference=None):
+        """기준 위치에서 너무 먼 목표는 거절한다. 생략하면 현재 위치를 읽는다."""
         action = self.joint_map.encode(radians)
-        current = self.follower.get_observation()
-        self.joint_map.decode(current)
-        if np.any(np.abs(positions(action) - positions(current)) > self.max_step):
-            raise ValueError("현재 위치에서 허용된 1회 이동량을 넘었습니다.")
+        if step_reference is None:
+            step_reference = self.follower.get_observation()
+        self.joint_map.decode(step_reference)
+        if np.any(np.abs(positions(action) - positions(step_reference)) > self.max_step):
+            raise ValueError("기준 위치에서 허용된 1회 이동량을 넘었습니다.")
         return self.joint_map.decode(self.follower.send_action(action))
 
 
