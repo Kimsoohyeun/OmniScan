@@ -198,10 +198,10 @@ PARTS = (
          material="TPU 95A", fill=100, small=True, value=20),
     Part("05", "arm1", "흰색팔_받침", (174, 204, 125), fill=30, perimeters=4,
          notes="45° 방향 원호 장공 4개, 예비 축 방향 장공 3개. M4×30·Ø12 큰 와셔·너트 4세트, "
-               "책상에 고정하기 전에 바닥에서 Ø14 소켓으로 조임. 바닥판 M5 ×4. " + ARM_STAND_PRINT_NOTES),
+               "책상에 고정하기 전에 바닥에서 Ø14 소켓으로 조임. 바닥판 M5 육각구멍붙이 볼트 ×4. " + ARM_STAND_PRINT_NOTES),
     Part("05", "arm2", "검은색팔_받침", (157, 172, 129), fill=30, perimeters=4,
          notes="좌우·뒤 위치결정 턱, Ø5.5 관통 홀 4개. M4×35 접시머리·와셔·너트 4세트, "
-               "책상에 고정하기 전에 바닥에서 Ø14 소켓으로 조임. 바닥판 M5 ×4. " + ARM_STAND_PRINT_NOTES),
+               "책상에 고정하기 전에 바닥에서 Ø14 소켓으로 조임. 바닥판 M5 육각구멍붙이 볼트 ×4. " + ARM_STAND_PRINT_NOTES),
     *(Part("06a", "clip", f"케이블_클립{d}", (d + 14, 12, d/2 + 3 + ((d/2 + 2)**2 - (d*0.315)**2)**0.5), qty=2, small=True,
            orientation=SIDE, value=d, notes="얇은 케이블타이로 평면 받침에 고정.") for d in (4, 5, 6, 8)),
     Part("10", "assist", "보조카메라_브래킷", (45, 43, 40.36), supports=True,

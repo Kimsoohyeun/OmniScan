@@ -104,6 +104,9 @@ def _white_tower(height):
     for x in (-65, -44, -22, 22):
         front = -82 if x < -63 else -86.5
         tower += wall(x - 1.5, x + 1.5, front, 86.5)
+    # 소켓 통로에 끊긴 두 리브가 혼자 서지 않게 바깥벽과 묶는다.
+    for y in (-14, 14):
+        tower += wall(-83, -22, y - 1.5, y + 1.5)
     return tower
 
 
@@ -121,8 +124,10 @@ def arm(white):
     inward = 1 if white else -1
     limit = specs.ARM_TOWER_INBOARD
     trim = box(100, flange_d + 1, 15.2, x=inward * (limit + 50), z=-0.1)
-    well_w, well_d, well_y = (148, 148, 0) if white else (118, 99, -6.5)
-    flange = box(flange_w, flange_d, 15) - box(well_w, well_d, 15.2, y=well_y, z=-0.1)
+    # 바닥판 안쪽 구멍은 기둥 안쪽에만 둔다.
+    well = (_rect(-74, 74, -74, 74, -0.1, 15.2) if white
+            else _rect(-59, 59, specs.ARM2_TOP_FRONT + 4, 43, -0.1, 15.2))
+    flange = box(flange_w, flange_d, 15) - well
     flange = (flange - trim) + box(5, 158 if white else 122, 15, x=inward * (limit - 2.5))
     if white:
         edge_x, edge_y = specs.ARM1_NOTCH
