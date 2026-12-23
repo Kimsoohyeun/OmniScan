@@ -4,6 +4,12 @@
 
 | 파일 | 설명 | 출처 | 커밋 | 날짜 | 크기 |
 | --- | --- | --- | --- | --- | --- |
+| [cad_layout_clearance.png](cad_layout_clearance.png) | 발주 v2→v3의 전체 평면과 05·16 모서리 및 12a 카메라 높이 변경 | CAD 명목 배치 | 이 변경 | 2026-12-23 | 184KB |
+| [flip_inside.png](flip_inside.png) | 박스를 앞뒤로 넘길 때 속 물건(공과 네모)이 쏠리는 모습 | box_motion_test.py --flip | 1fd12bf | 2026-12-11 | 464KB |
+| [line_flow.png](line_flow.png) | 일렬 배치 흐름: 더미 도착, Arm 1 줄 세우기, 손목 카메라 바코드 탐색, 굴려 뒤집기, 신상품 턴테이블 촬영, 끝 | flow_line.py | 1b3a976 | 2026-12-14 | 764KB |
+| [line_layout.png](line_layout.png) | 일렬 배치와 카메라 화면: 전체, 상부 카메라, 보조 카메라, Arm 2 손목 카메라 (턴테이블 카메라를 넣기 전) | workcell_scene.py --config workcell_line.yaml | 1b3a976 | 2026-12-14 | 727KB |
+| [overview.png](overview.png) | 작업 셀 전체 모습 (트레이 배치) | workcell_scene.py | 1b3a976 | 2026-12-14 | 373KB |
+| [stage2_bottom.png](stage2_bottom.png) | Stage 2: 든 박스의 바닥면을 검사 카메라에 보이고(왼쪽) 면을 펴서 읽음(오른쪽) | flow.py | 1b3a976 | 2026-12-14 | 462KB |
 | [process_flow.png](process_flow.png) | 전체 흐름도: Stage 1 줄 세우기, Stage 2 판독과 판정, Stage 3 예외 처리, 재투입 | `run_line` 순서를 그린 개념도 | 이 변경 | 2026-12-23 | 313 KB |
 | [process_cell_parts.jpg](process_cell_parts.jpg) | 스캔 셀의 팔·카메라·받침·트레이에 번호와 이름을 붙인 화면 (시뮬레이션) | 전체 공정 실행 night-2026-12-23 / flow-grd-305 | 이 변경 | 2026-12-23 | 100 KB |
 | [process_pile_found.jpg](process_pile_found.jpg) | 위 카메라 원본과 박스 다섯 개를 찾아낸 결과 비교 (시뮬레이션) | 전체 공정 실행 night-2026-12-23 / flow-grd-305 | 이 변경 | 2026-12-23 | 98 KB |
@@ -16,12 +22,6 @@
 | [process_damage_check.jpg](process_damage_check.jpg) | 눌린 자국을 정상 사진과 겹쳐 찾은 과정. 빨간 곳이 달라진 자리 7.5% (시뮬레이션) | 전체 공정 실행 night-2026-12-23 / flow-grd-305 | 이 변경 | 2026-12-23 | 123 KB |
 | [process_turntable_views.jpg](process_turntable_views.jpg) | 처음 보는 상품을 30°씩 돌려 찍은 12장 (시뮬레이션) | 전체 공정 실행 night-2026-12-23 / flow-grd-305 | 이 변경 | 2026-12-23 | 182 KB |
 | [process_end.jpg](process_end.jpg) | 실행이 끝난 뒤 다섯 박스가 간 곳 (시뮬레이션) | 전체 공정 실행 night-2026-12-23 / flow-grd-305 | 이 변경 | 2026-12-23 | 102 KB |
-| [cad_layout_clearance.png](cad_layout_clearance.png) | 발주 v2→v3의 전체 평면과 05·16 모서리 및 12a 카메라 높이 변경 | CAD 명목 배치 | 이 변경 | 2026-12-23 | 184KB |
-| [flip_inside.png](flip_inside.png) | 박스를 앞뒤로 넘길 때 속 물건(공과 네모)이 쏠리는 모습 | box_motion_test.py --flip | 1fd12bf | 2026-12-11 | 464KB |
-| [line_flow.png](line_flow.png) | 일렬 배치 흐름: 더미 도착, Arm 1 줄 세우기, 손목 카메라 바코드 탐색, 굴려 뒤집기, 신상품 턴테이블 촬영, 끝 | flow_line.py | 1b3a976 | 2026-12-14 | 764KB |
-| [line_layout.png](line_layout.png) | 일렬 배치와 카메라 화면: 전체, 상부 카메라, 보조 카메라, Arm 2 손목 카메라 (턴테이블 카메라를 넣기 전) | workcell_scene.py --config workcell_line.yaml | 1b3a976 | 2026-12-14 | 727KB |
-| [overview.png](overview.png) | 작업 셀 전체 모습 (트레이 배치) | workcell_scene.py | 1b3a976 | 2026-12-14 | 373KB |
-| [stage2_bottom.png](stage2_bottom.png) | Stage 2: 든 박스의 바닥면을 검사 카메라에 보이고(왼쪽) 면을 펴서 읽음(오른쪽) | flow.py | 1b3a976 | 2026-12-14 | 462KB |
 | [stage1_new_moves.png](stage1_new_moves.png) | 같은 막힌 장면에서 기존 계획, 끝면 집기, 벨트 분리 전후를 위에서 본 그림. 손은 충돌 모양의 윤곽 (진한 색 손끝, 옅은 색 그 위의 손가락과 턱) | 밀집도 중간 시드 176의 시뮬레이션 자세 기록과 150mm 벨트 기하 계산 (실물 결과 아님) | 이 변경 | 2026-12-22 | 130KB |
 | [line_cell_overview.jpg](line_cell_overview.jpg) | 일렬 배치 셀 전체: Arm 1(노랑), Arm 2(주황), 턴테이블, 12° 경사 뒤집기 받침, 검사 카메라 받침, 짧은 손가락 | flow_line.py 기본 더미, 턱 충돌 상자 수정 코드(8cebc2c) | 84f7481+수정 | 2026-12-15 | 49KB |
 | [line_lined_up_top.jpg](line_lined_up_top.jpg) | Arm 1이 더미를 벨트 위에 한 줄로 늘어놓은 뒤 위에서 본 모습 | flow_line.py 기본 더미, 8cebc2c | 84f7481+수정 | 2026-12-15 | 40KB |
