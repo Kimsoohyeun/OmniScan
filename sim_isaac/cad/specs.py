@@ -89,6 +89,8 @@ FLAG_MOUNT_DEPTH = 8
 FLAG_MOUNT_HEIGHT = 7.5
 FLAG_MOUNT_BOLT_Z = 4
 FLAG_HEIGHT = 12.5
+FLAG_TOP_EXTEND = 2.0
+FLAG_TRAVEL = 1.0
 SENSOR_Y = FLAG_RADIUS
 SENSOR_Z = 51
 SENSOR_BACK_Y = 13.5
@@ -174,7 +176,7 @@ PARTS = (
     Part("10", "assist", "보조카메라_브래킷", (45, 43, 40.36), supports=True,
          notes="40° 하향. Ø2.6 mm M2/M2.5 여유 홀. 레일이나 2020 지주에 달아 높이 조정."),
     Part("11", "inspection", "검사카메라_하우징", (81, 81, 65), supports=True,
-         notes="70×70×3 mm 아크릴 별도. 좌우 USB 플러그 홈 3.6 mm. OV5640은 폼테이프와 케이블타이로 고정해 렌즈 Z30 조절."),
+         notes="70×70×3 mm 아크릴 별도. 좌우 Z15~30, Y±9 USB 관통 홈. OV5640은 폼테이프와 케이블타이로 고정해 렌즈 Z30 조절."),
     Part("12", "astra", "AstraS_직각어댑터", (176, 66, 50), supports=True,
          notes="M6×12 이하 볼트 사용, 나사 깊이 7.2 mm 주의. 클립 내폭 168 mm. 밴드 2개와 기둥 별도."),
     Part("12a", "mast", "턴테이블카메라_기둥", (50, 48, MAST_HINGE_Z + 9), supports=True,
@@ -191,10 +193,10 @@ PARTS = (
                    "흰색·회색·아이보리 등 무채색으로 대체 불가."),
       )),
     Part("14", "housing", "모터_베어링_하우징", (122, 132, 72), fill=50, supports=True,
-         notes="출력축과 베어링 중심 일치. 귀 M4×2. +Y 판은 센서와 ULN2003 결속용."),
+         notes="출력축과 베어링 중심 일치. 아래 개구부로 모터 직선 삽입, 위 M4 너트 자리×2, 앞쪽 전선 배출 홈. +Y 판은 센서와 ULN2003 결속용."),
     *(Part("14", "ring", f"608ZZ_링{bore:.2f}", (30, 30, 9), qty=2, small=True,
-           orientation=INVERTED, value=bore, supports=True,
-           notes="동일 규격 두 개 선택. Ø22.8 파일럿을 Ø23 하우징에 삽입.") for bore in BEARING_RING_IDS),
+           orientation=FLAT, value=bore, supports=True,
+           notes="동일 규격 두 개 선택. Ø22.8 파일럿을 Ø23 하우징에 삽입. 바닥면 출력으로 베어링 압입 내벽에 서포트 없음(바깥 플랜지 아래만 서포트).") for bore in BEARING_RING_IDS),
     *(Part("14", "coupler", f"D컷_커플러{flat:.1f}", (22, 22, 16), qty=2, small=True,
            value=flat, notes="상부 M8 맞변 13.2 너트 트랩. 축 끝 1 mm 간극 확인.") for flat in MOTOR_FLATS),
     *(Part("14", "spacer", name, (SPACER_OD, SPACER_OD, length), qty=2, fill=100,
@@ -208,8 +210,8 @@ PARTS = (
          notes="PCB를 위로 향하게 삽입. 5 mm 홈 중심 반경 48 mm, 접선은 X축."),
     Part("15", "flag_mount", "감지편_체결블록", (22, FLAG_MOUNT_DEPTH, FLAG_MOUNT_HEIGHT), material="PLA", small=True,
          notes="회전판 아랫면에 M3 두 개로 고정. −Y 면에서 가로 M3 볼트로 감지편 고정."),
-    Part("15", "flag", "홈센서_감지편", (20, 4, FLAG_HEIGHT), material="PLA", orientation=INVERTED,
-         small=True, notes="M3 가로 볼트와 와셔로 높이 조절. 5 mm 홈 가운데로 지나가게 조절."),
+    Part("15", "flag", "홈센서_감지편", (20, 4, FLAG_HEIGHT + FLAG_TOP_EXTEND), material="PLA", orientation=INVERTED,
+         small=True, notes="M3 가로 볼트와 와셔로 높이 ±1 mm 조절. 5 mm 홈 가운데로 지나가게 조절."),
     Part("16", "flip", "뒤집기_경사받침", (190, 125, FLIP_FAR_Z), qty=2, supports=True,
          notes="25 mm 평탄부를 벨트 쪽에 설치. 하류 크래들 쪽 릴리프를 맞춤. M4 나사발 또는 심으로 높이 조절."),
     *(Part("16", "lip", f"뒤집기_탈착립{rise:+d}", (176, 12, 12 + max(0, rise)), value=rise,
