@@ -70,7 +70,7 @@ import perception as perc  # noqa: E402
 from lift_rgbd import check_lift, side_boxes  # noqa: E402
 from incline import input_area, resting_z  # noqa: E402
 from stage1_feedback import landed_on_belt, lifted_body  # noqa: E402
-from stage1_plan import DEFAULT_PUSH_LOOKAHEAD, FORK_HEIGHT, Stage1Planning, Tracks, stall_action, x_span, LINE_GAP, LINE_GAP_TIGHT, LINE_GAP_OK, YAW_OK, SLOT_MIN_X, PILE_MAX_TILT  # noqa: E402
+from stage1_plan import BELT_MOVE_MARGIN, DEFAULT_PUSH_LOOKAHEAD, FORK_HEIGHT, Stage1Planning, Tracks, stall_action, x_span, LINE_GAP, LINE_GAP_TIGHT, LINE_GAP_OK, YAW_OK, SLOT_MIN_X, PILE_MAX_TILT  # noqa: E402
 from arms import Unreachable, park_q  # noqa: E402
 from belt_split import END_MARGIN, BeltSplit  # noqa: E402
 from place_path import BELT_CLEAR  # noqa: E402
@@ -2142,6 +2142,23 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.run_belt(lambda: not (self.done - self.finished), "판정이 끝난 박스를 먼저 벨트 끝으로 내보냄")
         return True
 
+    def exit_done_after_stall(self, todo: list[Box], done_boxes: list[Box]) -> str:
+        """막혔을 때 자리를 차지한, 판정이 끝난 박스를 내보낸다.
+        exited: 하나 이상 나감. stayed: 벨트를 돌렸지만 나가지 않음. unsafe: 줄 서지 않은 박스가 Arm 1 범위를 벗어나 돌리지 않음."""
+        ids = {b.id for b in done_boxes}
+        # 배출되면 바로 멈춘다. 미끄러져 늦게 나가도 distance까지만 돌리고, 정지 오차 여유는 안전 검사가 그 위에 더 본다
+        distance = max(1.0, EXIT_X - min(b.center[0] for b in done_boxes) + 2) + BELT_MOVE_MARGIN
+        if not self._todo_safe_after_belt(todo, distance):
+            log("Stage 1", "판정이 끝난 박스를 내보내면 미정렬 박스가 Arm 1 범위를 벗어나 벨트를 움직이지 않는다",
+                done=sorted(ids), todo=[b.id for b in todo])
+            return "unsafe"
+        dx = self.run_belt(lambda: ids <= self.finished, "Arm 1이 막혀 판정이 끝난 박스를 먼저 내보냄",
+                           todo[0].id if todo else None, distance_mm=distance)
+        if ids & self.finished:
+            return "exited"
+        log("Stage 1", "벨트를 돌려도 판정이 끝난 박스가 나가지 않아 후속 동작으로 넘어간다", done=sorted(ids), moved=dx)
+        return "stayed"
+
     def check_lost(self) -> None:
         """벨트 밖으로 떨어진 박스를 찾아 떨어뜨림으로 남긴다."""
         support = input_area(self.cfg)
@@ -3325,6 +3342,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         line_movie = self.film("line_stage1", "movie_line", 20)
         line_movie.__enter__()
         while judged < args.boxes:
+            tried_exit = False  # 이번 차례에 벨트를 돌렸는데도 판정이 끝난 박스가 나가지 않았는가
             self.check_lost()
             if self.table_job is not None and self.table_job.done:
                 self.finish_table_safely()
@@ -3435,7 +3453,18 @@ class LineFlow(Stage1Planning, flow.Flow):
                 elif result != "no_room":
                     # 기본 구성(Arm 1만)은 줄 선 상자를 처리할 Arm 2가 없어 대상이 아니다
                     retry = not self.basic and self.cfg.get("stage1", {}).get("retry_after_ready", False)
-                    action = stall_action(len(ready), self.human_remove, retry)
+                    live = self.belt_boxes() if retry and not self.stage1_only and not ready else []
+                    done_boxes = [b for b in live if b.id in self.done]
+                    action = stall_action(len(ready), self.human_remove, retry, done_left=bool(done_boxes))
+                    if action == "exit_done":
+                        s1_t0 = getattr(self.cell, "ticks", 0)
+                        exit_result = self.exit_done_after_stall([b for b in live if b.id not in self.done], done_boxes)
+                        self._stage1_ticks += getattr(self.cell, "ticks", 0) - s1_t0
+                        if exit_result == "exited":
+                            pushes_in_row, stage1_actions = 0, 0
+                            continue
+                        tried_exit = exit_result == "stayed"
+                        action = stall_action(0, self.human_remove, False)
                     if action == "ready_first":
                         gave_up = True  # 앞 상자를 처리하면 아래에서 풀린다. 그 전에는 Stage 1을 되풀이하지 않는다
                         log("Stage 1", f"Arm 1이 막혔다 ({'밀기만 4번 이어짐' if result == 'pushed' else result}). "
@@ -3511,7 +3540,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                 self._record_gt_lined_up(gt_boxes, [front.id])
             if loose:  # 줄 선 박스가 없거나 줄 서지 않은 박스가 앞을 막았다
                 front = self.loose_front(boxes)
-                if front is None and self.clear_scan(boxes):
+                if front is None and not tried_exit and self.clear_scan(boxes):
                     gave_up = False
                     continue
                 direct = front is None

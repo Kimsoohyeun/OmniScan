@@ -24,6 +24,9 @@ MAX_TILT = math.radians(15)
 GRASP_SHIFTS = (0, 5, -5, 10, -10, 15, -15, 20, -20, 25, -25)  # 박스 가운데에서 벗어나 잡는 거리 후보
 PUSH_DISTANCES = (30.0, 45.0)  # 계획서 6.2의 5번: 3~5cm만 밀고 다시 본다
 PUSH_GAP = 8.0  # 박스 면에서 이만큼 떨어진 곳에 푸셔를 내린다
+PUSH_OVERLAP_BASE = 1.0  # 떨어져 있던 이웃에 대한 기존 겹침 한도 (mm)
+PUSH_OVERLAP_SLACK = 0.5  # 맞닿은 이웃을 따라 밀 때 인지 오차 여유 (mm)
+PUSH_OVERLAP_LIMIT = 3.0  # 처음 겹침이 이보다 크면 인지 오차로 보지 않는다. 늘린 허용값도 이 값을 넘지 않는다 (mm)
 WALL_MARGIN = 3.0
 WALL_PUSH_CLEAR = 7.0  # 트레이 벽 위로 밀 때 벽 윗면에서 푸셔 기준점까지 높이 (기준점이 바닥보다 4mm 위라 벽 위로 3mm 뜸)
 MIN_PUSH_CONTACT = 10.0  # 벽 위로 밀 때 푸셔 기준점이 박스 윗면보다 최소 이만큼 아래여야 한다 (접촉 높이 14mm 이상)
@@ -140,6 +143,27 @@ def _sep_axis_overlap(p: np.ndarray, q: np.ndarray, margin: float = 0.0) -> bool
     return True
 
 
+def _overlap_depth(p: np.ndarray, q: np.ndarray) -> float:
+    """모든 분리축 중 가장 작은 겹침 깊이. 음수면 떨어져 있다."""
+    edges = np.concatenate([np.roll(poly, -1, axis=0) - poly for poly in (p, q)])
+    axes = np.column_stack((-edges[:, 1], edges[:, 0])) / (np.linalg.norm(edges, axis=1)[:, None] + 1e-12)
+    a, b = p @ axes.T, q @ axes.T
+    return float(np.minimum(a.max(axis=0) - b.min(axis=0), b.max(axis=0) - a.min(axis=0)).min())
+
+
+def push_allowances(boxes: list[Box], floor: float) -> dict[frozenset, float]:
+    """밀 때 허용할 겹침을 기본값(PUSH_OVERLAP_BASE)보다 늘릴 박스 쌍 {두 id: mm}.
+    바닥에 나란히 놓인 박스는 실제로 겹칠 수 없으므로 조금 겹쳐 보이면 인지 오차다.
+    기대거나 얹힌 박스는 위에서 보면 정말로 겹쳐 있으므로 늘리지 않는다."""
+    flat = [b for b in boxes if b.tilt <= MAX_TILT and b.bottom <= floor + 5]
+    out = {}
+    for a, b in itertools.combinations(flat, 2):
+        depth = _overlap_depth(a.footprint(), b.footprint())
+        if PUSH_OVERLAP_BASE - PUSH_OVERLAP_SLACK < depth <= PUSH_OVERLAP_LIMIT:
+            out[frozenset((a.id, b.id))] = min(depth + PUSH_OVERLAP_SLACK, PUSH_OVERLAP_LIMIT)
+    return out
+
+
 def rect(center, along, across, half_along: float, half_across: float) -> np.ndarray:
     c = np.asarray(center, float)
     return np.array([c + along * x + across * y for x, y in
@@ -208,7 +232,8 @@ def moved(box: Box, offset: np.ndarray) -> Box:
 
 def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade: tuple[float, float],
            push_height: float, bounds=None, graspable=None, distances=PUSH_DISTANCES, lookahead: int = 0,
-           first: bool = False, keep_zero: bool = False, *, fork_thickness: float = 0.0) -> list[Push]:
+           first: bool = False, keep_zero: bool = False, *, fork_thickness: float = 0.0,
+           allowances: dict[frozenset, float] | None = None) -> list[Push]:
     """집을 수 있는 박스를 늘리는 밀기 후보. 좋은 것부터. blade는 푸셔 (폭, 두께).
     bounds: 민 뒤 박스가 있어야 할 (x 최소, x 최대, y 최소, y 최대). None이면 트레이 안 (가운데 기준 ±half).
     graspable(box, boxes): 집을 수 있는가. 없으면 grasps가 있는가로 본다 (손가락 바깥에 푸셔 판이 있는 팔은 그 자리도 봐야 한다).
@@ -216,7 +241,10 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
     lookahead: 바로 늘어나는 밀기가 없을 때 몇 수 더 내다볼지. 1이면 '이 밀기 뒤에 집을 수 있는 박스를 늘리는 밀기가 생기는' 준비
     밀기를 돌려준다 (gain은 다음 밀기 gain의 절반, 1 미만). 밀고 나서 다시 보고 계획하므로 첫 밀기만 돌려준다.
     first: 집기가 늘어나는 밀기를 하나 찾으면 바로 돌려준다 (lookahead 안쪽에서 '있는가'만 볼 때).
-    keep_zero: 집기가 늘지 않는 밀기(gain 0)도 돌려준다. 학습한 점수 모델이 후보 전체에 순위를 매길 때 쓴다."""
+    keep_zero: 집기가 늘지 않는 밀기(gain 0)도 돌려준다. 학습한 점수 모델이 후보 전체에 순위를 매길 때 쓴다.
+    allowances: 맞닿은 박스 쌍의 겹침 허용값 (push_allowances). 몇 수 앞을 볼 때 처음 배치의 값을 그대로 넘겨 수마다 커지지 않게 한다."""
+    if allowances is None:
+        allowances = push_allowances(boxes, tray.floor)
     plate_width, blade_t = blade
     if graspable is None:
         graspable = lambda b, layout: bool(grasps(b, layout, tray, depth, tip_to_grip))  # noqa: E731
@@ -228,6 +256,8 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
             continue
         if any(o.bottom > box.top - 8 and _sep_axis_overlap(box.footprint(), o.footprint(), -2) for o in boxes if o.id != box.id):
             continue
+        neighbors = [(o.footprint(), allowances.get(frozenset((box.id, o.id)), PUSH_OVERLAP_BASE))
+                     for o in boxes if o.id != box.id and o.bottom < box.top - 8]
         along, across = box.axes()
         length, width, _ = box.dims
         heights = [push_height]
@@ -258,9 +288,7 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
                         fp = after.footprint()
                         outside = (np.abs(fp) > tray.half - WALL_MARGIN).any() if bounds is None else \
                             (fp[:, 0] < bounds[0]).any() or (fp[:, 0] > bounds[1]).any() or (fp[:, 1] < bounds[2]).any() or (fp[:, 1] > bounds[3]).any()
-                        if outside or \
-                                any(o.id != box.id and o.bottom < box.top - 8 and _sep_axis_overlap(fp, o.footprint(), -1)
-                                    for o in boxes):
+                        if outside or any(_sep_axis_overlap(fp, other, -allowed) for other, allowed in neighbors):
                             continue
                         sweep = rect(behind + d * (dist + PUSH_GAP) / 2, d, side, (dist + PUSH_GAP + blade_t) / 2, blade_w / 2)
                         clear_heights = [h for h in heights if not _blocked(sweep, h - 4 if fork_thickness else h, boxes, box.id, tray)]
@@ -280,7 +308,8 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
                                             (Push(box.id, behind + d * blade_t / 2, d, dist, 0, clear_heights[0], fork_gap), layout))
     if not out and lookahead > 0:
         for step, layout in prep.values():
-            nxt = pushes(layout, tray, depth, tip_to_grip, blade, push_height, bounds, graspable, distances, lookahead - 1, first=True, fork_thickness=fork_thickness)
+            nxt = pushes(layout, tray, depth, tip_to_grip, blade, push_height, bounds, graspable, distances, lookahead - 1, first=True, fork_thickness=fork_thickness,
+                         allowances=allowances)
             if nxt:
                 out.append(replace(step, gain=nxt[0].gain / 2))
     return sorted(out, key=lambda p: (p.height > push_height, -p.gain, p.distance))
