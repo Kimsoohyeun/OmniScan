@@ -249,6 +249,30 @@ class UnusablePhotoFlowTests(unittest.TestCase):
         self.assertEqual(summary["stopped"]["holding_arms"], ["arm2"])
         self.assertEqual(summary["outcomes"][0]["result"], "배출 대기")
 
+    def test_free_arm_clears_the_view_before_asking_where_the_box_is(self) -> None:
+        for turn in ("turn_around", "turn_quarter"):
+            for holding, expected in (({}, ["park", "ask"]), ({"arm2": "pile0"}, ["ask"])):
+                with self.subTest(turn=turn, holding=holding):
+                    calls = []
+                    line = self.module.LineFlow.__new__(self.module.LineFlow)
+                    line._arm_holding = holding
+                    line.scan_xy = np.zeros(2)
+                    line.cell = SimpleNamespace(
+                        box=lambda name: SimpleNamespace(yaw=0.0),
+                        arms={"arm2": SimpleNamespace(park=lambda: calls.append("park"))},
+                    )
+                    line.turn_feasible = Mock(return_value=True)
+                    line.recenter = Mock(side_effect=RuntimeError("막힘"))
+
+                    def ask(*args, **kwargs):
+                        calls.append("ask")
+                        raise LookupError  # 묻기 직전까지의 차례만 본다
+
+                    line.confirmed_pose = ask
+                    with self.assertRaises(LookupError):
+                        getattr(line, turn)("pile0")
+                    self.assertEqual(calls, expected)
+
     def test_missing_decision_camera_refuses_to_start(self) -> None:
         line = self.module.LineFlow.__new__(self.module.LineFlow)
         line.cfg = {"cameras": {"top": {}, "wrist": {}, "inspect": {}}, "belt": {}}

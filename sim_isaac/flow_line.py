@@ -1155,6 +1155,11 @@ class LineFlow(Stage1Planning, flow.Flow):
                 return False
         return True
 
+    def clear_view(self, arm_name: str) -> None:
+        """상자를 쥐고 있지 않은 팔을 비켜, 위 카메라로 놓인 자리를 볼 수 있게 한다. 쥐고 있으면 그대로 둔다."""
+        if not self.is_holding(arm_name):
+            self.cell.arms[arm_name].park()
+
     def turn_around(self, name: str) -> bool:
         """스캔 지점의 박스를 제자리에서 180도 돌린다. 스캔 지점에서는 손가락 방향이 Arm 2 쪽(75~105도)인 자세에 닿지 않아,
         벨트를 따라 누운 박스(손가락 -90도로 집음)를 한 번에 180도 돌리지 못한다. 90도씩 두 번 놓는다.
@@ -1173,6 +1178,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             except Unconfirmed:
                 raise
             except (Unreachable, RuntimeError) as error:
+                self.clear_view("arm2")
                 pose = self.confirmed_pose(Ask.PLACED, name, arm=arm)
                 if pose is not None and abs(math.remainder(pose.yaw - yaw0, math.pi)) > 0.3:
                     # 첫 90도는 놓았는데 두 번째 90도 집기가 막혔다: 원래 방향으로 돌려놓고 굴리기로 넘긴다
@@ -1210,6 +1216,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             except Unconfirmed:
                 raise
             except (Unreachable, RuntimeError) as error:
+                self.clear_view("arm2")
                 pose = self.confirmed_pose(Ask.PLACED, name, arm=self.cell.arms["arm2"])
                 if pose is not None and (abs(math.remainder(pose.yaw - yaw0, math.pi / 2)) > 0.3
                                          or np.linalg.norm(pose.center[:2] - self.scan_xy) > 20):
