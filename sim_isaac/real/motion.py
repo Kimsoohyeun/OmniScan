@@ -22,6 +22,7 @@ import yaml
 
 EXPECTED_DEVICE_ID = "OMNISCAN_MOTION"
 EXPECTED_PROTO_VER = 2
+_STOP_MAX_ATTEMPTS = 3
 
 _FW_ERR_KO = {
     "BAD_FRAME": "명령 형식이 올바르지 않습니다.",
@@ -481,6 +482,7 @@ class MotionController:
         self._hb_thread: threading.Thread | None = None
         self._belt_cancel = threading.Event()
         self._stop_event = threading.Event()
+        self._belt_locked = False
         self._heartbeat_error: Exception | None = None
 
         atexit.register(_atexit_close, weakref.ref(self))
@@ -540,6 +542,7 @@ class MotionController:
             self._verified = True
             self._stop_event.clear()
             self._belt_cancel.clear()
+            self._belt_locked = False
             self._heartbeat_error = None
             if self._enable_heartbeat:
                 self._start_heartbeat()
@@ -559,7 +562,7 @@ class MotionController:
             try:
                 self._stop_event.set()
                 self._belt_cancel.set()
-                self._send_command("STOP", timeout_s=min(0.5, self.config.command_timeout_s))
+                self._send_stop_command("STOP", timeout_s=min(0.5, self.config.command_timeout_s))
             except Exception:
                 # 예외 종료나 연결 끊김 중에는 최선으로 정지 시도 후 포트 정리를 계속한다.
                 pass
@@ -755,6 +758,31 @@ class MotionController:
                 f"{effective_timeout:.2f}초 안에 오지 않았습니다."
             )
 
+    def _send_stop_command(self, cmd: str, *, timeout_s: float | None = None) -> None:
+        """정지 명령(BSTOP/STOP)을 여러 번 시도하고, 실패 시 하트비트를 끊어 워치독에 맡긴다."""
+        last_exc: Exception | None = None
+        with self._io_lock:
+            for _ in range(_STOP_MAX_ATTEMPTS):
+                try:
+                    self._send_command(cmd, timeout_s=timeout_s)
+                    return
+                except MotionError as exc:
+                    last_exc = exc
+            self._belt_locked = True
+            self._hb_stop.set()
+        self._stop_heartbeat()
+        raise MotionError(
+            f"정지 명령({cmd}) 확인에 {_STOP_MAX_ATTEMPTS}회 모두 실패했습니다. "
+            "안전을 위해 하트비트를 중단해 워치독이 벨트를 세우게 했으며, "
+            f"다시 연결하기 전까지 새 벨트 명령을 거절합니다: {last_exc}"
+        ) from last_exc
+
+    def _ensure_belt_unlocked(self) -> None:
+        if self._belt_locked:
+            raise MotionError(
+                "이전 정지 확인 실패로 벨트 제어가 잠겼습니다. 연결을 닫고 다시 연결한 뒤 사용하세요."
+            )
+
     # -----------------------------------------------------------------------
     # 백그라운드 하트비트 (워치독 유지)
     # -----------------------------------------------------------------------
@@ -782,14 +810,15 @@ class MotionController:
         interval = self._effective_heartbeat_interval()
         wait_step = min(0.05, interval / 2.0)
         while not self._hb_stop.wait(wait_step):
-            if not self._verified:
-                break
-            if (self._clock() - self._last_tx_time) < interval:
-                continue
-            try:
-                self._send_command("PING")
-            except Exception as exc:
-                self._heartbeat_error = exc
+            with self._io_lock:
+                if not self._verified or self._hb_stop.is_set():
+                    break
+                if (self._clock() - self._last_tx_time) < interval:
+                    continue
+                try:
+                    self._send_command("PING")
+                except Exception as exc:
+                    self._heartbeat_error = exc
 
     # -----------------------------------------------------------------------
     # 흐름 코드용 고수준 제어 API
@@ -819,6 +848,7 @@ class MotionController:
 
     def belt_run(self, direction: int, speed_cmd: int | None = None) -> int:
         """벨트를 지정 방향(+1 정방향 / -1 역방향)으로 구동한다. 반환값은 전송한 명령%."""
+        self._ensure_belt_unlocked()
         if direction not in (1, -1):
             raise ValueError("방향은 +1(정방향) 또는 -1(역방향)이어야 합니다. 정지는 belt_stop()을 쓰세요.")
         cmd_pct = self.config.belt.resolve_command(direction, speed_cmd)
@@ -831,7 +861,7 @@ class MotionController:
     def belt_stop(self) -> None:
         """벨트만 정지한다(턴테이블 회전은 방해하지 않는다)."""
         self._belt_cancel.set()
-        self._send_command("BSTOP")
+        self._send_stop_command("BSTOP")
 
     def belt_move(self, mm: float, *, speed_cmd: int | None = None) -> BeltMoveEstimate:
         """보정한 속도·정지 밀림으로 시간을 계산해 벨트를 이동한다.
@@ -839,6 +869,7 @@ class MotionController:
         벨트에 위치 센서(엔코더)가 없으므로 실제 이동 거리는 추정값이다.
         보정이 되어 있지 않으면 명령을 보내지 않고 CalibrationError를 낸다.
         """
+        self._ensure_belt_unlocked()
         if not math.isfinite(mm):
             raise ValueError("이동 거리(mm)는 유한한 숫자여야 합니다.")
         if mm == 0:
@@ -873,10 +904,7 @@ class MotionController:
                 self._sleep(min(0.02, remaining))
         finally:
             if not self._stop_event.is_set():
-                try:
-                    self._send_command("BSTOP")
-                except Exception:
-                    pass
+                self._send_stop_command("BSTOP")
 
         if aborted:
             raise MotionStoppedError("벨트 이동 중 정지 명령으로 중단되었습니다.")
@@ -969,7 +997,7 @@ class MotionController:
         """벨트와 턴테이블을 즉시 모두 정지한다."""
         self._belt_cancel.set()
         self._stop_event.set()
-        self._send_command("STOP")
+        self._send_stop_command("STOP")
 
     def _wait_turntable_idle(self, timeout_s: float, *, action_label: str) -> MotionStatus:
         deadline = self._clock() + timeout_s

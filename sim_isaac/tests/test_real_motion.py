@@ -27,6 +27,7 @@ from real.motion import (
     HomingError,
     MotionConfig,
     MotionController,
+    MotionError,
     MotionStoppedError,
     MotionTimeoutError,
     NotHomedError,
@@ -85,6 +86,9 @@ class FakeArduinoSerial:
         self.drop_next_responses = 0
         self.corrupt_next_response = False
         self.prepend_lines: list[bytes] = []
+        self.corrupt_next_rx_for_cmd: dict[str, int] = {}
+        self.drop_response_for_cmd: dict[str, int] = {}
+        self.ignore_rx_for_cmd: dict[str, int] = {}
 
         # 펌웨어 내부 상태
         self.belt_target = 0
@@ -209,11 +213,15 @@ class FakeArduinoSerial:
         with self._lock:
             self.closed = True
 
-    def _emit_response(self, payload: str) -> None:
+    def _emit_response(self, payload: str, *, cmd: str | None = None) -> None:
         if self.prepend_lines:
             for extra in self.prepend_lines:
                 self._tx_lines.append(extra)
             self.prepend_lines.clear()
+
+        if cmd is not None and self.drop_response_for_cmd.get(cmd, 0) > 0:
+            self.drop_response_for_cmd[cmd] -= 1
+            return
 
         if self.drop_next_responses > 0:
             self.drop_next_responses -= 1
@@ -243,6 +251,15 @@ class FakeArduinoSerial:
             return
         if not text:
             return
+        # 선로 장애 주입: 특정 명령이 전송 중 깨지거나 아예 소실되는 상황 재현
+        probe_parts = text.split("*")[0].split()
+        probe_cmd = probe_parts[1] if len(probe_parts) >= 2 else ""
+        if probe_cmd and self.ignore_rx_for_cmd.get(probe_cmd, 0) > 0:
+            self.ignore_rx_for_cmd[probe_cmd] -= 1
+            return
+        if probe_cmd and self.corrupt_next_rx_for_cmd.get(probe_cmd, 0) > 0:
+            self.corrupt_next_rx_for_cmd[probe_cmd] -= 1
+            text = text[:-2] + ("00" if text[-2:] != "00" else "FF")
         if len(text) < 4 or text[-3] != "*":
             self._emit_response("ERR 0 BAD_FRAME")
             return
@@ -287,7 +304,7 @@ class FakeArduinoSerial:
             return
 
         if cmd == "PING":
-            self._emit_response(f"OK {seq} PONG")
+            self._emit_response(f"OK {seq} PONG", cmd=cmd)
             return
 
         if cmd == "STAT":
@@ -328,7 +345,7 @@ class FakeArduinoSerial:
             self.belt_current = 0
             self.wd_tripped = False
             self.belt_limit_tripped = False
-            self._emit_response(f"OK {seq} BSTOP")
+            self._emit_response(f"OK {seq} BSTOP", cmd=cmd)
             return
 
         if cmd == "TREL":
@@ -380,7 +397,7 @@ class FakeArduinoSerial:
                 self.tt_rem = 0
                 self._home_steps = 0
                 self.tt_res = "ABORTED"
-            self._emit_response(f"OK {seq} STOP")
+            self._emit_response(f"OK {seq} STOP", cmd=cmd)
             return
 
         self._emit_response(f"ERR {seq} UNKNOWN_CMD")
@@ -797,6 +814,85 @@ class MotionControllerTest(unittest.TestCase):
         with self.assertRaises(WrongDeviceError):
             with MotionController(_fast_config(), serial_conn=old_fake, enable_heartbeat=False):
                 pass
+
+    def test_belt_stop_retries_on_corrupted_line_and_dropped_response(self) -> None:
+        belt = BeltCalibration(
+            default_command=50,
+            forward_speed_table={50: 100.0},
+            forward_coast_mm=0.0,
+        )
+        # 1) 첫 BSTOP 줄이 전송 중 깨짐 -> 아두이노가 거부(BAD_CHECKSUM)해도 재전송해 정지 확인
+        fake1 = FakeArduinoSerial()
+        fake1.corrupt_next_rx_for_cmd["BSTOP"] = 1
+        with MotionController(_fast_config(belt=belt), serial_conn=fake1, enable_heartbeat=False) as m:
+            m.belt_move(5.0)
+            self.assertEqual(fake1.belt_target, 0)
+            self.assertEqual(fake1.belt_current, 0)
+
+        # 2) BSTOP 응답이 한 번 사라짐 -> 재전송해 정지 확인
+        fake2 = FakeArduinoSerial()
+        fake2.drop_response_for_cmd["BSTOP"] = 1
+        with MotionController(_fast_config(belt=belt), serial_conn=fake2, enable_heartbeat=False) as m:
+            m.belt_move(5.0)
+            self.assertEqual(fake2.belt_target, 0)
+            bstop_cmds = [cmd for _, cmd in fake2.received_commands if cmd == "BSTOP"]
+            self.assertEqual(len(bstop_cmds), 2)
+
+        # 3) belt_stop / stop_all 단독 호출도 한 번 응답이 사라지면 재전송해 성공
+        fake3 = FakeArduinoSerial()
+        with MotionController(_fast_config(belt=belt), serial_conn=fake3, enable_heartbeat=False) as m:
+            m.belt_run(1)
+            fake3.drop_response_for_cmd["BSTOP"] = 1
+            m.belt_stop()
+            self.assertEqual(fake3.belt_target, 0)
+            m.belt_run(1)
+            fake3.drop_response_for_cmd["STOP"] = 1
+            m.stop_all()
+            self.assertEqual(fake3.belt_target, 0)
+
+    def test_persistent_bstop_failure_cuts_heartbeat_triggers_watchdog_and_locks_belt(self) -> None:
+        belt = BeltCalibration(
+            default_command=50,
+            forward_speed_table={50: 100.0},
+            forward_coast_mm=0.0,
+        )
+        fake = FakeArduinoSerial(watchdog_ms=120)
+        cfg = _fast_config(belt=belt)
+        cfg.command_timeout_s = 0.04
+        cfg.heartbeat_interval_s = 0.03
+        with MotionController(cfg, serial_conn=fake, enable_heartbeat=True) as m:
+            fake.ignore_rx_for_cmd["BSTOP"] = 99
+            with self.assertRaises(MotionError):
+                m.belt_move(5.0)
+
+            # 하트비트가 끊겨 PING이 더 이상 가지 않고, 워치독 시간 안에 벨트가 서야 한다
+            pings_after_fail = sum(1 for _, cmd in fake.received_commands if cmd == "PING")
+            time.sleep(0.16)
+            fake.advance_time()
+            self.assertEqual(fake.belt_target, 0)
+            self.assertEqual(fake.belt_current, 0)
+            self.assertTrue(fake.wd_tripped)
+            self.assertEqual(
+                sum(1 for _, cmd in fake.received_commands if cmd == "PING"),
+                pings_after_fail,
+            )
+
+            # 다시 연결하기 전까지 새 벨트 명령은 전송하지 않고 거절한다
+            belt_count_before = sum(1 for _, cmd in fake.received_commands if cmd.startswith("BELT "))
+            with self.assertRaises(MotionError):
+                m.belt_run(1)
+            with self.assertRaises(MotionError):
+                m.belt_move(5.0)
+            self.assertEqual(
+                sum(1 for _, cmd in fake.received_commands if cmd.startswith("BELT ")),
+                belt_count_before,
+            )
+
+        # 다시 연결하면 벨트 명령을 다시 사용할 수 있다
+        fake_reconnected = FakeArduinoSerial(watchdog_ms=120)
+        with MotionController(cfg, serial_conn=fake_reconnected, enable_heartbeat=False) as m2:
+            m2.belt_run(1)
+            self.assertEqual(fake_reconnected.belt_target, 50)
 
     def test_cli_status_motion_announcements_and_belt_calibration_yaml(self) -> None:
         # 1) frame 하위 명령 (시리얼 연결 불필요)
