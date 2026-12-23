@@ -99,11 +99,9 @@ class Frame:
                 continue
             self.depth[dst][visible] = depth[visible]
             self.ids[dst][visible] = solid.instance
-            rgb = self.rgb[dst]
-            if solid.textures:
-                rgb[visible] = self._warp(solid.textures[i], face, lo, (w, h))[visible]
-            else:
-                rgb[visible] = solid.color
+            color = (self._warp(solid.textures[i], face, lo, (w, h)) if solid.textures
+                     else np.full((h, w, 3), solid.color, dtype=np.uint8))
+            cv2.copyTo(color, visible.astype(np.uint8), self.rgb[dst])  # 불리언 색인보다 훨씬 빠르다
 
     def _warp(self, texture, face, lo, res):
         if face[:, 2].min() >= self.near:
