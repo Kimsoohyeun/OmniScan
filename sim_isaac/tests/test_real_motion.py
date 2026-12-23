@@ -22,6 +22,7 @@ if str(SIM_ISAAC_DIR) not in sys.path:
 from real.motion import (
     BeltCalibration,
     BeltMoveEstimate,
+    BeltSpeedPoint,
     CalibrationError,
     DeviceCommandError,
     HomingError,
@@ -452,10 +453,8 @@ class MotionControllerTest(unittest.TestCase):
     def test_normal_connect_status_belt_home_turn_and_clean_exit(self) -> None:
         belt = BeltCalibration(
             default_command=50,
-            forward_speed_table={50: 80.0},
-            reverse_speed_table={50: 75.0},
-            forward_coast_mm=4.0,
-            reverse_coast_mm=4.0,
+            forward={50: BeltSpeedPoint(80.0, 4.0)},
+            reverse={50: BeltSpeedPoint(75.0, 4.0)},
         )
         fake = FakeArduinoSerial(steps_per_rev=4096, steps_per_poll=1000)
         with MotionController(_fast_config(belt=belt), serial_conn=fake, enable_heartbeat=False) as m:
@@ -658,8 +657,8 @@ class MotionControllerTest(unittest.TestCase):
         cfg.connect_timeout_s = 0.3
         cfg.command_timeout_s = 0.15
         self.assertIsNone(cfg.port)
-        self.assertEqual(cfg.belt.forward_speed_table, {})
-        self.assertIsNone(cfg.belt.forward_coast_mm)
+        self.assertEqual(cfg.belt.forward, {})
+        self.assertEqual(cfg.belt.reverse, {})
 
         fake = FakeArduinoSerial()
         with MotionController(cfg, serial_conn=fake, enable_heartbeat=False) as m:
@@ -672,8 +671,7 @@ class MotionControllerTest(unittest.TestCase):
         # 2) 정방향만 보정된 상태에서 역방향 belt_move 거절
         partial = BeltCalibration(
             default_command=50,
-            forward_speed_table={50: 70.0},
-            forward_coast_mm=3.0,
+            forward={50: BeltSpeedPoint(70.0, 3.0)},
         )
         fake2 = FakeArduinoSerial()
         with MotionController(_fast_config(belt=partial), serial_conn=fake2, enable_heartbeat=False) as m:
@@ -682,11 +680,10 @@ class MotionControllerTest(unittest.TestCase):
             belt_cmds = [cmd for _, cmd in fake2.received_commands if cmd.startswith("BELT")]
             self.assertEqual(belt_cmds, [])
 
-    def test_calibrated_belt_move_interpolates_and_returns_estimate(self) -> None:
+    def test_calibrated_belt_move_uses_measured_point_and_returns_estimate(self) -> None:
         belt = BeltCalibration(
             default_command=60,
-            forward_speed_table={40: 50.0, 80: 110.0},  # 60% 선형 보간 -> 80.0 mm/s
-            forward_coast_mm=5.0,
+            forward={40: BeltSpeedPoint(50.0, 2.0), 60: BeltSpeedPoint(80.0, 5.0)},
         )
         fake = FakeArduinoSerial()
         slept: list[float] = []
@@ -712,9 +709,13 @@ class MotionControllerTest(unittest.TestCase):
             self.assertEqual(est.direction, 1)
             self.assertEqual(est.command_pct, 60)
             self.assertAlmostEqual(est.speed_mm_s, 80.0, places=6)
-            self.assertAlmostEqual(est.coast_mm, 5.0, places=6)
+            self.assertAlmostEqual(est.offset_mm, 5.0, places=6)
             self.assertAlmostEqual(est.run_seconds, 1.0, places=6)
             self.assertAlmostEqual(est.estimated_mm, 85.0, places=3)
+
+            # 실측하지 않은 명령값(50%)은 보간하지 않고 거절한다
+            with self.assertRaises(CalibrationError):
+                m.belt_move(85.0, speed_cmd=50)
 
         cmds = [cmd for _, cmd in fake.received_commands]
         self.assertIn("BELT 60", cmds)
@@ -818,8 +819,7 @@ class MotionControllerTest(unittest.TestCase):
     def test_belt_stop_retries_on_corrupted_line_and_dropped_response(self) -> None:
         belt = BeltCalibration(
             default_command=50,
-            forward_speed_table={50: 100.0},
-            forward_coast_mm=0.0,
+            forward={50: BeltSpeedPoint(100.0, 0.0)},
         )
         # 1) 첫 BSTOP 줄이 전송 중 깨짐 -> 아두이노가 거부(BAD_CHECKSUM)해도 재전송해 정지 확인
         fake1 = FakeArduinoSerial()
@@ -853,8 +853,7 @@ class MotionControllerTest(unittest.TestCase):
     def test_persistent_bstop_failure_cuts_heartbeat_triggers_watchdog_and_locks_belt(self) -> None:
         belt = BeltCalibration(
             default_command=50,
-            forward_speed_table={50: 100.0},
-            forward_coast_mm=0.0,
+            forward={50: BeltSpeedPoint(100.0, 0.0)},
         )
         fake = FakeArduinoSerial(watchdog_ms=120)
         cfg = _fast_config(belt=belt)
@@ -920,6 +919,74 @@ class MotionControllerTest(unittest.TestCase):
             st = m.status()
             self.assertEqual(st.belt_cmd, 0)
 
+    def test_belt_calibration_keeps_per_command_signed_offset_and_rejects_unmeasured(self) -> None:
+        with tempfile.TemporaryDirectory() as tmpdir:
+            yaml_path = Path(tmpdir) / "motion.yaml"
+            MotionConfig(port="/dev/serial/by-id/test-arduino").save_yaml(yaml_path)
+
+            # 1) 50%: t1=0.5->45mm, t2=1.5->125mm => speed=80 mm/s, offset=+5 mm
+            self.assertEqual(
+                run_cli(
+                    [
+                        "--config", str(yaml_path),
+                        "calibrate-belt", "--dir", "forward", "--cmd", "50",
+                        "--short-seconds", "0.5", "--seconds", "1.5", "--yes",
+                    ],
+                    serial_conn=FakeArduinoSerial(),
+                    stdin=io.StringIO("45\n125\n"),
+                    stdout=io.StringIO(),
+                    sleeper=lambda _: None,
+                ),
+                0,
+            )
+            # 2) 70%: t1=0.5->46mm, t2=1.5->146mm => speed=100 mm/s, offset=-4 mm (음수 유지)
+            self.assertEqual(
+                run_cli(
+                    [
+                        "--config", str(yaml_path),
+                        "calibrate-belt", "--dir", "forward", "--cmd", "70",
+                        "--short-seconds", "0.5", "--seconds", "1.5", "--yes",
+                    ],
+                    serial_conn=FakeArduinoSerial(),
+                    stdin=io.StringIO("46\n146\n"),
+                    stdout=io.StringIO(),
+                    sleeper=lambda _: None,
+                ),
+                0,
+            )
+
+            cfg = MotionConfig.from_yaml(yaml_path)
+            self.assertEqual(cfg.belt.default_command, 50)
+            p50 = cfg.belt.forward[50]
+            p70 = cfg.belt.forward[70]
+            self.assertAlmostEqual(p50.speed_mm_s, 80.0, places=3)
+            self.assertAlmostEqual(p50.offset_mm, 5.0, places=3)
+            self.assertAlmostEqual(p70.speed_mm_s, 100.0, places=3)
+            self.assertAlmostEqual(p70.offset_mm, -4.0, places=3)
+
+            # 3) 재 보지 않은 60%는 보간하지 않고 거절한다
+            with self.assertRaises(CalibrationError):
+                cfg.belt.plan_move(80.0, speed_cmd=60)
+
+            # 4) 음수 offset_mm(-4mm)으로 76mm 이동: (76 - (-4)) / 100 = 0.8초
+            now = [0.0]
+
+            def fake_clock() -> float:
+                return now[0]
+
+            def fake_sleep(dt: float) -> None:
+                now[0] += dt
+
+            fake = FakeArduinoSerial()
+            with MotionController(
+                cfg, serial_conn=fake, clock=fake_clock, sleeper=fake_sleep, enable_heartbeat=False
+            ) as m:
+                est = m.belt_move(76.0, speed_cmd=70)
+                self.assertAlmostEqual(est.speed_mm_s, 100.0, places=6)
+                self.assertAlmostEqual(est.offset_mm, -4.0, places=6)
+                self.assertAlmostEqual(est.run_seconds, 0.8, places=6)
+                self.assertAlmostEqual(est.estimated_mm, 76.0, places=3)
+
     def test_cli_status_motion_announcements_and_belt_calibration_yaml(self) -> None:
         # 1) frame 하위 명령 (시리얼 연결 불필요)
         out = io.StringIO()
@@ -982,8 +1049,8 @@ class MotionControllerTest(unittest.TestCase):
             reloaded = MotionConfig.from_yaml(yaml_path)
             self.assertEqual(reloaded.port, "/dev/serial/by-id/test-arduino")
             self.assertEqual(reloaded.belt.default_command, 50)
-            self.assertAlmostEqual(reloaded.belt.forward_speed_table[50], 80.0, places=3)
-            self.assertAlmostEqual(reloaded.belt.forward_coast_mm or 0.0, 5.0, places=3)
+            self.assertAlmostEqual(reloaded.belt.forward[50].speed_mm_s, 80.0, places=3)
+            self.assertAlmostEqual(reloaded.belt.forward[50].offset_mm, 5.0, places=3)
 
 
 if __name__ == "__main__":

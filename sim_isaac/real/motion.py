@@ -183,6 +183,14 @@ class MotionStatus:
 
 
 @dataclass(frozen=True)
+class BeltSpeedPoint:
+    """특정 명령%에서 실측한 벨트 속도와 보정 거리(거리 = speed_mm_s * 시간 + offset_mm)."""
+
+    speed_mm_s: float
+    offset_mm: float
+
+
+@dataclass(frozen=True)
 class BeltMoveEstimate:
     """엔코더 없는 시간 기반 벨트 이동 결과(항상 추정값)."""
 
@@ -192,97 +200,82 @@ class BeltMoveEstimate:
     command_pct: int
     run_seconds: float
     speed_mm_s: float
-    coast_mm: float
+    offset_mm: float
     is_estimated: bool = True
 
 
-def _validate_speed_table(raw: Mapping[Any, Any] | None, label: str) -> dict[int, float]:
+def _validate_belt_table(raw: Mapping[Any, Any] | None, label: str) -> dict[int, BeltSpeedPoint]:
     if raw is None:
         return {}
     if not isinstance(raw, Mapping):
-        raise CalibrationError(f"{label}은(는) '명령%: 속도(mm/s)' 사전 형식이어야 합니다.")
-    table: dict[int, float] = {}
+        raise CalibrationError(f"{label}은(는) '명령%: {{speed_mm_s, offset_mm}}' 사전 형식이어야 합니다.")
+    table: dict[int, BeltSpeedPoint] = {}
     for k, v in raw.items():
+        if isinstance(k, bool):
+            raise CalibrationError(f"{label} 명령값({k!r})은 1~100 정수여야 합니다.")
         try:
             cmd = int(k)
-            speed = float(v)
         except (TypeError, ValueError) as exc:
-            raise CalibrationError(f"{label} 항목({k!r}: {v!r})이 숫자가 아닙니다.") from exc
+            raise CalibrationError(f"{label} 명령값({k!r})이 정수가 아닙니다.") from exc
         if not (1 <= cmd <= 100):
             raise CalibrationError(f"{label} 명령값({cmd})은 1~100 정수여야 합니다.")
+        if isinstance(v, BeltSpeedPoint):
+            speed, offset = v.speed_mm_s, v.offset_mm
+        elif isinstance(v, Mapping) and "speed_mm_s" in v and "offset_mm" in v:
+            try:
+                speed = float(v["speed_mm_s"])
+                offset = float(v["offset_mm"])
+            except (TypeError, ValueError) as exc:
+                raise CalibrationError(f"{label} 항목({cmd}%: {v!r}) 값이 숫자가 아닙니다.") from exc
+        else:
+            raise CalibrationError(
+                f"{label} 항목({cmd}%)은 speed_mm_s와 offset_mm을 함께 가져야 합니다: {v!r}"
+            )
         if not math.isfinite(speed) or speed <= 0.0:
             raise CalibrationError(f"{label} 속도값({speed})은 0보다 큰 유한한 숫자여야 합니다.")
-        table[cmd] = speed
+        if not math.isfinite(offset):
+            raise CalibrationError(f"{label} 보정 거리({offset})는 유한한 숫자여야 합니다.")
+        table[cmd] = BeltSpeedPoint(speed_mm_s=speed, offset_mm=offset)
     return dict(sorted(table.items()))
 
 
 @dataclass
 class BeltCalibration:
     default_command: int | None = None
-    forward_speed_table: dict[int, float] = field(default_factory=dict)
-    reverse_speed_table: dict[int, float] = field(default_factory=dict)
-    forward_coast_mm: float | None = None
-    reverse_coast_mm: float | None = None
+    forward: dict[int, BeltSpeedPoint] = field(default_factory=dict)
+    reverse: dict[int, BeltSpeedPoint] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        self.forward_speed_table = _validate_speed_table(
-            self.forward_speed_table, "정방향 속도 보정표"
-        )
-        self.reverse_speed_table = _validate_speed_table(
-            self.reverse_speed_table, "역방향 속도 보정표"
-        )
+        self.forward = _validate_belt_table(self.forward, "정방향 벨트 보정표")
+        self.reverse = _validate_belt_table(self.reverse, "역방향 벨트 보정표")
         if self.default_command is not None:
+            if isinstance(self.default_command, bool):
+                raise CalibrationError("belt.default_command는 1~100 정수여야 합니다.")
             cmd = int(self.default_command)
             if not (1 <= cmd <= 100):
                 raise CalibrationError("belt.default_command는 1~100 정수여야 합니다.")
             self.default_command = cmd
-        for attr, label in (
-            ("forward_coast_mm", "정방향 정지 밀림(forward_coast_mm)"),
-            ("reverse_coast_mm", "역방향 정지 밀림(reverse_coast_mm)"),
-        ):
-            val = getattr(self, attr)
-            if val is not None:
-                fval = float(val)
-                if not math.isfinite(fval) or fval < 0.0:
-                    raise CalibrationError(f"{label}은(는) 0 이상의 숫자여야 합니다.")
-                setattr(self, attr, fval)
 
-    def speed_for_command(self, direction: int, command_pct: int) -> float:
-        """보정표에서 명령값에 해당하는 속도(mm/s)를 선형 보간해 반환한다."""
+    def point_for_command(self, direction: int, command_pct: int) -> BeltSpeedPoint:
+        """보정표에서 실측한 명령값의 (속도, 보정 거리)를 반환한다(보간하지 않음)."""
         if direction not in (1, -1):
             raise ValueError("방향은 +1(정방향) 또는 -1(역방향)이어야 합니다.")
-        table = self.forward_speed_table if direction > 0 else self.reverse_speed_table
+        table = self.forward if direction > 0 else self.reverse
         dir_label = "정방향" if direction > 0 else "역방향"
         if not table:
             raise CalibrationError(
-                f"벨트 {dir_label} 속도 보정표가 비어 있습니다. "
+                f"벨트 {dir_label} 보정표가 비어 있습니다. "
                 "`python -m real.motion calibrate-belt`로 먼저 실측하세요."
             )
-        if not isinstance(command_pct, int) or not (1 <= command_pct <= 100):
+        if not isinstance(command_pct, int) or isinstance(command_pct, bool) or not (1 <= command_pct <= 100):
             raise ValueError("벨트 명령값은 1~100 정수여야 합니다.")
-        if command_pct in table:
-            return table[command_pct]
-        keys = sorted(table.keys())
-        if command_pct < keys[0] or command_pct > keys[-1]:
+        if command_pct not in table:
+            measured = ", ".join(f"{k}%" for k in sorted(table.keys()))
             raise CalibrationError(
-                f"벨트 {dir_label} 명령값 {command_pct}%는 보정 범위({keys[0]}~{keys[-1]}%) 밖입니다. "
-                "보정된 명령값을 쓰거나 해당 구간을 추가로 실측하세요."
+                f"벨트 {dir_label} 명령값 {command_pct}%는 실측되지 않았습니다(실측값: {measured}). "
+                "실측한 명령값을 쓰거나 `calibrate-belt`로 해당 명령값을 먼저 측정하세요."
             )
-        for lo, hi in zip(keys, keys[1:]):
-            if lo < command_pct < hi:
-                ratio = (command_pct - lo) / float(hi - lo)
-                return table[lo] + ratio * (table[hi] - table[lo])
-        raise CalibrationError("벨트 속도 보간에 실패했습니다.")
-
-    def coast_for_direction(self, direction: int) -> float:
-        dir_label = "정방향" if direction > 0 else "역방향"
-        coast = self.forward_coast_mm if direction > 0 else self.reverse_coast_mm
-        if coast is None:
-            raise CalibrationError(
-                f"벨트 {dir_label} 정지 밀림(coast_mm) 보정값이 없습니다. "
-                "`python -m real.motion calibrate-belt`로 먼저 실측하세요."
-            )
-        return coast
+        return table[command_pct]
 
     def resolve_command(self, direction: int, speed_cmd: int | None) -> int:
         if speed_cmd is not None:
@@ -291,7 +284,7 @@ class BeltCalibration:
             return speed_cmd
         if self.default_command is not None:
             return self.default_command
-        table = self.forward_speed_table if direction > 0 else self.reverse_speed_table
+        table = self.forward if direction > 0 else self.reverse
         if len(table) == 1:
             return next(iter(table.keys()))
         raise CalibrationError(
@@ -300,31 +293,34 @@ class BeltCalibration:
         )
 
     def plan_move(self, mm: float, speed_cmd: int | None = None) -> tuple[int, int, float, float, float]:
-        """보정값을 검증하고 (방향, 명령%, 속도 mm/s, 밀림 mm, 구동 시간 s)를 계산한다."""
+        """보정값을 검증하고 (방향, 명령%, 속도 mm/s, 보정 거리 mm, 구동 시간 s)를 계산한다."""
         if not math.isfinite(mm):
             raise ValueError("이동 거리(mm)는 유한한 숫자여야 합니다.")
         if mm == 0:
             raise ValueError("0mm 이동은 별도 처리해야 합니다.")
         direction = 1 if mm > 0 else -1
         dist_mm = abs(float(mm))
-        coast_mm = self.coast_for_direction(direction)
         cmd_pct = self.resolve_command(direction, speed_cmd)
-        speed_mm_s = self.speed_for_command(direction, cmd_pct)
-        if dist_mm <= coast_mm:
+        point = self.point_for_command(direction, cmd_pct)
+        if dist_mm <= point.offset_mm:
             raise ValueError(
-                f"요청 이동 거리({dist_mm:.1f}mm)가 정지 후 밀림 거리({coast_mm:.1f}mm) 이하라 "
+                f"요청 이동 거리({dist_mm:.1f}mm)가 보정 거리({point.offset_mm:.1f}mm) 이하라 "
                 "시간 제어로 정확히 이동할 수 없습니다."
             )
-        run_seconds = (dist_mm - coast_mm) / speed_mm_s
-        return direction, cmd_pct, speed_mm_s, coast_mm, run_seconds
+        run_seconds = (dist_mm - point.offset_mm) / point.speed_mm_s
+        return direction, cmd_pct, point.speed_mm_s, point.offset_mm, run_seconds
 
     def to_dict(self) -> dict[str, Any]:
         return {
             "default_command": self.default_command,
-            "forward_speed_table": dict(sorted(self.forward_speed_table.items())),
-            "reverse_speed_table": dict(sorted(self.reverse_speed_table.items())),
-            "forward_coast_mm": self.forward_coast_mm,
-            "reverse_coast_mm": self.reverse_coast_mm,
+            "forward": {
+                cmd: {"speed_mm_s": pt.speed_mm_s, "offset_mm": pt.offset_mm}
+                for cmd, pt in sorted(self.forward.items())
+            },
+            "reverse": {
+                cmd: {"speed_mm_s": pt.speed_mm_s, "offset_mm": pt.offset_mm}
+                for cmd, pt in sorted(self.reverse.items())
+            },
         }
 
 
@@ -389,10 +385,8 @@ class MotionConfig:
             heartbeat_interval_s=float(raw.get("heartbeat_interval_s", 0.25)),
             belt=BeltCalibration(
                 default_command=belt_raw.get("default_command"),
-                forward_speed_table=belt_raw.get("forward_speed_table"),
-                reverse_speed_table=belt_raw.get("reverse_speed_table"),
-                forward_coast_mm=belt_raw.get("forward_coast_mm"),
-                reverse_coast_mm=belt_raw.get("reverse_coast_mm"),
+                forward=belt_raw.get("forward"),
+                reverse=belt_raw.get("reverse"),
             ),
             turntable=TurntableConfig(
                 steps_per_rev=tt_raw.get("steps_per_rev"),
@@ -873,7 +867,7 @@ class MotionController:
         self._send_stop_command("BSTOP")
 
     def belt_move(self, mm: float, *, speed_cmd: int | None = None) -> BeltMoveEstimate:
-        """보정한 속도·정지 밀림으로 시간을 계산해 벨트를 이동한다.
+        """보정한 속도·보정 거리로 시간을 계산해 벨트를 이동한다.
 
         벨트에 위치 센서(엔코더)가 없으므로 실제 이동 거리는 추정값이다.
         보정이 되어 있지 않으면 명령을 보내지 않고 CalibrationError를 낸다.
@@ -889,11 +883,11 @@ class MotionController:
                 command_pct=0,
                 run_seconds=0.0,
                 speed_mm_s=0.0,
-                coast_mm=0.0,
+                offset_mm=0.0,
                 is_estimated=True,
             )
 
-        direction, cmd_pct, speed_mm_s, coast_mm, run_seconds = self.config.belt.plan_move(
+        direction, cmd_pct, speed_mm_s, offset_mm, run_seconds = self.config.belt.plan_move(
             mm, speed_cmd=speed_cmd
         )
         self._stop_event.clear()
@@ -920,7 +914,7 @@ class MotionController:
         self._raise_if_heartbeat_error()
 
         actual_run = max(0.0, self._clock() - start)
-        estimated_dist = direction * (actual_run * speed_mm_s + coast_mm)
+        estimated_dist = direction * (actual_run * speed_mm_s + offset_mm)
         return BeltMoveEstimate(
             requested_mm=float(mm),
             estimated_mm=estimated_dist,
@@ -928,7 +922,7 @@ class MotionController:
             command_pct=cmd_pct,
             run_seconds=run_seconds,
             speed_mm_s=speed_mm_s,
-            coast_mm=coast_mm,
+            offset_mm=offset_mm,
             is_estimated=True,
         )
 
@@ -1054,7 +1048,13 @@ def _format_status(fw: FirmwareInfo, st: MotionStatus) -> str:
     )
 
 
-def _prompt_float(prompt: str, *, stdin: TextIO, stdout: TextIO, allow_zero: bool = False) -> float:
+def _prompt_float(
+    prompt: str,
+    *,
+    stdin: TextIO,
+    stdout: TextIO,
+    allow_negative: bool = False,
+) -> float:
     while True:
         stdout.write(prompt)
         stdout.flush()
@@ -1066,9 +1066,9 @@ def _prompt_float(prompt: str, *, stdin: TextIO, stdout: TextIO, allow_zero: boo
         except ValueError:
             stdout.write("숫자를 입력해 주세요.\n")
             continue
-        if not math.isfinite(val) or (val < 0 if allow_zero else val <= 0):
-            cond = "0 이상" if allow_zero else "0보다 큰"
-            stdout.write(f"{cond} 숫자를 입력해 주세요.\n")
+        if not math.isfinite(val) or (not allow_negative and val <= 0):
+            msg = "유한한 숫자를 입력해 주세요.\n" if allow_negative else "0보다 큰 숫자를 입력해 주세요.\n"
+            stdout.write(msg)
             continue
         return val
 
@@ -1116,15 +1116,15 @@ def _cmd_calibrate_belt(
             stdin.readline()
         _run_belt_pulse_duration(motion, direction, cmd_pct, seconds, sleeper=sleeper)
         dist_mm = _prompt_float("이동한 총 거리(mm)를 입력하세요: ", stdin=stdin, stdout=stdout)
-        coast_mm = _prompt_float(
-            "정지 명령 후 관성으로 밀린 거리(mm, 모르면 0): ",
+        offset_mm = _prompt_float(
+            "보정 거리 offset_mm (거리 = 속도×시간 + offset_mm, 음수 가능, 모르면 0): ",
             stdin=stdin,
             stdout=stdout,
-            allow_zero=True,
+            allow_negative=True,
         )
-        if dist_mm <= coast_mm:
-            raise ValueError("총 이동 거리가 밀림 거리보다 커야 속도를 계산할 수 있습니다.")
-        speed_mm_s = (dist_mm - coast_mm) / seconds
+        if dist_mm <= offset_mm:
+            raise ValueError("총 이동 거리가 보정 거리보다 커야 속도를 계산할 수 있습니다.")
+        speed_mm_s = (dist_mm - offset_mm) / seconds
     else:
         t1 = float(args.short_seconds)
         t2 = float(args.seconds)
@@ -1132,7 +1132,7 @@ def _cmd_calibrate_belt(
             raise ValueError("구동 시간은 0.1 <= short_seconds < seconds <= 5.0 이어야 합니다.")
         stdout.write(
             f"[벨트 보정] 같은 명령({dir_ko} {cmd_pct}%)으로 두 번({t1:.2f}초, {t2:.2f}초) 돌려 "
-            "속도(mm/s)와 정지 밀림(mm)을 함께 계산합니다.\n"
+            "속도(mm/s)와 보정 거리(offset_mm)를 함께 계산합니다.\n"
         )
         stdout.write(
             f"[동작 예고 1/2] 벨트가 {dir_ko} 명령 {cmd_pct}%로 {t1:.2f}초 동안 움직입니다. "
@@ -1159,24 +1159,19 @@ def _cmd_calibrate_belt(
         if d2 <= d1:
             raise ValueError(f"2차 이동 거리({d2}mm)가 1차({d1}mm)보다 커야 합니다. 다시 측정하세요.")
         speed_mm_s = (d2 - d1) / (t2 - t1)
-        coast_mm = max(0.0, d1 - speed_mm_s * t1)
+        offset_mm = d1 - speed_mm_s * t1
 
-    speed_mm_s = round(speed_mm_s, 3)
-    coast_mm = round(coast_mm, 3)
-    if direction > 0:
-        cfg.belt.forward_speed_table[cmd_pct] = speed_mm_s
-        cfg.belt.forward_coast_mm = coast_mm
-    else:
-        cfg.belt.reverse_speed_table[cmd_pct] = speed_mm_s
-        cfg.belt.reverse_coast_mm = coast_mm
+    point = BeltSpeedPoint(speed_mm_s=round(speed_mm_s, 3), offset_mm=round(offset_mm, 3))
+    table = cfg.belt.forward if direction > 0 else cfg.belt.reverse
+    table[cmd_pct] = point
     if cfg.belt.default_command is None:
         cfg.belt.default_command = cmd_pct
 
     save_path = Path(args.save or args.config)
     cfg.save_yaml(save_path)
     stdout.write(
-        f"[보정 저장 완료] {dir_ko} 명령 {cmd_pct}% -> 속도 {speed_mm_s:.2f} mm/s, "
-        f"정지 밀림 {coast_mm:.2f} mm (파일: {save_path})\n"
+        f"[보정 저장 완료] {dir_ko} 명령 {cmd_pct}% -> 속도 {point.speed_mm_s:.2f} mm/s, "
+        f"보정 거리 {point.offset_mm:+.2f} mm (파일: {save_path})\n"
     )
 
 
@@ -1197,7 +1192,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_pulse.add_argument("--cmd", type=int, help="명령값 1~100% (생략 시 YAML default_command)")
     p_pulse.add_argument("--seconds", type=float, default=0.5, help="구동 시간(초, 최대 5.0)")
 
-    p_move = sub.add_parser("belt-move", help="보정된 속도·밀림으로 추정 거리만큼 벨트 이동")
+    p_move = sub.add_parser("belt-move", help="보정된 속도·보정 거리로 추정 거리만큼 벨트 이동")
     p_move.add_argument("--mm", type=float, required=True, help="이동 거리(mm, 음수면 역방향)")
     p_move.add_argument("--cmd", type=int, help="명령값 1~100% (생략 시 YAML default_command)")
 
@@ -1210,12 +1205,12 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("home", help="턴테이블 홈 찾기 실행")
     sub.add_parser("stop", help="벨트와 턴테이블 즉시 전체 정지")
 
-    p_cal = sub.add_parser("calibrate-belt", help="벨트를 정해진 시간 돌려 속도와 밀림을 실측·저장")
+    p_cal = sub.add_parser("calibrate-belt", help="벨트를 정해진 시간 돌려 속도와 보정 거리를 실측·저장")
     p_cal.add_argument("--dir", choices=("forward", "reverse"), default="forward", help="보정할 방향")
     p_cal.add_argument("--cmd", type=int, required=True, help="보정할 명령값(1~100%)")
     p_cal.add_argument("--short-seconds", type=float, default=0.5, help="1차 짧은 구동 시간(초)")
     p_cal.add_argument("--seconds", type=float, default=1.5, help="2차(또는 단일) 구동 시간(초)")
-    p_cal.add_argument("--single", action="store_true", help="1회 구동으로 속도·밀림 직접 입력")
+    p_cal.add_argument("--single", action="store_true", help="1회 구동으로 속도·보정 거리 직접 입력")
     p_cal.add_argument("--save", type=Path, help="저장할 YAML 경로 (생략 시 --config 경로에 저장)")
     p_cal.add_argument("--yes", action="store_true", help="구동 전 Enter 확인 생략")
 
@@ -1277,13 +1272,13 @@ def run_cli(
 
         if args.command == "belt-move":
             if args.mm != 0:
-                direction, cmd_pct, speed_mm_s, coast_mm, run_s = cfg.belt.plan_move(
+                direction, cmd_pct, speed_mm_s, offset_mm, run_s = cfg.belt.plan_move(
                     args.mm, speed_cmd=args.cmd
                 )
                 dir_ko = "정방향(+)" if direction > 0 else "역방향(-)"
                 out_io.write(
                     f"[동작 예고] 벨트가 {dir_ko} 명령 {cmd_pct}%로 약 {run_s:.2f}초 동안 움직입니다 "
-                    f"(목표 {args.mm:+.1f}mm, 속도 {speed_mm_s:.1f}mm/s, 밀림 {coast_mm:.1f}mm — 엔코더 없는 추정 이동).\n"
+                    f"(목표 {args.mm:+.1f}mm, 속도 {speed_mm_s:.1f}mm/s, 보정거리 {offset_mm:+.1f}mm — 엔코더 없는 추정 이동).\n"
                 )
                 out_io.flush()
             est = motion.belt_move(args.mm, speed_cmd=args.cmd)
