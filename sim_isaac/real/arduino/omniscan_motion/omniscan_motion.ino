@@ -18,8 +18,8 @@
 #endif
 
 static const char* const FW_ID = "OMNISCAN_MOTION";
-static const char* const FW_VER = "0.1.0";
-static const uint8_t PROTO_VER = 1;
+static const char* const FW_VER = "0.2.0";
+static const uint8_t PROTO_VER = 2;
 
 static const size_t LINE_BUF_SIZE = 96;
 static const long TREL_MAX_ABS_STEPS = 200000L;
@@ -62,11 +62,13 @@ static size_t g_lineLen = 0;
 static bool g_lineOverflow = false;
 
 // 벨트 상태
-static int8_t g_beltTarget = 0;      // 목표 속도 (-100 ~ 100)
-static int8_t g_beltCurrent = 0;     // 현재 출력 속도 (-100 ~ 100)
-static uint32_t g_lastRampMs = 0;    // 마지막 가감속 갱신 시각
-static uint32_t g_lastCmdMs = 0;     // 마지막 유효 명령 수신 시각
-static bool g_wdTripped = false;     // 워치독 정지 발생 여부
+static int8_t g_beltTarget = 0;         // 목표 속도 (-100 ~ 100)
+static int8_t g_beltCurrent = 0;        // 현재 출력 속도 (-100 ~ 100)
+static uint32_t g_lastRampMs = 0;       // 마지막 가감속 갱신 시각
+static uint32_t g_lastCmdMs = 0;        // 마지막 유효 명령 수신 시각
+static uint32_t g_beltStartMs = 0;      // 마지막 BELT(비0) 명령 시작 시각
+static bool g_wdTripped = false;        // 워치독 정지 발생 여부
+static bool g_beltLimitTripped = false; // 최대 연속 구동 시간 초과 정지 여부
 
 // 턴테이블 상태
 static TurntableState g_ttState = TT_IDLE;
@@ -200,6 +202,7 @@ static void stopAllImmediate(bool markAbortIfMoving) {
   g_beltCurrent = 0;
   applyBeltOutput(0);
   g_wdTripped = false;
+  g_beltLimitTripped = false;
 
   if (g_ttState != TT_IDLE) {
     g_ttState = TT_IDLE;
@@ -301,7 +304,7 @@ static void handleLine(char* line, size_t len) {
   // 유효한 프레임 수신 시 워치독 타이머 갱신
   g_lastCmdMs = millis();
 
-  char resp[160];
+  char resp[180];
 
   if (strcmp(tokCmd, "VER") == 0) {
     if (tokArg != nullptr) {
@@ -310,9 +313,10 @@ static void handleLine(char* line, size_t len) {
     }
     snprintf(
       resp, sizeof(resp),
-      "OK %lu VER id=%s proto=%u fw=%s steps_rev=%ld wd_ms=%lu",
+      "OK %lu VER id=%s proto=%u fw=%s steps_rev=%ld wd_ms=%lu belt_max_ms=%lu",
       seq, FW_ID, (unsigned)PROTO_VER, FW_VER,
-      (long)TT_STEPS_PER_REV, (unsigned long)WATCHDOG_TIMEOUT_MS
+      (long)TT_STEPS_PER_REV, (unsigned long)WATCHDOG_TIMEOUT_MS,
+      (unsigned long)BELT_MAX_RUN_MS
     );
     sendFrame(resp);
     return;
@@ -335,7 +339,7 @@ static void handleLine(char* line, size_t len) {
     }
     snprintf(
       resp, sizeof(resp),
-      "OK %lu STAT belt_cmd=%d belt_cur=%d tt_pos=%ld tt_rem=%ld tt_state=%s tt_res=%s homed=%d home_sw=%d wd=%d",
+      "OK %lu STAT belt_cmd=%d belt_cur=%d tt_pos=%ld tt_rem=%ld tt_state=%s tt_res=%s homed=%d home_sw=%d wd=%d belt_lim=%d",
       seq,
       (int)g_beltTarget,
       (int)g_beltCurrent,
@@ -345,7 +349,8 @@ static void handleLine(char* line, size_t len) {
       ttResultStr(),
       g_homed ? 1 : 0,
       readHomeSensorActive() ? 1 : 0,
-      g_wdTripped ? 1 : 0
+      g_wdTripped ? 1 : 0,
+      g_beltLimitTripped ? 1 : 0
     );
     sendFrame(resp);
     return;
@@ -359,7 +364,12 @@ static void handleLine(char* line, size_t len) {
     }
     g_beltTarget = (int8_t)pct;
     g_wdTripped = false;
-    g_lastRampMs = millis();
+    g_beltLimitTripped = false;
+    uint32_t nowMs = millis();
+    g_lastRampMs = nowMs;
+    if (pct != 0) {
+      g_beltStartMs = nowMs;
+    }
     if (BELT_RAMP_MS == 0) {
       g_beltCurrent = g_beltTarget;
       applyBeltOutput(g_beltCurrent);
@@ -376,6 +386,7 @@ static void handleLine(char* line, size_t len) {
     }
     g_beltTarget = 0;
     g_wdTripped = false;
+    g_beltLimitTripped = false;
     g_lastRampMs = millis();
     if (BELT_RAMP_MS == 0) {
       g_beltCurrent = 0;
@@ -483,6 +494,16 @@ static void updateWatchdog(uint32_t nowMs) {
     g_beltCurrent = 0;
     applyBeltOutput(0);
     g_wdTripped = true;
+  }
+}
+
+static void updateBeltLimit(uint32_t nowMs) {
+  if (g_beltTarget != 0 &&
+      (uint32_t)(nowMs - g_beltStartMs) >= BELT_MAX_RUN_MS) {
+    g_beltTarget = 0;
+    g_beltCurrent = 0;
+    applyBeltOutput(0);
+    g_beltLimitTripped = true;
   }
 }
 
@@ -621,6 +642,7 @@ void loop() {
   pollSerial();
   uint32_t nowMs = millis();
   updateWatchdog(nowMs);
+  updateBeltLimit(nowMs);
   updateBeltRamp(nowMs);
   updateTurntable(micros());
 }

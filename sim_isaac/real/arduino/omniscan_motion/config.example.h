@@ -16,6 +16,7 @@
 
 #define SERIAL_BAUD 115200UL
 #define WATCHDOG_TIMEOUT_MS 1000UL
+#define BELT_MAX_RUN_MS 12000UL
 
 // 예시: 2DIR + PWM 방식 (UNO/Nano 기준 예시 핀 — 실물 미확인)
 #define BELT_DRIVE_MODE BELT_MODE_2DIR_PWM

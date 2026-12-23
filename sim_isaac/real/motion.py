@@ -21,7 +21,7 @@ from typing import Any, Callable, Mapping, TextIO
 import yaml
 
 EXPECTED_DEVICE_ID = "OMNISCAN_MOTION"
-EXPECTED_PROTO_VER = 1
+EXPECTED_PROTO_VER = 2
 
 _FW_ERR_KO = {
     "BAD_FRAME": "명령 형식이 올바르지 않습니다.",
@@ -158,6 +158,7 @@ class FirmwareInfo:
     fw_ver: str
     steps_per_rev: int
     watchdog_ms: int
+    belt_max_run_ms: int
 
 
 @dataclass(frozen=True)
@@ -171,6 +172,7 @@ class MotionStatus:
     homed: bool
     home_sw: bool
     wd_tripped: bool
+    belt_limit_tripped: bool
     steps_per_rev: int
 
     @property
@@ -648,20 +650,25 @@ class MotionController:
             fw_ver = kv["fw"]
             steps_rev = int(kv["steps_rev"])
             wd_ms = int(kv["wd_ms"])
+            belt_max_ms = int(kv["belt_max_ms"])
         except (KeyError, ValueError) as exc:
             raise ProtocolError(f"버전 응답 필드가 누락되었거나 잘못되었습니다: {kv}") from exc
         if proto != EXPECTED_PROTO_VER:
             raise WrongDeviceError(
                 f"지원하지 않는 프로토콜 버전입니다(아두이노={proto}, 드라이버={EXPECTED_PROTO_VER})."
             )
-        if steps_rev <= 0 or wd_ms <= 0:
-            raise ProtocolError(f"펌웨어 설정값이 유효하지 않습니다: steps_rev={steps_rev}, wd_ms={wd_ms}")
+        if steps_rev <= 0 or wd_ms <= 0 or belt_max_ms <= 0:
+            raise ProtocolError(
+                f"펌웨어 설정값이 유효하지 않습니다: steps_rev={steps_rev}, "
+                f"wd_ms={wd_ms}, belt_max_ms={belt_max_ms}"
+            )
         return FirmwareInfo(
             device_id=device_id,
             proto_ver=proto,
             fw_ver=fw_ver,
             steps_per_rev=steps_rev,
             watchdog_ms=wd_ms,
+            belt_max_run_ms=belt_max_ms,
         )
 
     def _write_raw(self, data: bytes) -> None:
@@ -804,6 +811,7 @@ class MotionController:
                 homed=(kv["homed"] == "1"),
                 home_sw=(kv["home_sw"] == "1"),
                 wd_tripped=(kv["wd"] == "1"),
+                belt_limit_tripped=(kv["belt_lim"] == "1"),
                 steps_per_rev=self.firmware.steps_per_rev,
             )
         except (KeyError, ValueError) as exc:
@@ -998,8 +1006,10 @@ def _load_cli_config(args: argparse.Namespace) -> MotionConfig:
 def _format_status(fw: FirmwareInfo, st: MotionStatus) -> str:
     return (
         f"[펌웨어] id={fw.device_id} proto={fw.proto_ver} fw={fw.fw_ver} "
-        f"steps_rev={fw.steps_per_rev} wd_ms={fw.watchdog_ms}\n"
-        f"[벨트]   목표={st.belt_cmd}% 현재={st.belt_cur}% 워치독정지={'발생' if st.wd_tripped else '정상'}\n"
+        f"steps_rev={fw.steps_per_rev} wd_ms={fw.watchdog_ms} belt_max_ms={fw.belt_max_run_ms}\n"
+        f"[벨트]   목표={st.belt_cmd}% 현재={st.belt_cur}% "
+        f"워치독정지={'발생' if st.wd_tripped else '정상'} "
+        f"최대구동정지={'발생' if st.belt_limit_tripped else '정상'}\n"
         f"[턴테이블] 상태={st.tt_state} 결과={st.tt_res} "
         f"위치={st.tt_pos}스텝({st.tt_deg:.2f}도) 남은스텝={st.tt_rem} "
         f"홈완료={'예' if st.homed else '아니오'} 홈센서={'감지됨(가려짐)' if st.home_sw else '열림'}"

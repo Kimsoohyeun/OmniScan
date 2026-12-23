@@ -48,6 +48,7 @@ class FakeArduinoSerial:
         *,
         steps_per_rev: int = 4096,
         watchdog_ms: int = 1000,
+        belt_max_run_ms: int = 12000,
         steps_per_poll: int = 200,
         home_sensor_pos: int | None = 300,
         home_flag_width: int = 30,
@@ -55,12 +56,13 @@ class FakeArduinoSerial:
         start_tt_pos: int = 0,
         emit_boot_event: bool = True,
         device_id: str = "OMNISCAN_MOTION",
-        proto_ver: int = 1,
+        proto_ver: int = 2,
         wrong_raw_reply: bytes | None = None,
         silent: bool = False,
     ) -> None:
         self.steps_per_rev = steps_per_rev
         self.watchdog_ms = watchdog_ms
+        self.belt_max_run_ms = belt_max_run_ms
         self.steps_per_poll = steps_per_poll
         self.home_sensor_pos = home_sensor_pos
         self.home_flag_width = home_flag_width
@@ -93,14 +95,16 @@ class FakeArduinoSerial:
         self.tt_res = "OK"
         self.homed = False
         self.wd_tripped = False
+        self.belt_limit_tripped = False
         self._home_phase = "NONE"
         self._home_steps = 0
         self._home_max_steps = steps_per_rev + steps_per_rev // 8
         self._home_clear_max = steps_per_rev // 4
         self._last_cmd_mono = time.monotonic()
+        self._belt_start_mono = 0.0
 
         if emit_boot_event and not silent and wrong_raw_reply is None:
-            self._enqueue_frame(f"EVT BOOT {self.device_id} proto={self.proto_ver} fw=0.1.0")
+            self._enqueue_frame(f"EVT BOOT {self.device_id} proto={self.proto_ver} fw=0.2.0")
 
     def _enqueue_frame(self, payload: str) -> None:
         chk = compute_checksum(payload)
@@ -116,7 +120,7 @@ class FakeArduinoSerial:
         return 0 <= rel < self.home_flag_width
 
     def advance_time(self, now: float | None = None) -> None:
-        """워치독과 비차단 스텝 진행을 갱신한다."""
+        """워치독과 벨트 최대 구동 시간 제한을 갱신한다."""
         with self._lock:
             t = time.monotonic() if now is None else now
             if (self.belt_target != 0 or self.belt_current != 0) and (
@@ -125,6 +129,12 @@ class FakeArduinoSerial:
                 self.belt_target = 0
                 self.belt_current = 0
                 self.wd_tripped = True
+            if self.belt_target != 0 and (
+                (t - self._belt_start_mono) * 1000.0 >= self.belt_max_run_ms
+            ):
+                self.belt_target = 0
+                self.belt_current = 0
+                self.belt_limit_tripped = True
 
     def step_turntable(self, max_steps: int) -> None:
         """비차단 loop()의 턴테이블 스텝 진행을 시뮬레이션한다."""
@@ -271,7 +281,8 @@ class FakeArduinoSerial:
                 return
             self._emit_response(
                 f"OK {seq} VER id={self.device_id} proto={self.proto_ver} "
-                f"fw=0.1.0 steps_rev={self.steps_per_rev} wd_ms={self.watchdog_ms}"
+                f"fw=0.2.0 steps_rev={self.steps_per_rev} wd_ms={self.watchdog_ms} "
+                f"belt_max_ms={self.belt_max_run_ms}"
             )
             return
 
@@ -286,7 +297,8 @@ class FakeArduinoSerial:
                 f"OK {seq} STAT belt_cmd={self.belt_target} belt_cur={self.belt_current} "
                 f"tt_pos={self.tt_pos} tt_rem={self.tt_rem} tt_state={self.tt_state} "
                 f"tt_res={self.tt_res} homed={1 if self.homed else 0} "
-                f"home_sw={1 if self._home_sensor_active() else 0} wd={1 if self.wd_tripped else 0}"
+                f"home_sw={1 if self._home_sensor_active() else 0} "
+                f"wd={1 if self.wd_tripped else 0} belt_lim={1 if self.belt_limit_tripped else 0}"
             )
             return
 
@@ -305,6 +317,9 @@ class FakeArduinoSerial:
             self.belt_target = pct
             self.belt_current = pct
             self.wd_tripped = False
+            self.belt_limit_tripped = False
+            if pct != 0:
+                self._belt_start_mono = time.monotonic()
             self._emit_response(f"OK {seq} BELT {pct}")
             return
 
@@ -312,6 +327,7 @@ class FakeArduinoSerial:
             self.belt_target = 0
             self.belt_current = 0
             self.wd_tripped = False
+            self.belt_limit_tripped = False
             self._emit_response(f"OK {seq} BSTOP")
             return
 
@@ -357,6 +373,7 @@ class FakeArduinoSerial:
             self.belt_target = 0
             self.belt_current = 0
             self.wd_tripped = False
+            self.belt_limit_tripped = False
             if self.tt_state != "IDLE":
                 self.tt_state = "IDLE"
                 self._home_phase = "NONE"
@@ -745,6 +762,41 @@ class MotionControllerTest(unittest.TestCase):
             self.assertFalse(st.wd_tripped)
             pings = [cmd for _, cmd in fake_hb.received_commands if cmd == "PING"]
             self.assertGreaterEqual(len(pings), 2)
+
+    def test_belt_max_run_ms_stops_belt_even_when_heartbeat_is_alive(self) -> None:
+        belt = BeltCalibration(default_command=50)
+        fake = FakeArduinoSerial(watchdog_ms=120, belt_max_run_ms=150)
+        cfg = _fast_config(belt=belt)
+        cfg.heartbeat_interval_s = 0.03
+        with MotionController(cfg, serial_conn=fake, enable_heartbeat=True) as m:
+            self.assertEqual(m.firmware.proto_ver, 2)
+            self.assertEqual(m.firmware.belt_max_run_ms, 150)
+            m.belt_run(1)
+            time.sleep(0.22)
+            st = m.status()
+            self.assertEqual(st.belt_cmd, 0)
+            self.assertEqual(st.belt_cur, 0)
+            self.assertTrue(st.belt_limit_tripped)
+            self.assertFalse(st.wd_tripped)
+            pings = [cmd for _, cmd in fake.received_commands if cmd == "PING"]
+            self.assertGreaterEqual(len(pings), 2)
+
+            # PING이 계속 가도 스스로 다시 돌지 않고, 새 BELT 명령이 와야 다시 돈다
+            time.sleep(0.06)
+            st2 = m.status()
+            self.assertEqual(st2.belt_cmd, 0)
+            self.assertTrue(st2.belt_limit_tripped)
+
+            m.belt_run(1)
+            st3 = m.status()
+            self.assertEqual(st3.belt_cmd, 50)
+            self.assertFalse(st3.belt_limit_tripped)
+
+        # 구 프로토콜(v1)은 호환 없이 거절한다
+        old_fake = FakeArduinoSerial(proto_ver=1)
+        with self.assertRaises(WrongDeviceError):
+            with MotionController(_fast_config(), serial_conn=old_fake, enable_heartbeat=False):
+                pass
 
     def test_cli_status_motion_announcements_and_belt_calibration_yaml(self) -> None:
         # 1) frame 하위 명령 (시리얼 연결 불필요)
