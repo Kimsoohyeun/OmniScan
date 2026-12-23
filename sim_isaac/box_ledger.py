@@ -5,8 +5,10 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 from enum import Enum
 from functools import lru_cache
+from math import hypot
 from typing import Callable, Literal
 
+import cv2
 import numpy as np
 
 from cell_logic import Box
@@ -14,11 +16,15 @@ from cell_logic import Box
 MATCH_MM = 35.0  # 기존 상부 인지 추적의 기본 대응 거리. 실측 필요.
 TOUCH_MM = 55.0  # 밀거나 쓰러진 상자의 추가 위치 불확실성. 실측 필요.
 MISS_COST = 1.25  # 문턱 안의 유일한 후보를 미검출보다 우선한다. 실측 필요.
+STALL_COST = 0.5  # 명령 오차 밖의 정지는 관측 대응이 더 잘 설명할 때만 채택한다.
 AMBIGUITY_COST = 0.45  # 무차원 대응 비용 차이. 쌓인 상자가 무너지는 경우를 포함한다. 실측 필요.
 POSITION_MM = 8.0  # 정지 후 중심점 차이 허용값. 실측 필요.
 DIMENSION_MM = 5.0  # 윗면 치수 차이 허용값. 실측 필요.
 YAW_RAD = np.deg2rad(12)  # 놓기·이웃 확인에서 긴 변의 방향 허용값. 실측 필요.
-DEPTH_MM = 12.0  # 넓은 영역의 극값을 쓴다. 600 mm 합성 깊이 잡음(약 2.2 mm)의 약 5배. 실측 필요.
+DEPTH_MM = 12.0  # 600 mm 합성 깊이의 한 장 표준편차는 약 2.2 mm. 실측 필요.
+DEPTH_PATCH_PIXELS = 4  # 연결된 높이 차이만 증거로 사용한다. 단일 튐을 제외한다.
+MIN_BOX_FACE_MM2 = 30 * 25  # 가장 작은 상자의 끝면. 다른 셀에서는 depth_surface에 지정한다.
+HOLE_FACE_FRACTION = 0.25  # 기움·부분 가림·사선 투영을 고려해 끝면의 1/4부터 보류한다.
 FOOTPRINT_MARGIN_MM = 5.0  # 상부 인지의 상자 가장자리 위치 오차 여유. 실측 필요.
 MIN_PIXELS = 9  # 투영 영역의 최소 유효 픽셀 수. 실측 필요.
 
@@ -47,6 +53,7 @@ class Detection:
     pose: Box
     zone: Zone = "belt"
     top_label: str | None = None  # 영상으로 구별한 윗면의 비교 가능한 표지
+    mask: np.ndarray | None = None  # 깊이와 정합한 이 상자의 관측 픽셀
 
 
 @dataclass(frozen=True)
@@ -62,43 +69,128 @@ Surface = Callable[[Region], tuple[float, float] | None]
 class Observation:
     tick: int
     detections: tuple[Detection, ...]
-    surface: Surface  # 영역의 관측 높이 최솟값·최댓값. 결측 또는 시야 밖이면 None.
+    surface: Surface  # 조회 영역의 높이 범위. 시야 부족이면 None.
     valid: bool = True
+    work_area: Region | None = None  # 이웃 검사 범위. 없으면 깊이 영상 전체.
 
 
-def depth_surface(depth: np.ndarray, camera: dict) -> Surface:
-    """perception.camera의 보정값과 영상 평면 깊이(mm)로 영역 조회 함수를 만든다."""
-    depth = np.array(depth, copy=True)
-    eye, rotation = np.array(camera["eye"]), np.array(camera["R"])
-    center = np.array([camera["cx"], camera["cy"]])
-    focal = np.array([camera["fx"], camera["fy"]])
-    height, width = depth.shape
+def _components(mask):
+    return cv2.connectedComponentsWithStats(mask.astype(np.uint8), connectivity=4)[2][1:]
 
-    def read(region: Region) -> tuple[float, float] | None:
+
+def _has_patch(mask):
+    return np.count_nonzero(mask) >= DEPTH_PATCH_PIXELS and np.any(
+        _components(mask)[:, cv2.CC_STAT_AREA] >= DEPTH_PATCH_PIXELS)
+
+
+class _DepthSurface:
+    def __init__(self, depth, camera, min_box_face_mm2):
+        self.eye = np.asarray(camera["eye"], float).copy()
+        self.rotation = np.asarray(camera["R"], float).copy()
+        self.center = np.array([camera["cx"], camera["cy"]])
+        self.focal = np.array([camera["fx"], camera["fy"]])
+        self.min_box_face_mm2 = min_box_face_mm2
+        y, x = np.ogrid[:depth.shape[0], :depth.shape[1]]
+        axis = self.rotation[:, 2]
+        self.height = np.where(
+            np.isfinite(depth) & (depth > 0),
+            self.eye[2] + depth * (axis[2] + axis[0] * (x + .5 - self.center[0]) / self.focal[0]
+                                   + axis[1] * (y + .5 - self.center[1]) / self.focal[1]),
+            np.nan,
+        ).astype(np.float32)
+
+    def same_camera(self, other):
+        return (self.height.shape == other.height.shape
+                and all(np.array_equal(getattr(self, key), getattr(other, key))
+                        for key in ("eye", "rotation", "center", "focal")))
+
+    def project(self, points):
+        rays = (points - self.eye) @ self.rotation.T
+        if np.any(rays[:, 2] <= 0):
+            return None
+        return rays[:, :2] / rays[:, 2:] * self.focal + self.center
+
+    def raster(self, polygon, *, clip=False):
+        if polygon is None:
+            return None
+        low, high = np.floor(polygon.min(axis=0)), np.ceil(polygon.max(axis=0))
+        extent = np.array(self.height.shape[::-1])
+        if not clip and (np.any(low < 0) or np.any(high > extent)):
+            return None
+        x0, y0 = np.maximum(low, 0).astype(int)
+        x1, y1 = np.minimum(high, extent).astype(int)
+        if x0 >= x1 or y0 >= y1:
+            return None
+        patch = np.zeros((y1 - y0, x1 - x0), np.uint8)
+        points = np.round((polygon - [x0 + .5, y0 + .5]) * 16).astype(np.int32)
+        cv2.fillConvexPoly(patch, points, 1, shift=4)
+        return np.s_[y0:y1, x0:x1], patch.astype(bool)
+
+    def region(self, region, *, clip=False):
         points = np.column_stack((region.polygon, np.full(len(region.polygon), region.z)))
-        projected = (points - eye) @ rotation.T
-        if np.any(projected[:, 2] <= 0):
-            return None
-        polygon = projected[:, :2] / projected[:, 2:] * focal + center
-        low, high = polygon.min(axis=0), polygon.max(axis=0)
-        if np.any(low < 0) or np.any(high > [width, height]):
-            return None
-        x0, y0 = np.floor(low).astype(int)
-        x1, y1 = np.ceil(high).astype(int)
-        y, x = np.mgrid[y0:y1, x0:x1]
-        pixels = np.stack((x + 0.5, y + 0.5), axis=-1)
-        edges = np.roll(polygon, -1, axis=0) - polygon
-        offsets = pixels[..., None, :] - polygon
-        cross = edges[:, 0] * offsets[..., 1] - edges[:, 1] * offsets[..., 0]
-        inside = np.all(cross >= 0, axis=-1) | np.all(cross <= 0, axis=-1)
-        values = depth[y0:y1, x0:x1][inside]
-        if len(values) < MIN_PIXELS or not np.all(np.isfinite(values) & (values > 0)):
-            return None
-        rays_xy = (pixels[inside] - center) / focal
-        heights = eye[2] + values * (rays_xy @ rotation[:2, 2] + rotation[2, 2])
-        return float(heights.min()), float(heights.max())
+        return self.raster(self.project(points), clip=clip)
 
-    return read
+    def silhouette(self, box):
+        corners = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)])
+        pixels = self.project(box.center + (corners * (np.array(box.size) / 2)) @ box.rot.T)
+        return None if pixels is None else self.raster(cv2.convexHull(pixels.astype(np.float32))[:, 0])
+
+    def mask(self, patch):
+        result = np.zeros(self.height.shape, dtype=bool)
+        if patch is not None:
+            window, pixels = patch
+            result[window] = pixels
+        return result
+
+    def has_hole(self, missing, z):
+        if not missing.any():
+            return False
+        # 이 높이에서 가장 작은 상자가 차지할 픽셀 면적의 보수적인 하한.
+        # 시야 가장자리 광선으로 평면까지의 최대 깊이를 구한다.
+        h, w = self.height.shape
+        corners = (np.array([[0, 0], [w, 0], [0, h], [w, h]]) - self.center) / self.focal
+        vertical = -(corners @ self.rotation[:2, 2] + self.rotation[2, 2])
+        if z >= self.eye[2] or vertical.min() <= 0:
+            return True
+        scale = vertical.min() / (self.eye[2] - z)
+        face = self.min_box_face_mm2 * scale**2 * np.prod(self.focal) * vertical.min()
+        cutoff = max(1, int(face * HOLE_FACE_FRACTION))
+        return bool(np.any(_components(missing)[:, cv2.CC_STAT_AREA] >= cutoff))
+
+    def clear(self, region, *, allow_lower=False, peers=()):
+        patch = self.region(region)
+        if patch is None:
+            return False
+        window, pixels = patch
+        heights = self.height[window]
+        valid = pixels & np.isfinite(heights)
+        high = valid & (heights > region.z + DEPTH_MM)
+        for peer in peers:
+            # 가리지 않은, 이름이 확실한 다른 상자의 높이만 출구에서 제외한다.
+            area = self.mask(self.silhouette(peer))[window]
+            high &= ~(area & (np.abs(heights - peer.top) <= DEPTH_MM))
+        return (np.count_nonzero(valid) >= MIN_PIXELS
+                and not self.has_hole(pixels & ~valid, region.z)
+                and not _has_patch(high)
+                and (allow_lower or not _has_patch(valid & (heights < region.z - DEPTH_MM))))
+
+    def __call__(self, region):
+        patch = self.region(region)
+        if patch is None:
+            return None
+        window, pixels = patch
+        heights = self.height[window]
+        valid = pixels & np.isfinite(heights)
+        if np.count_nonzero(valid) < MIN_PIXELS or self.has_hole(pixels & ~valid, region.z):
+            return None
+        return float(heights[valid].min()), float(heights[valid].max())
+
+
+def depth_surface(depth: np.ndarray, camera: dict, *, min_box_face_mm2=MIN_BOX_FACE_MM2) -> Surface:
+    """고정 카메라 보정값과 깊이(mm)로 영역 조회와 픽셀 비교에 쓰는 관측을 만든다."""
+    if not np.isfinite(min_box_face_mm2) or min_box_face_mm2 <= 0:
+        raise ValueError("가장 작은 상자 면적은 양수여야 합니다.")
+    return _DepthSurface(depth, camera, min_box_face_mm2)
 
 
 @dataclass(frozen=True)
@@ -117,13 +209,22 @@ class Track:
 @dataclass
 class _Grip:
     name: str
-    before: dict[str, Track]
+    before: Observation | None
+    detections: dict[str, Detection]
     origin: Track
     relative: np.ndarray
     top_label: str | None
     verified: bool = False
     dropped: bool = False
     contact_tick: int = -1
+
+
+@dataclass(frozen=True)
+class _BeltShift:
+    origins: dict[str, Box]
+    distance: float
+    uncertainty: float
+    exit_x: float | None
 
 
 @dataclass(frozen=True)
@@ -138,6 +239,8 @@ def _copy(box: Box, **changes) -> Box:
 
 
 def _zone_surface(frame: Observation, region: Region, *, allow_lower=False) -> bool:
+    if isinstance(frame.surface, _DepthSurface):
+        return frame.surface.clear(region, allow_lower=allow_lower)
     heights = frame.surface(region)
     if heights is None:
         return False
@@ -169,7 +272,7 @@ def _same_pose(a: Box, b: Box) -> bool:
     return abs((a.yaw - b.yaw + period / 2) % period - period / 2) <= YAW_RAD
 
 
-def _assign(rows: list[list[tuple[int, float]]]) -> tuple[list[int], set[int], set[int]]:
+def _assign(rows, miss_costs, budget=None):
     """검출 비트마스크로 최저비용 대응과 근소한 모든 대안에서 달라지는 행을 찾는다."""
     @lru_cache(maxsize=None)
     def best(i, used):
@@ -178,8 +281,12 @@ def _assign(rows: list[list[tuple[int, float]]]) -> tuple[list[int], set[int], s
         return min((cost + best(i + 1, used | bit)[0], j)
                    for j, cost, bit in options[i] if not used & bit)
 
-    options = [[(-1, MISS_COST, 0)] + [(j, cost, 1 << j) for j, cost in row] for row in rows]
-    ceiling = best(0, 0)[0] + AMBIGUITY_COST
+    options = [[(-1, miss, 0)] + [(j, cost, 1 << j) for j, cost in row]
+               for row, miss in zip(rows, miss_costs)]
+    score = best(0, 0)[0]
+    ceiling = score + AMBIGUITY_COST if budget is None else budget
+    if score > ceiling:
+        return score, [], set(), set()
     chosen, ambiguous, uncertain_detections, used = [], set(), set(), 0
     prefixes = {0: 0.0}
     for i, row in enumerate(options):
@@ -198,7 +305,7 @@ def _assign(rows: list[list[tuple[int, float]]]) -> tuple[list[int], set[int], s
                     uncertain_detections.update((j, alternative))
                 next_prefixes[end] = min(next_prefixes.get(end, np.inf), prefix + cost)
         prefixes = next_prefixes
-    return chosen, ambiguous, uncertain_detections
+    return score, chosen, ambiguous, uncertain_detections
 
 
 class BoxLedger:
@@ -216,6 +323,7 @@ class BoxLedger:
         self._place: dict[str, tuple[Box, bool]] = {}
         self._before_turn: dict[str, Detection] = {}
         self._travel: dict[str, _Travel] = {}
+        self._shift: _BeltShift | None = None
 
     def _move(self, tick: int, *, scene=True):
         if tick < max(self._last_motion, self._last_frame):
@@ -248,28 +356,17 @@ class BoxLedger:
             self._tracks = {n: replace(t, occluded=True) for n, t in self._tracks.items()}
             return ()
         names = list(self._tracks)
-        rows = []
-        for name in names:
-            track = self._tracks[name]
-            ref = self._grip.origin if track.zone == "hand" else track
-            uncertainty = self._uncertainty.get(name, 0.0)
-            row = []
-            for j, found in enumerate(frame.detections):
-                if found.kind != ref.kind or found.zone != ref.zone:
-                    continue
-                distance = np.linalg.norm(found.pose.center - ref.pose.center)
-                if track.source == "predicted" and name in self._travel:
-                    start = self._travel[name].origin
-                    distance = min(distance, np.linalg.norm(found.pose.center - start.center))
-                if distance <= MATCH_MM + uncertainty:
-                    row.append((j, max(0, distance - uncertainty) / MATCH_MM))
-            rows.append(row)
-        assigned, ambiguous, uncertain_detections = _assign(rows)
+        assigned, ambiguous, uncertain_detections = self._match(names, frame)
+        if any(j >= 0 and self._tracks[name].zone == "belt" for name, j in zip(names, assigned)):
+            self._shift = None
         detected_names = {}
         for i, (name, j) in enumerate(zip(names, assigned)):
             track = self._tracks[name]
             if i in ambiguous and track.certain:
                 track = replace(track, certain=False, epoch=track.epoch + 1)
+                self._travel.pop(name, None)
+                self._place.pop(name, None)
+                self._before_turn.pop(name, None)
             if j < 0:
                 self._tracks[name] = replace(track, occluded=True)
                 continue
@@ -298,12 +395,98 @@ class BoxLedger:
                 self._grip.verified = check is Check.YES
         return tuple(detected_names[j] for j in range(len(frame.detections)))
 
-    def belt_move(self, tick: int, distance: float, uncertainty: float):
-        """벨트의 X축 추정 이동(mm)과 양쪽 오차 한계(mm)를 반영한다."""
-        if not np.isfinite([distance, uncertainty]).all() or uncertainty < 0:
-            raise ValueError("벨트 이동과 오차는 유한해야 하고 오차는 0 이상이어야 합니다.")
+    def _match(self, names, frame):
+        shift = self._shift
+        references = [self._grip.origin if self._tracks[n].zone == "hand" else self._tracks[n]
+                      for n in names]
+        offsets = {0.0}
+        if shift is not None:
+            low, high = shift.distance - shift.uncertainty, shift.distance + shift.uncertainty
+            offsets = {low, high, shift.distance, 0.0}
+        candidates = []
+        for name, ref in zip(names, references):
+            start = shift.origins.get(name) if shift is not None else None
+            uncertainty = self._uncertainty.get(name, 0.0) if start is None else 0.0
+            origin = ref.pose if start is None else start
+            row = []
+            for j, found in enumerate(frame.detections):
+                if found.kind != ref.kind or found.zone != ref.zone:
+                    continue
+                delta = found.pose.center - origin.center
+                if start is not None and hypot(delta[1], delta[2]) <= MATCH_MM:
+                    offsets.add(float(np.clip(delta[0], low, high)))
+                row.append((j, delta))
+            candidates.append((start, uncertainty, row))
+
+        def options(offset):
+            rows, misses = [], []
+            for start, uncertainty, row in candidates:
+                dx = offset if start is not None else 0.0
+                distances = [(j, hypot(x - dx, y, z)) for j, (x, y, z) in row]
+                rows.append([(j, max(0, d - uncertainty) / MATCH_MM) for j, d in distances
+                             if d <= MATCH_MM + uncertainty])
+                outside = False
+                if start is not None:
+                    outside = (shift.exit_x is not None
+                               and start.footprint()[:, 0].min() + offset >= shift.exit_x)
+                    surface = frame.surface
+                    if not outside and isinstance(surface, _DepthSurface):
+                        points = np.column_stack((start.footprint() + [offset, 0], np.full(4, start.top)))
+                        pixels = surface.project(points)
+                        if pixels is not None:
+                            limit = np.array(surface.height.shape[::-1])
+                            outside = bool(np.any(np.all(pixels < 0, axis=0)
+                                                  | np.all(pixels >= limit, axis=0)))
+                misses.append(0.0 if outside else MISS_COST)
+            cost = STALL_COST if shift is not None and not low <= offset <= high else 0.0
+            return rows, misses, cost
+
+        if shift is None:
+            rows, misses, _ = options(0)
+            return _assign(rows, misses)[1:]
+
+        results = []
+        for offset in sorted(offsets):
+            rows, misses, cost = options(offset)
+            score, assigned, ambiguous, detections = _assign(rows, misses)
+            results.append((score + cost, assigned, ambiguous, detections, rows, misses, cost))
+        score, assigned, ambiguous, detections, *_ = min(results, key=lambda result: result[0])
+        for alternative, choices, _, _, rows, misses, cost in results:
+            ceiling = score + AMBIGUITY_COST
+            if alternative > ceiling or choices is assigned:
+                continue
+            _, _, close_rows, close_detections = _assign(rows, misses, ceiling - cost)
+            ambiguous.update(close_rows)
+            detections.update(close_detections)
+            for i, (chosen, choice) in enumerate(zip(assigned, choices)):
+                if chosen != choice:
+                    ambiguous.add(i)
+                    detections.update((chosen, choice))
+        return assigned, ambiguous, detections
+
+    def reidentify(self, observed_tick: int, name: str):
+        """흐름이 신원을 독립적으로 확인한 현재 검출을 다시 확실하게 표시한다."""
+        frame = self._fresh()
+        track = self._tracks[name]
+        if frame is None or observed_tick != frame.tick or name not in self._seen or track.zone == "hand":
+            raise ValueError("마지막 이동 뒤의 관측에서 본 상자만 다시 식별할 수 있습니다.")
+        self._tracks[name] = replace(track, certain=True)
+
+    def belt_move(self, tick: int, distance: float, uncertainty: float, *, exit_x: float | None = None):
+        """벨트의 공통 X축 이동(mm)과 오차 한계, 알려진 출구 경계를 반영한다."""
+        if (not np.isfinite([distance, uncertainty]).all() or uncertainty < 0
+                or (exit_x is not None and not np.isfinite(exit_x))):
+            raise ValueError("벨트 이동·오차·출구 경계는 유한해야 하고 오차는 0 이상이어야 합니다.")
         self._move(tick)
         peers = frozenset(self._tracks)
+        belt = {n: t.pose for n, t in self._tracks.items() if t.zone == "belt"}
+        if self._shift is None:
+            self._shift = _BeltShift(belt, distance, uncertainty, exit_x)
+        else:
+            previous = self._shift
+            self._shift = _BeltShift(previous.origins, previous.distance + distance,
+                                     previous.uncertainty + uncertainty,
+                                     previous.exit_x if exit_x is None else exit_x)
         for name, track in self._tracks.items():
             if track.zone != "belt":
                 continue
@@ -312,7 +495,6 @@ class BoxLedger:
             if name in self._travel:
                 travel = self._travel[name]
                 self._travel[name] = replace(travel, lower_mm=travel.lower_mm + distance - uncertainty)
-            self._uncertainty[name] = self._uncertainty.get(name, 0) + uncertainty
             pose = replace(track.pose, center=track.pose.center + [distance, 0, 0])
             self._tracks[name] = replace(track, pose=pose, source="predicted")
 
@@ -320,6 +502,9 @@ class BoxLedger:
         """팔에 의해 움직일 수 있는 상자와 이웃의 추정 오차를 넓힌다."""
         tracks = [self._tracks[n] for n in names]
         self._move(tick)
+        if self._shift is not None:
+            for name in names:
+                self._shift.origins.pop(name, None)
         for name, track in zip(names, tracks):
             self._uncertainty[name] = max(self._uncertainty.get(name, 0), TOUCH_MM)
             self._travel.pop(name, None)
@@ -333,13 +518,19 @@ class BoxLedger:
             raise ValueError("이미 집기 결과를 추적 중입니다.")
         origin = self._tracks[name]
         prior = self._fresh()
-        before = dict(self._tracks) if prior is not None and name in self._seen and not origin.occluded else {}
-        label = self._seen[name].top_label if before else None
+        before = prior if prior is not None and name in self._seen and origin.certain else None
+        detections = {
+            n: replace(d, mask=d.mask.copy()) if d.mask is not None else d
+            for n, d in self._seen.items()
+        } if before is not None else {}
+        label = detections[name].top_label if before is not None else None
         self._move(tick)
         self._travel.pop(name, None)
         self._place.pop(name, None)
         self._before_turn.pop(name, None)
-        self._grip = _Grip(name, before, origin, np.array(relative, copy=True), label)
+        if self._shift is not None:
+            self._shift.origins.pop(name, None)
+        self._grip = _Grip(name, before, detections, origin, np.array(relative, copy=True), label)
         self.move_hand(tick, hand)
 
     def move_hand(self, tick: int, hand: np.ndarray):
@@ -371,12 +562,13 @@ class BoxLedger:
         if grip is None or grip.name != name:
             raise ValueError("추적 중인 상자만 놓을 수 있습니다.")
         prior = self._frame
-        clear = (grip.verified and not grip.dropped and prior is not None and prior.valid
+        certain = self._tracks[name].certain
+        clear = (certain and grip.verified and not grip.dropped and prior is not None and prior.valid
                  and prior.tick > self._scene_motion
                  and _zone_surface(prior, _footprint(pose, pose.bottom)))
         self._move(tick)
         self._before_turn.pop(name, None)
-        if name in grip.before:
+        if certain and grip.before is not None:
             self._before_turn[name] = Detection(grip.origin.kind, grip.origin.pose, grip.origin.zone, grip.top_label)
         pose = _copy(pose, id=name)
         self._place[name] = pose, clear
@@ -395,7 +587,7 @@ class BoxLedger:
             if track.zone != "table":
                 continue
             self._before_turn.pop(name, None)
-            if scene is not None and name in self._seen:
+            if scene is not None and track.certain and name in self._seen:
                 self._before_turn[name] = self._seen[name]
             center = pivot + rotation @ (track.pose.center - pivot)
             pose = replace(track.pose, center=center, rot=rotation @ track.pose.rot)
@@ -409,41 +601,83 @@ class BoxLedger:
         track = self._tracks[name]
         return self._seen.get(name) if track.certain and not track.occluded else None
 
-    def confirm_lift(self, name: str) -> Verdict:
-        """목표의 원래 자리가 비고 이웃이 제자리에 있는지 확인한다."""
+    def confirm_lift(self, name: str, *, destination: Box | None = None) -> Verdict:
+        """목표 자리와 이웃의 전후 깊이를 확인한다. 녹화 재생은 놓을 자리도 지정한다."""
         grip, frame = self._grip, self._fresh()
         if grip is not None and grip.name == name and grip.dropped:
             return Verdict(Check.NO, "운반 도중 그리퍼가 빈손 각으로 닫혔습니다.")
-        if grip is None or grip.name != name or frame is None or name not in grip.before:
+        if grip is None or grip.name != name or frame is None or grip.before is None:
             return Verdict(Check.UNKNOWN, "집기 전후의 유효한 관측이 필요합니다.")
-        before = grip.before[name]
         target = self._observed(name)
-        if target is not None and _same_pose(before.pose, target.pose):
+        if target is not None and _same_pose(grip.origin.pose, target.pose):
             return Verdict(Check.NO, "목표가 집기 전 자리에 있습니다.")
-        missing, moved, unclear = [], [], False
-        for other, track in grip.before.items():
-            if other == name:
-                continue
-            found = self._observed(other)
-            if found is not None:
-                if found.pose.center[2] > track.pose.center[2] + POSITION_MM:
-                    missing.append(other)
-                elif not _same_pose(track.pose, found.pose):
-                    moved.append(other)
-            elif (self._tracks[other].certain
-                  and _zone_surface(frame, _footprint(track.pose, track.pose.bottom), allow_lower=True)):
-                missing.append(other)
-            else:
-                unclear = True
-        if missing:
-            return Verdict(Check.NO, "이웃도 원래 자리에서 사라졌거나 위로 움직였습니다.", tuple(missing))
-        if moved:
-            return Verdict(Check.NO, "집는 동안 이웃 상자 위치가 달라졌습니다.")
-        if (unclear or self._tracks.keys() - grip.before.keys() or name in self._seen
-                or not self._tracks[name].certain
-                or not _zone_surface(frame, _footprint(before.pose, before.pose.bottom), allow_lower=True)):
-            return Verdict(Check.UNKNOWN, "목표의 받침면이나 이웃의 위치를 확인할 수 없습니다.")
-        return Verdict(Check.YES, "목표 자리에서 받침 높이가 보이고 이웃은 모두 제자리에 있습니다.")
+        if not self._tracks[name].certain:
+            return Verdict(Check.UNKNOWN, "집기 대상의 이름을 구분할 수 없습니다.")
+        before, after = grip.before.surface, frame.surface
+        if not isinstance(before, _DepthSurface) or not isinstance(after, _DepthSurface) or not before.same_camera(after):
+            return Verdict(Check.UNKNOWN, "같은 카메라의 전후 깊이 영상이 필요합니다.")
+
+        box = grip.origin.pose
+        origin_patch = before.silhouette(box)
+        core_patch = after.region(_footprint(box, box.top, -FOOTPRINT_MARGIN_MM))
+        if origin_patch is None or core_patch is None:
+            return Verdict(Check.UNKNOWN, "목표 자리가 카메라 시야를 벗어났습니다.")
+        origin = before.mask(origin_patch)
+        old, new = before.height, after.height
+        if grip.detections[name].mask is not None:
+            origin &= grip.detections[name].mask
+        valid = np.isfinite(old) & np.isfinite(new)
+        lost = valid & (old - new > DEPTH_MM)
+        raised = valid & (new - old > DEPTH_MM)
+
+        if grip.before.work_area is None:
+            area = np.ones(old.shape, dtype=bool)
+        else:
+            patch = before.region(grip.before.work_area)
+            if patch is None:
+                return Verdict(Check.UNKNOWN, "작업 영역 전체가 카메라 시야에 들어와야 합니다.")
+            area = before.mask(patch) | before.mask(origin_patch)
+        neighbors = {}
+        for other, detection in grip.detections.items():
+            if other != name:
+                patch = before.silhouette(detection.pose)
+                if patch is None:
+                    return Verdict(Check.UNKNOWN, "이웃 자리가 카메라 시야를 벗어났습니다.")
+                peers = before.mask(patch)
+                if detection.mask is not None:
+                    peers &= detection.mask
+                neighbors[other] = peers
+                area |= peers
+        # 둘의 마스크가 겹치고 높이로도 구분되지 않는 부분은 이웃의 증거로 남긴다.
+        for other, pixels in neighbors.items():
+            peer = grip.detections[other].pose
+            origin &= ~(pixels & (np.abs(old - peer.top) <= DEPTH_MM))
+
+        if destination is not None:
+            candidates = [
+                found for found in frame.detections
+                if found.kind == grip.origin.kind and _same_pose(found.pose, destination)
+            ]
+            if len(candidates) == 1 and candidates[0].mask is not None:
+                found = candidates[0]
+                # 놓은 상자의 옆면도 양의 깊이 차이를 낸다. 기존 높이·음의 차이는 그대로 확인한다.
+                arrived = (found.mask & ~origin & (old <= destination.bottom + DEPTH_MM)
+                           & (new <= found.pose.top + DEPTH_MM))
+                raised &= ~arrived
+
+        extra_loss = lost & area & ~origin
+        if _has_patch(extra_loss):
+            missing = tuple(other for other, pixels in neighbors.items() if _has_patch(extra_loss & pixels))
+            return Verdict(Check.NO, "목표 바깥에서도 물체가 사라지거나 움직였습니다.", missing)
+        if _has_patch(raised & area):
+            return Verdict(Check.UNKNOWN, "작업 영역에 새 물체나 팔이 보입니다.")
+        z = grip.before.work_area.z if grip.before.work_area is not None else box.bottom
+        if after.has_hole(area & ~valid, z):
+            return Verdict(Check.UNKNOWN, "작업 영역에 상자를 가릴 수 있는 깊이 결측이 있습니다.")
+        core = after.mask(core_patch)
+        if (not _has_patch(lost & origin & core) or _has_patch(core & (new > box.bottom + DEPTH_MM))):
+            return Verdict(Check.UNKNOWN, "목표 자리에서 받침면을 확인할 수 없습니다.")
+        return Verdict(Check.YES, "목표 자리에서 받침이 드러났고 다른 자리의 깊이는 유지됐습니다.")
 
     def confirm_place(self, name: str) -> Verdict:
         """목적지에서 해당 종류와 계획한 놓기 자세를 확인한다."""
@@ -486,9 +720,15 @@ class BoxLedger:
         x1, y1 = exit_region.polygon.max(axis=0)
         y1 = max(y1, origin.footprint()[:, 1].max())
         sweep = Region(np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]]), exit_region.z)
-        if origin.footprint()[:, 0].min() + travel.lower_mm - POSITION_MM < exit_x:
+        if origin.footprint()[:, 0].min() + travel.lower_mm - FOOTPRINT_MARGIN_MM < exit_x:
             return Verdict(Check.UNKNOWN, "이동 거리의 하한으로는 상자 전체의 출구 통과를 보장할 수 없습니다.")
-        if name in self._seen or not _zone_surface(frame, sweep):
+        peers = [found.pose for n in travel.peers - {name}
+                 if n in self._tracks and (found := self._observed(n)) is not None]
+        if isinstance(frame.surface, _DepthSurface):
+            clear = frame.surface.clear(sweep, peers=peers)
+        else:
+            clear = _zone_surface(frame, sweep)
+        if name in self._seen or not clear:
             return Verdict(Check.UNKNOWN, "마지막 위치부터 출구까지 빈 벨트를 확인할 수 없습니다.")
         if any(t.kind == self._tracks[name].kind and (n not in travel.peers or not t.certain)
                for n, t in self._tracks.items()):
@@ -503,6 +743,8 @@ class BoxLedger:
                 raise ValueError("제거 틱은 확인 관측보다 빠를 수 없습니다.")
             for records in (self._tracks, self._uncertainty, self._travel, self._place, self._before_turn):
                 records.pop(name, None)
+            if self._shift is not None:
+                self._shift.origins.pop(name, None)
         return result
 
     def confirm_empty(self, belt: Region) -> Verdict:

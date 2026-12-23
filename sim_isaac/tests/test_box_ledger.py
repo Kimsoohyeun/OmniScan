@@ -63,6 +63,30 @@ class LedgerTest(unittest.TestCase):
             self.assertEqual(ledger.box(name).epoch, 1)
             self.assertIs(ledger.confirm_arrival(name, ledger.box(name).pose.center).check, Check.UNKNOWN)
 
+    def test_reidentify_requires_fresh_observation_and_keeps_epoch(self):
+        ledger = BoxLedger()
+        a, b = ledger.observe(frame(0, detection(0), detection(40)))
+        ledger.arm_touch(1, (a, b))
+        ledger.observe(frame(2, detection(30), detection(10)))
+        with self.assertRaises(ValueError):
+            ledger.reidentify(1, a)
+        ledger.reidentify(2, a)
+        self.assertEqual(ledger.box(a).epoch, 1)
+        self.assertFalse(ledger.box(b).certain)
+        self.assertIs(ledger.confirm_arrival(a, ledger.box(a).pose.center).check, Check.YES)
+        ledger.arm_touch(3, (a, b))
+        with self.assertRaises(ValueError):
+            ledger.reidentify(2, a)
+
+    def test_two_plausible_belt_shifts_invalidate_names(self):
+        ledger = BoxLedger()
+        a, b = ledger.observe(frame(0, detection(0), detection(110)))
+        ledger.belt_move(1, 55, 55)
+        ledger.observe(frame(2, detection(110)))
+        self.assertFalse(ledger.box(a).certain)
+        self.assertFalse(ledger.box(b).certain)
+        self.assertIs(ledger.confirm_arrival(b, [110, 0, 20]).check, Check.UNKNOWN)
+
     def test_different_kind_never_reuses_name(self):
         ledger = BoxLedger()
         old, = ledger.observe(frame(0, detection(0)))
@@ -198,10 +222,64 @@ class LedgerTest(unittest.TestCase):
         ledger = BoxLedger()
         for tick in (0, 1):
             ledger.observe(frame(tick, surface=depth_surface(depth, camera)))
-        self.assertIs(ledger.confirm_empty(region).check, Check.UNKNOWN)
+        self.assertIs(ledger.confirm_empty(region).check, Check.YES)
         depth[8, 22] = np.nan
+        self.assertEqual(depth_surface(depth, camera)(region), (10, 10))
+        depth[4:15, 18:29] = np.nan
         self.assertIsNone(depth_surface(depth, camera)(region))
         self.assertIsNone(depth_surface(depth, camera)(rectangle(-90, -90, 0, 0)))
+
+    def test_lift_beside_stack_and_lean(self):
+        angle = np.deg2rad(30)
+        c, s = np.cos(angle), np.sin(angle)
+        lean = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
+        for neighbors in (
+            {"low": detection(0, kind="wide", size=(110, 60, 40)), "up": detection(0, z=60)},
+            {"lean": detection(0, z=40, rot=lean)},
+        ):
+            with self.subTest(neighbors=tuple(neighbors)):
+                world = World(target=detection(220), **neighbors)
+                ledger = BoxLedger()
+                target, *_ = ledger.observe(world.observe(0))
+                ledger.grip(1, target, hand(100), np.eye(4))
+                world.pop("target")
+                ledger.observe(world.observe(2))
+                self.assertIs(ledger.confirm_lift(target).check, Check.YES)
+
+    def test_unrecognized_small_box_also_disappears(self):
+        world = World(target=detection(0), tall=detection(130, size=(80, 40, 80), z=40),
+                      tiny=detection(70, size=(40, 30, 25), z=12.5))
+        ledger = BoxLedger()
+        before = world.observe(0)
+        target, _ = ledger.observe(replace(before, detections=before.detections[:2]))
+        ledger.grip(1, target, hand(100), np.eye(4))
+        world.pop("target")
+        world.pop("tiny")
+        ledger.observe(world.observe(2))
+        self.assertIs(ledger.confirm_lift(target).check, Check.NO)
+
+    def test_one_pitch_keeps_same_kind_names(self):
+        world = World(front=detection(300), middle=detection(190), rear=detection(80))
+        ledger = BoxLedger()
+        front, middle, rear = ledger.observe(world.observe(0))
+        ledger.belt_move(1, 110, 5)
+        world.pop("front")
+        world.shift(110)
+        self.assertEqual(ledger.observe(world.observe(2)), (middle, rear))
+        self.assertTrue(all(ledger.box(name).certain for name in (front, middle, rear)))
+        self.assertIs(ledger.confirm_exit(front, rectangle(320, -25, 360, 25)).check, Check.YES)
+        self.assertIs(ledger.confirm_arrival(middle, [300, 0, 20]).check, Check.YES)
+
+    def test_scattered_missing_depth_does_not_hide_box(self):
+        camera = {"eye": [0, 0, 600], "R": np.diag([1, -1, -1]),
+                  "fx": 554, "fy": 554, "cx": 320, "cy": 240}
+        ledger = BoxLedger()
+        rng = np.random.default_rng(33)
+        for tick in (0, 1):
+            depth = 600 + rng.normal(0, 2.2, (480, 640))
+            depth[rng.random(depth.shape) < .018] = 0
+            ledger.observe(frame(tick, surface=depth_surface(depth, camera)))
+        self.assertIs(ledger.confirm_empty(rectangle(-200, -65, 200, 65)).check, Check.YES)
 
     def pick_scene(self):
         world = World(target=detection(0), neighbor=detection(110))
@@ -232,22 +310,23 @@ class World(dict):
         for obj in objects:
             x, y, z = obj.pose.center
             a, b, c = obj.pose.dims
-            patch = indices(x - a / 2, y - b / 2, x + a / 2, y + b / 2)
-            height[patch] = np.maximum(height[patch], z + c / 2)
+            patch = indices(*obj.pose.footprint().min(axis=0), *obj.pose.footprint().max(axis=0))
+            normal = obj.pose.rot[:, obj.pose.lying[2]]
+            normal = np.copysign(1, normal[2]) * normal
+            top = z + (c / 2 - normal[0] * (xs[patch[1]] - x)[None, :]
+                       - normal[1] * (ys[patch[0]] - y)[:, None]) / normal[2]
+            height[patch] = np.maximum(height[patch], top)
         if rng is not None:
             height += rng.normal(0, 1.2, size=height.shape)
+            height[rng.random(height.shape) < .018] = np.nan
         if arm is not None:
             height[indices(*arm)] = 130
         if hole is not None:
             x, y = hole
-            height[indices(x - 5, y - 5, x + 5, y + 5)] = np.nan
-
-        def surface(region):
-            (x0, y0), (x1, y1) = region.polygon.min(axis=0), region.polygon.max(axis=0)
-            patch = height[indices(x0, y0, x1, y1)]
-            if not patch.size or not np.isfinite(patch).all():
-                return None
-            return float(patch.min()), float(patch.max())
+            height[indices(x - 15, y - 15, x + 15, y + 15)] = np.nan
+        camera = {"eye": [0, 0, 50000], "R": np.diag([1, 1, -1]),
+                  "fx": 10000, "fy": 10000, "cx": 20.5, "cy": 20.5}
+        surface = depth_surface(camera["eye"][2] - height, camera)
 
         visible = []
         for obj in objects if not blank else ():
@@ -283,8 +362,13 @@ class RandomizedLedgerTest(unittest.TestCase):
             world = World({i: detection(x) for i, x in enumerate(xs)})
             target = count - 1
             x = xs[target]
-            stacked = bool(rng.integers(2))
-            if stacked:
+            geometry = rng.choice(("flat", "stack", "lean"))
+            if geometry == "lean":
+                a = np.deg2rad(28)
+                c, s = np.cos(a), np.sin(a)
+                world[0] = detection(xs[0], z=38, kind="lean",
+                                     rot=np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]]))
+            if geometry == "stack":
                 world[0] = detection(x, kind="wide", size=(110, 60, 40))
                 world[target] = detection(x, z=60)
             ledger = BoxLedger()
@@ -317,7 +401,7 @@ class RandomizedLedgerTest(unittest.TestCase):
             if place.check is not Check.YES:
                 continue
 
-            distance = float(rng.uniform(55, 75))
+            distance = (110.0 if rng.integers(2) else float(rng.uniform(55, 75)))
             delta = float(rng.uniform(-2, 2)) if fault != "short" else -30.0
             ledger.belt_move(7, distance, 32.0 if fault == "short" else 3.0)
             world.shift(distance + delta)
