@@ -41,7 +41,12 @@ ASTRA_BODY = (165, 40, 30)
 ASTRA_M6_Y = 17
 MAST_TOP_Z = 222
 MAST_HINGE_Z = 238
-MAST_SPACER_HEIGHTS = (20, 30, 40)
+MAST_FOOTPRINT = (50, 48)
+MAST_M4_X = (-18, 18)
+MAST_M4_Y = (-17, 17)
+MAST_FLANGE = 7
+MAST_PLATE_THICKNESS = 10
+MAST_PLATE_COUNTS = (2, 3, 4)
 TABLE_CAMERA_TILT = 57
 TABLE_CAMERA_TILTS = range(45, 66)
 TABLE_CAMERA_FOV = 76
@@ -108,15 +113,16 @@ FLIP_FAR_Z = BELT_Z + FLIP_LENGTH * tan(radians(FLIP_ANGLE))
 FLIP_ORIGIN = (ARM_AXES_X[1], -FRAME_WIDTH / 2 - FLIP_RUNOUT)
 
 
-def table_camera_position(spacer):
+def table_camera_position(stack_height):
     """중앙을 57°로 보는 기둥 Y와 렌즈 Y·Z의 명목 설치 위치."""
     rotation = radians(90 + TABLE_CAMERA_TILT)
     y, z = (a - b for a, b in zip(TABLE_LENS_LOCAL, TRAY_HINGE))
     dy, dz = y * cos(rotation) - z * sin(rotation), y * sin(rotation) + z * cos(rotation)
-    lens_z = MAST_HINGE_Z + spacer + dz
+    lens_z = MAST_HINGE_Z + stack_height + dz
     lens_y = TABLE_CENTER_Y + (lens_z - TABLE_Z) / tan(radians(TABLE_CAMERA_TILT))
     return lens_y - dy, lens_y, lens_z
-LIPS = (-2, 0, 2)
+
+
 FINGER_GAUGE = tuple((74 + i * 2) / 10 for i in range(11))
 CLEARANCE = {"M3": 3.4, "M4": 4.5, "M5": 5.5, "M6": 6.6}
 # 실제 장비와 조립되는 방향은 별도로 표시한다. 숫자는 출력 시 X축 회전각이다.
@@ -124,9 +130,11 @@ FLAT, SIDE, INVERTED, BACK = "바닥면", "옆면", "뒤집어윗면", "뒷면"
 PRINT_ANGLES = {FLAT: 0, SIDE: 90, INVERTED: 180, BACK: -90}
 OMITTED = {
     "02": "푸셔 4종 제외. 손가락을 세우면 미는 판이 바닥을 향하고 집는 쪽으로 약 8 mm 돌출. 흰색 팔의 두 손가락을 벌려 포크처럼 밀기.",
+    "04": "28° 패드 6개는 보류 중인 03번 단축 손가락 전용이므로 제외. 공식 손가락용 20° 패드 4개를 발주.",
     "05a": "높이 비교용 선택품. 125 mm 기준 적용",
     "06": "실측에서 기존 32 mm 손목 카메라와 거치대 장착 확인. 장착 인터페이스 확인 전 예비품 생략",
     "07–09": "실측표와 출력 요청 목록에 배정된 부품 없음",
+    "16": "탈착 립 3종은 강재 턱과 1.5 mm, 벨트 안쪽으로 4.5 mm 겹쳐 제외. 높이는 M4 나사발과 심으로 조정. 두 번째 경사받침은 설치 위치가 미정이므로 제외.",
     "19": "날개 돌출 4~5 mm에 비해 클램프 M4 축이 입구에서 8.5 mm 안쪽이라 물리지 않음. 18번은 옆벽에 테이프로 부착.",
 }
 
@@ -146,6 +154,7 @@ class Part:
     notes: str = ""
     value: float = 0.0
     supports: bool = False
+    layer_height: float = 0.2
 
     @property
     def stem(self):
@@ -163,8 +172,6 @@ PARTS = (
     Part("01", "bearing_gauge", "베어링_공차게이지", (92, 32, 7), material="PLA"),
     Part("01", "motor_gauge", "D컷_공차게이지", (38, 15, 9), material="PLA"),
     Part("01", "hole_gauge", "볼트_홀게이지", (48, 14, 4), material="PLA"),
-    Part("04", "pad", "짧은손가락_패드28도", (13, 18, 8), qty=6,
-         material="TPU 95A", fill=100, small=True, value=28),
     Part("04", "pad", "공식손가락_패드20도", (13, 18, 8), qty=4,
          material="TPU 95A", fill=100, small=True, value=20),
     Part("05", "arm1", "흰색팔_받침", (185, 204, 125), fill=55,
@@ -179,8 +186,11 @@ PARTS = (
          notes="70×70×3 mm 아크릴 별도. 좌우 Z15~30, Y±9 USB 관통 홈. OV5640은 폼테이프와 케이블타이로 고정해 렌즈 Z30 조절."),
     Part("12", "astra", "AstraS_직각어댑터", (176, 66, 50), supports=True,
          notes="M6×12 이하 볼트 사용, 나사 깊이 7.2 mm 주의. 클립 내폭 168 mm. 밴드 2개와 기둥 별도."),
-    Part("12a", "mast", "턴테이블카메라_기둥", (50, 48, MAST_HINGE_Z + 9), supports=True,
-         notes="M4 힌지 1개. 바닥에 20·30·40 mm 금속 스페이서 중 한 높이, M4 4곳으로 체결."),
+    Part("12a", "mast", "턴테이블카메라_기둥", (*MAST_FOOTPRINT, MAST_HINGE_Z + 9), supports=True,
+         notes="출력물 높이 247 mm. Z 조형 높이 250 mm 이상인 장비 사용. 세워 출력할 수 없으면 눕혀 출력하고 알려 주세요. "
+               "M4 힌지 1개, 밑면 높이판 2~4장을 M4 4곳으로 체결(기본 3장)."),
+    Part("12a", "mast_plate", "턴테이블카메라_높이판", (*MAST_FOOTPRINT, MAST_PLATE_THICKNESS),
+         qty=4, fill=100, notes="M4 관통 홀 4개(36×34 mm). 2/3/4장으로 20/30/40 mm를 맞춤."),
     Part("12a", "camera_tray", "턴테이블카메라_힌지받침", (68, 43, 14), supports=True,
          notes="OV5640을 폼테이프·케이블타이로 고정. 수평에서 아래로 57° 조정."),
     *(Part("13", "platter", f"턴테이블_상판_{color}", (120, 120, 20), orientation=INVERTED,
@@ -212,11 +222,8 @@ PARTS = (
          notes="회전판 아랫면에 M3 두 개로 고정. −Y 면에서 가로 M3 볼트로 감지편 고정."),
     Part("15", "flag", "홈센서_감지편", (20, 4, FLAG_HEIGHT + FLAG_TOP_EXTEND), material="PLA", orientation=INVERTED,
          small=True, notes="M3 가로 볼트와 와셔로 높이 ±1 mm 조절. 5 mm 홈 가운데로 지나가게 조절."),
-    Part("16", "flip", "뒤집기_경사받침", (190, 125, FLIP_FAR_Z), qty=2, supports=True,
+    Part("16", "flip", "뒤집기_경사받침", (190, 125, FLIP_FAR_Z), supports=True,
          notes="25 mm 평탄부를 벨트 쪽에 설치. 하류 크래들 쪽 릴리프를 맞춤. M4 나사발 또는 심으로 높이 조절."),
-    *(Part("16", "lip", f"뒤집기_탈착립{rise:+d}", (176, 12, 12 + max(0, rise)), value=rise,
-           orientation=BACK, notes="상대 높이 −2/0/+2 mm 중 하나 선택. M3 관통 볼트 두 개 사용.")
-      for rise in LIPS),
     Part("17", "tray", "격리_트레이", (108, 68, 20), qty=3, material="PLA",
          notes="내부 100×60 mm. 3가지 색을 각각 한 개씩."),
     Part("18", "guide", "벨트_가장자리가이드", (GUIDE_LENGTH, GUIDE_THICKNESS, GUIDE_HEIGHT),
@@ -229,6 +236,6 @@ PARTS = (
                  "받침 위 심으로 벨트 윗면을 75 mm에 맞춤. M4 고정홀 2개.")
       for side, depth, lift in zip(("높은쪽", "낮은쪽"), CRADLE_DEPTH, CRADLE_LIFT)),
     *(Part("20", "shim", f"벨트_심{height:.1f}", (100, 23, height), qty=2,
-           value=height, notes="각 끝단에서 조합해 사용. 0.5 mm를 0.2 mm 첫층으로 고정하지 말고 총 두께 보정.")
+           value=height, layer_height=0.25, notes="각 끝단에서 조합해 사용. 파일의 총 두께 유지.")
       for height in SHIMS),
 )

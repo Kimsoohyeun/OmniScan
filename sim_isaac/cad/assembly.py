@@ -356,12 +356,13 @@ def _check_cradles(clearance, height, minimum):
             specs.CRADLE_INNER_WIDTH / 2 - edge - specs.FRAME_FLANGE_REACH, 1)
 
 
-def layout_parts(upstream_lift, *, arm1=None, flip=None, spacer=30):
+def layout_parts(upstream_lift, *, arm1=None, flip=None, plate_count=3):
     """설치품을 책상 원점에 놓는다. 교체품과 게이지는 설치품에 포함하지 않는다."""
     half = specs.FRAME_LENGTH / 2
     arm1 = arms.arm(True).shape if arm1 is None else arm1
     flip = conveyor.flip(0).shape if flip is None else flip
-    mast_y, _, _ = specs.table_camera_position(spacer)
+    stack_height = plate_count * specs.MAST_PLATE_THICKNESS
+    mast_y, _, _ = specs.table_camera_position(stack_height)
     table_y = specs.TABLE_CENTER_Y
     guide, tape, rail, flange, _ = guide_mount_components()
 
@@ -381,7 +382,7 @@ def layout_parts(upstream_lift, *, arm1=None, flip=None, spacer=30):
         "홈 센서 감지편": turntable.flag(0).shape.translate(
             (0, table_y + specs.FLAG_MOUNT_Y - specs.FLAG_MOUNT_DEPTH / 2,
              specs.TABLE_BOTTOM - specs.FLAG_HEIGHT)),
-        "카메라 기둥": cameras.mast(0).shape.translate((0, mast_y, spacer)),
+        "카메라 기둥": cameras.mast(0).shape.translate((0, mast_y, stack_height)),
         "보조 카메라 브래킷": cameras.assist(0).shape.translate((-125, -330, 335)),
         "Astra S 어댑터": cameras.astra(0).shape.translate((0, 60, 650)),
     }
@@ -400,10 +401,12 @@ def layout_parts(upstream_lift, *, arm1=None, flip=None, spacer=30):
         parts[name] = shape.translate((0, table_y, z))
     for name, shape in (("카메라 힌지 받침", cameras.camera_tray(0).shape),
                         ("OV5640", box(*specs.OV5640, y=specs.TRAY_BOARD_Y, z=3))):
-        parts[name] = cameras.on_table_hinge(shape, specs.TABLE_CAMERA_TILT).translate((0, mast_y, spacer))
-    for x, y in product((-18, 18), (-17, 17)):
-        parts[f"기둥 스페이서 {x},{y}"] = cylinder(10, spacer, x, mast_y + y)
-    parts["카메라 하향 배선"] = cylinder(8, specs.MAST_HINGE_Z - 4, y=mast_y + 17, z=spacer + 7)
+        parts[name] = cameras.on_table_hinge(shape, specs.TABLE_CAMERA_TILT).translate((0, mast_y, stack_height))
+    plate = cameras.mast_plate(0).shape
+    for index in range(plate_count):
+        parts[f"기둥 높이판 {index + 1}"] = plate.translate((0, mast_y, index * specs.MAST_PLATE_THICKNESS))
+    parts["카메라 하향 배선"] = cylinder(8, specs.MAST_HINGE_Z - 4, y=mast_y + 17,
+                                       z=stack_height + specs.MAST_FLANGE)
 
     for name, xy in zip(("신상품", "파손", "바코드"), specs.TRAY_CENTERS):
         parts[f"{name} 트레이"] = conveyor.tray(0).shape.translate((*xy, 0))
@@ -437,20 +440,17 @@ _LAYOUT_CONTACTS = {
 
 
 def verify_layout(*, arm1=None, flip=None):
-    """모든 설치품 쌍과 선택 립, 크래들 양방향과 팔 받침·뒤집기 받침 위치 오차."""
+    """크래들 양방향과 높이판 2/3/4장의 모든 설치품 쌍 및 받침 위치 오차."""
     results = []
 
-    def check(label, first, second, parts, *, required=True):
+    def check(label, first, second, parts):
         volume = _overlap_volume(parts[first], parts[second])
-        result = {"check": f"{label} {first} × {second}",
-                  "intersection_mm3": volume, "passed": volume < 0.02}
-        if not required:
-            result["required"] = False
-        results.append(result)
+        results.append({"check": f"{label} {first} × {second}",
+                        "intersection_mm3": volume, "passed": volume < 0.02})
 
-    for upstream in specs.CRADLE_LIFT:
-        parts = layout_parts(upstream, arm1=arm1, flip=flip)
-        label = f"배치 상류 {upstream} mm"
+    for upstream, count in product(specs.CRADLE_LIFT, specs.MAST_PLATE_COUNTS):
+        parts = layout_parts(upstream, arm1=arm1, flip=flip, plate_count=count)
+        label = f"배치 상류 {upstream} mm 높이판 {count}장"
         for first, second in combinations(parts, 2):
             if frozenset((first, second)) not in _LAYOUT_CONTACTS:
                 check(label, first, second, parts)
@@ -459,22 +459,6 @@ def verify_layout(*, arm1=None, flip=None):
                 shifted = {**parts, name: parts[name].translate((dx, dy, 0))}
                 for other in ("상류 크래들", "하류 크래들"):
                     check(f"{label} ({dx:+}, {dy:+} mm)", name, other, shifted)
-        if upstream == specs.CRADLE_LIFT[0]:
-            for spacer in specs.MAST_SPACER_HEIGHTS:
-                if spacer == 30:
-                    continue
-                raised = layout_parts(upstream, spacer=spacer)
-                moved = {name for name in raised if name.startswith(("기둥", "카메라", "OV5640"))}
-                for first, second in combinations(raised, 2):
-                    if first in moved or second in moved:
-                        check(f"{label} 스페이서 {spacer} mm", first, second, raised)
-        for rise in specs.LIPS:
-            name = f"선택 립 {rise:+} mm"
-            shape = conveyor.lip(rise).shape.translate((0, -31, 63)).rotate(Axis.Z, 180)
-            with_lip = {**parts, name: shape.translate((*specs.FLIP_ORIGIN, 0))}
-            for other in parts:
-                # 선택 립의 기존 형상은 검증 수치와 함께 발주표에 설치 보류 사유를 남긴다.
-                check(label, name, other, with_lip, required=False)
     return results
 
 

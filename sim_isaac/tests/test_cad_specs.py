@@ -57,8 +57,8 @@ class CadSpecsTests(unittest.TestCase):
 
     def test_table_camera_focus_and_sampling(self):
         self.assertLessEqual(next(part for part in specs.PARTS if part.key == "mast").bounds[2], 250)
-        for spacer in specs.MAST_SPACER_HEIGHTS:
-            _, lens_y, lens_z = specs.table_camera_position(spacer)
+        for count in specs.MAST_PLATE_COUNTS:
+            _, lens_y, lens_z = specs.table_camera_position(count * specs.MAST_PLATE_THICKNESS)
             back, height = lens_y - 170, lens_z - 95
             self.assertAlmostEqual(height / back, tan(radians(57)))
             nearest_corner = hypot(back - hypot(40, 20), height - 40)
@@ -79,7 +79,7 @@ class CadSpecsTests(unittest.TestCase):
 
     def test_order_metadata_and_zip(self):
         files = [name for part in specs.PARTS for name in part.files]
-        self.assertEqual((len(specs.PARTS), sum(part.qty for part in specs.PARTS)), (44, 73))
+        self.assertEqual((len(specs.PARTS), sum(part.qty for part in specs.PARTS)), (41, 67))
         self.assertFalse({"02", "19"} & {part.number for part in specs.PARTS})
         self.assertEqual(len(files), len(set(files)))
         for part in specs.PARTS:
@@ -89,7 +89,17 @@ class CadSpecsTests(unittest.TestCase):
                 self.assertTrue(name.startswith(f"{part.number}_"))
                 self.assertIn(f"_{part.qty}ea_{part.orientation}.", name)
         table = order_table(specs.PARTS, "세트 발주 보류")
-        self.assertIn("발주 44종, 총 73개 (STL 44개, STEP 44개).", table)
+        self.assertIn("발주 41종, 총 67개 (STL 41개, STEP 41개).", table)
+        self.assertIn("STL은 출력 방향으로 놓여 있다. 회전하지 않고 그대로 출력한다.", table)
+        self.assertIn("04번 28° 패드 6개", table)
+        self.assertIn("16번 탈착 립 3종", table)
+        self.assertNotIn("짧은손가락_패드28도", table)
+        self.assertNotIn("뒤집기_탈착립", table)
+        plate = next(part for part in specs.PARTS if part.key == "mast_plate")
+        self.assertEqual((plate.bounds, plate.qty, plate.material, plate.fill), ((50, 48, 10), 4, "PETG", 100))
+        for row, part in zip(table.splitlines()[8:8 + len(specs.PARTS)], specs.PARTS, strict=True):
+            self.assertIn("| 0.25 mm |" if part.key == "shim" else "| 0.2 mm |", row)
+            self.assertEqual("브림 권장" in row, part.small)
         self.assertIn("02번 푸셔 4종 제외", table)
         self.assertIn("19번 날개 돌출 4~5 mm", table)
         self.assertIn("M6×12 이하 볼트 사용, 나사 깊이 7.2 mm 주의", table)
@@ -142,11 +152,10 @@ class CadGeometryTests(unittest.TestCase):
             "17 mm 크래들과 측면 나사 머리", "40 mm 크래들과 측면 나사 머리",
             "낮은 쪽 크래들과 아래 날개",
         }.issubset(names))
-        self.assertEqual([check for check in checks if not check["passed"] and check.get("required", True)], [])
-        blocked_lips = {check["check"] for check in checks if not check["passed"] and not check.get("required", True)}
+        self.assertEqual([check for check in checks if not check["passed"]], [])
         for upstream in specs.CRADLE_LIFT:
-            for rise in specs.LIPS:
-                self.assertIn(f"배치 상류 {upstream} mm 선택 립 {rise:+} mm × 벨트", blocked_lips)
+            for count in specs.MAST_PLATE_COUNTS:
+                self.assertIn(f"배치 상류 {upstream} mm 높이판 {count}장 벨트 × 기둥 높이판 {count}", names)
 
     def test_guide_ramps_tape_recess_and_chamfer(self):
         from sim_isaac.cad.conveyor import guide
@@ -173,9 +182,13 @@ class CadGeometryTests(unittest.TestCase):
                     self.assertFalse(stand.is_inside((x, 48.01, z)))
 
     def test_round_trip_all_parametric_parts(self):
+        import numpy as np
+        from build123d import export_stl
+
         from sim_isaac.cad.generate import export
         from sim_isaac.cad.models import build
-        from sim_isaac.cad.verify_parts import audit
+        from sim_isaac.cad.verify_parts import (STL_ANGULAR_TOLERANCE, STL_LINEAR_TOLERANCE,
+                                               audit, bed_contact, load_stl, print_transform)
 
         with TemporaryDirectory() as directory:
             for part in specs.PARTS:
@@ -184,9 +197,19 @@ class CadGeometryTests(unittest.TestCase):
                     stl, step = export(part, model, Path(directory))
                     result = audit(part, stl, step, model)
                     self.assertTrue(result["passed"], result["failures"])
-                    if part.key == "lip":
-                        self.assertFalse(part.supports)
-                        self.assertLess(result["overhang_45_area_fraction"], 0.05)
+                    original_path = Path(directory) / "installed.stl"
+                    export_stl(model.shape, original_path, tolerance=STL_LINEAR_TOLERANCE,
+                               angular_tolerance=STL_ANGULAR_TOLERANCE)
+                    original = load_stl(original_path)
+                    transform = print_transform(original.bounds, part)
+                    self.assertAlmostEqual(np.linalg.det(transform[:3, :3]), 1)
+                    reference = original.copy().apply_transform(transform)
+                    self.assertAlmostEqual(result["print_min_z_mm"], 0, places=5)
+                    self.assertAlmostEqual(result["bed_contact_mm2"], bed_contact(reference)[1], delta=0.05)
+                    self.assertAlmostEqual(result["volume_mm3"] / original.volume, 1, delta=1e-5)
+                    printed = load_stl(stl)
+                    self.assertLess(reference.kdtree.query(printed.vertices)[0].max(), 1e-4)
+                    self.assertLess(printed.kdtree.query(reference.vertices)[0].max(), 1e-4)
 
 
 if __name__ == "__main__":
