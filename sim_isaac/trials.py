@@ -680,7 +680,7 @@ def report(seeds: list[int], perception: str = "gt", density: str | None = None,
     damage_scores = {"normal": [], "damaged": []}
     hidden = {"처음 DB": [0, 0], "끝난 뒤 DB": [0, 0]}
     minutes = []
-    work = {k: 0 for k in ("rolls", "roll_fails", "unrollable", "end_reads", "wrist_shots", "inspect_boxes", "inspect_shots", "table_jobs", "reinducted")}
+    work = {k: 0 for k in ("rolls", "roll_fails", "unrollable", "end_reads", "wrist_shots", "inspect_boxes", "inspect_shots", "table_jobs", "reinducted", "tray_emptied")}
     inspect_s = 0.0
     sim_minutes = []
     sim_seconds = []
@@ -1033,7 +1033,8 @@ def report(seeds: list[int], perception: str = "gt", density: str | None = None,
                     if work["inspect_boxes"] else "")
         lines += [f"- Arm 2 동작: 굴리기 {work['rolls']}번 (실패 {work['roll_fails']}번), 굴릴 수 없어 건너뜀 {work['unrollable']}번, "
                   f"끝면에서 바로 읽음 {work['end_reads']}번, 손목 카메라 촬영 {work['wrist_shots']}번{ins_text}, 턴테이블 {work['table_jobs']}번, "
-                  f"다시 올림 {work['reinducted']}번", ""]
+                  f"다시 올림 {work['reinducted']}번",
+                  f"- 격리 트레이 비움 {work['tray_emptied']}번 (사람 개입 집계에서 제외)", ""]
         lines += ["## 박스 유형별", "", "| 유형 | 기대한 곳으로 감 |", "|---|---|"]
         lines += [f"| {k} | {pct(*v)} |" for k, v in sorted(by_kind.items())]
         lines += ["", "## 박스 크기별", "", "| 크기 | 기대한 곳으로 감 |", "|---|---|"]

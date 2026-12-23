@@ -402,10 +402,11 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.done: set[str] = set()  # 판정이 끝나 벨트 끝으로 나갈 박스
         self.buffered: list[tuple[str, str]] = []  # 다시 올리려고 신상품 트레이에 잠시 둔 박스 (이름, 까닭)
         self.finished: set[str] = set()  # 벨트를 떠났거나 격리된 박스
+        self.tray_box: dict[str, str] = {}  # 격리 트레이 -> 거기 격리해 둔 박스
         self.pick_fails: dict[str, tuple[int, np.ndarray]] = {}  # 박스 -> (이 자리에서 집기 실패한 횟수, 그때 위치)
         self.step = 0
         self.stats |= {"line_picks": 0, "belt_moves": 0, "scanned": 0, "rolls": 0, "roll_fails": 0, "wrist_shots": 0, "misplaced": 0, "straightened": 0,
-                       "end_reads": 0, "unrollable": 0, "replaced": 0, "handed_off": 0}
+                       "end_reads": 0, "unrollable": 0, "replaced": 0, "handed_off": 0, "tray_emptied": 0, "tray_emptied_boxes": []}
         self._inspect_dirty = False
         self._inspect_blocked = False
         if "inspect" in cfg["cameras"]:
@@ -1557,6 +1558,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                 for victim in self._inspect_removal_candidates():
                     # 이미 판정이 끝난 상자라 결과(outcome)와 더미에서 치운 수(human_removed)는 바꾸지 않는다
                     self.cell.put_away(victim.id)
+                    self.tray_box = {tray: name for tray, name in self.tray_box.items() if name != victim.id}
                     self.cell.wait(0.3)  # 기대어 있던 박스가 가라앉게
                     self.stats["inspect_cleared_boxes"] = [*self.stats.get("inspect_cleared_boxes", []), victim.id]
                     log("사람 개입", f"사람이 검사 카메라 앞의 격리 상자 {victim.id}을 치움", box=victim.id, reason="inspect_blocked")
@@ -2057,6 +2059,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         slot = None if self.pile_left() else self.free_slot(self.belt_boxes(), name, max_x=REINDUCT_MAX_X, off_belt=self.cell.box(name))
         if slot is None and not self.buffered:
             tray = next(t for t in self.cfg["isolation"]["trays"] if t["name"] == flow.TRAYS["new_product"])
+            self._empty_tray(tray["name"])
             with self.aside("arm2"):
                 self.move_box("arm1", name, tray["xy"])
             self.buffered.append((name, why))
@@ -2111,8 +2114,21 @@ class LineFlow(Stage1Planning, flow.Flow):
         log("재투입", f"Arm 1이 {name}({why})을 벨트 x {slot:.0f}에 다시 올림: 목표에서 {off:.1f}mm. "
                     f"줄을 따라 스캔 지점으로 다시 간다", box=name, slot=slot)
 
+    def _empty_tray(self, tray: str) -> None:
+        """트레이에 먼저 격리한 박스가 있으면 사람이 비운 것으로 처리한다. 공정 뒤의 일이라 사람 개입 집계에 넣지 않는다.
+        다시 올리려고 잠시 둔 박스(buffered)는 tray_box에 적지 않으므로 치우지 않는다."""
+        name = self.tray_box.pop(tray, None)
+        if name is None:
+            return
+        self.cell.put_away(name)
+        self.cell.wait(0.3)
+        self.stats["tray_emptied"] += 1
+        self.stats["tray_emptied_boxes"].append(name)
+        log("격리", f"사람이 {tray} 트레이의 {name}을 비움", box=name, tray=tray, reason="tray_empty")
+
     def isolate(self, name: str, kind: str) -> None:
         tray = next(t for t in self.cfg["isolation"]["trays"] if t["name"] == flow.TRAYS[kind])
+        self._empty_tray(tray["name"])
         arm_name = TRAY_ARM[tray["name"]]
         arm = self.cell.arms[arm_name]
         with self.aside("arm2" if arm_name == "arm1" else "arm1"):
@@ -2124,7 +2140,9 @@ class LineFlow(Stage1Planning, flow.Flow):
             if arm_name == "arm2":
                 self._inspect_dirty = True
             self.place(arm, name, box_in_grip, tray["xy"], 0.0, self.z0)
-        self.finished.add(name)
+        if name not in self.finished:  # 놓다가 떨어뜨린 박스는 이미 치워졌다
+            self.finished.add(name)
+            self.tray_box[tray["name"]] = name
         log("격리", f"{'Arm 1' if arm_name == 'arm1' else 'Arm 2'}가 {name}을 {tray['name']} 트레이로 옮김", box=name, tray=tray["name"])
 
     def stage3(self, name: str, verdict: dict, slot_feature: np.ndarray, flats: list | None = None) -> None:
@@ -3059,6 +3077,7 @@ class LineFlow(Stage1Planning, flow.Flow):
 
     def _place_held_to_tray(self, name: str, box_in_grip: np.ndarray, kind: str, verdict: dict) -> None:
         tray = next(t for t in self.cfg["isolation"]["trays"] if t["name"] == flow.TRAYS[kind])
+        self._empty_tray(tray["name"])
         arm = self.cell.arms["arm2"]
         with self.aside("arm1"):
             self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
@@ -3067,7 +3086,9 @@ class LineFlow(Stage1Planning, flow.Flow):
                 return
             self._inspect_dirty = True
             self.place(arm, name, box_in_grip, tray["xy"], 0.0, self.z0)
-        self.finished.add(name)
+        if name not in self.finished:  # 놓다가 떨어뜨린 박스는 이미 치워졌다
+            self.finished.add(name)
+            self.tray_box[tray["name"]] = name
         self.stats["one_grip_to_tray"] += 1
         log("격리", f"Arm 2가 한 번 집기로 {name}을 {tray['name']} 트레이로 바로 옮김", box=name, tray=tray["name"])
         self.outcome(name, verdict["result"], f"다시 올린 뒤에도 예외. {tray['name']} 트레이로 바로 격리")
