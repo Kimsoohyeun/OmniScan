@@ -1,0 +1,35 @@
+# OmniScan 벨트·턴테이블 실물 시리얼 설정 예시
+#
+# 이 파일을 motion.yaml 등으로 복사한 뒤 실물에서 확인·측정한 값을 채워 쓰세요.
+# 실측 전 값은 모두 비워(null 또는 {}) 두었습니다.
+#
+# [중요] 포트 경로는 /dev/ttyACM0, /dev/ttyUSB0 대신 반드시 /dev/serial/by-id/... 를 쓰세요.
+# 로봇팔 두 대(SO-101)도 USB 시리얼을 쓰기 때문에 꽂는 순서에 따라 번호가 바뀌면
+# 엉뚱한 장비에 명령을 보낼 수 있어 위험합니다.
+# 찾는 법: ls -l /dev/serial/by-id/
+port: null  # 예: /dev/serial/by-id/usb-Arduino__www.arduino.cc__0043_XXXXXXXX-if00
+
+baudrate: 115200
+connect_timeout_s: 3.0     # 아두이노 UNO/Nano는 시리얼 열 때 재부팅(약 1.5~2초)됨
+command_timeout_s: 0.5
+heartbeat_interval_s: 0.25  # 펌웨어 워치독(기본 1초)보다 충분히 짧게 유지
+
+belt:
+  # 실물 벨트 고무면 길이는 실측 455 mm입니다.
+  # 참고: 시뮬레이션(workcell_line.yaml) 기준 속도는 70 mm/s이지만,
+  #       실측값이 아니므로 아래 보정표에는 미리 채워 넣지 않습니다.
+  # 보정 명령(sim_isaac 폴더에서 실행):
+  #   python -m real.motion --config real/motion.yaml calibrate-belt --dir forward --cmd 50
+  # 이동 추정식: 거리(mm) = speed_mm_s * 구동시간(초) + offset_mm
+  # (가속 구간 손실이 정지 밀림보다 크면 offset_mm은 음수가 정상입니다)
+  default_command: null      # 기본 벨트 명령값 (1~100%, 실측 후 설정)
+  forward: {}                # 예: {50: {speed_mm_s: 72.4, offset_mm: -2.1}}
+  reverse: {}                # 예: {50: {speed_mm_s: 71.0, offset_mm: -1.8}}
+
+turntable:
+  # null이면 아두이노 펌웨어(VER 응답)가 보고한 steps_rev 값을 그대로 사용합니다.
+  # 명시하면 펌웨어 설정과 다를 때 연결을 거절해 실수를 막습니다.
+  steps_per_rev: null
+  home_timeout_s: 30.0
+  turn_timeout_s: 20.0
+  poll_interval_s: 0.03

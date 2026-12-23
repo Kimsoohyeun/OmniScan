@@ -7,7 +7,10 @@ from __future__ import annotations
 
 import argparse
 import math
+import sys
 from unittest.mock import patch
+
+from isaac_cell import LineCell, RigidPrim
 
 import numpy as np
 
@@ -19,6 +22,9 @@ from cell_logic import Push
 from config import load_config
 from so101 import _jaw_table
 from stage1_plan import FORK_HEIGHT, PUSH_GAP
+
+if __name__ == "__main__":
+    line.configure_cli(sys.argv[1:])
 
 
 def distance(vector) -> float:
@@ -90,7 +96,7 @@ def run_case(cell, label, layout, planner):
             name: box.center for name, box in before.items()})
         return
     tcp, expected, planned, execute = plan
-    link = line.flow.RigidPrim(link_path(cell.cell.scene.stage, "arm1", "gripper_link"))
+    link = RigidPrim(link_path(cell.cell.scene.stage, "arm1", "gripper_link"))
     trace = []
     tick = cell.cell.tick
     arm_line = arm.line
@@ -187,4 +193,4 @@ if __name__ == "__main__":
         exit_code = 1
         raise
     finally:
-        line.flow.ws.simulation_app.close(exit_code=exit_code)
+        LineCell.close(exit_code=exit_code)

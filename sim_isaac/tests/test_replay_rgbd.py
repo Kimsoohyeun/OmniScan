@@ -40,6 +40,14 @@ class ReplayTest(unittest.TestCase):
             self.depth[mask] = 560
         self.file = self.root / "step_01.npz"
 
+    def test_plan_timeout_is_visible_in_the_replayed_decision(self):
+        self.cfg.setdefault("stage1", {})["plan_time_limit_s"] = 0
+        planner = Replay(self.cfg, Reachable())
+        result = planner.step(self.depth, self.masks)
+        self.assertEqual(len(result["tracks"]), 2)
+        self.assertEqual(result["decision"], {"action": "stuck", "plan_timed_out": True})
+        self.assertFalse(planner._stage1_picks)
+
     def test_advance_only_with_a_lined_front_and_exit_clearance(self):
         from cell_logic import Box
         cfg = build_config("basic", "pair")

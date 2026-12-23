@@ -24,6 +24,7 @@ arm1:
 
 stage1:
   belt_split: true  # 10분 실물 시험을 통과하지 못하면 끈다.
+  plan_time_limit_s: null  # 벽시계 기준 계획 제한(초). 제한에 닿으면 검증을 마친 후보만 사용한다.
   end_grasp_max_mm: 50
   end_grasp_clear_mm: 20
   finger_span_mm: 24

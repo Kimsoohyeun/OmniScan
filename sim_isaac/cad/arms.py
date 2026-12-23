@@ -1,11 +1,12 @@
 """비교 게이지, 팔 받침과 작은 손목 부품."""
 
-from build123d import Axis
-from math import atan2, degrees
+from math import cos, radians, sin
 
-from .geometry import Hole, Model, box, cylinder, double_d, prism, slot
-from .specs import (ARM1_MOVED_M5, ARM1_NOTCH, ARM_TOWER_INBOARD, ARM_Z, TABLE_Z,
-                    BEARING_RING_IDS, CLEARANCE, FINGER_GAUGE, MOTOR_FLATS)
+from build123d import Axis, Plane
+
+from . import specs
+from .geometry import Model, box, cylinder, double_d, prism, slot
+from .specs import BEARING_RING_IDS, CLEARANCE, FINGER_GAUGE, MOTOR_FLATS
 
 
 def finger_gauge(_):
@@ -54,72 +55,109 @@ def pad(angle):
     return model
 
 
+def ear_slot(angles, diameter, z, height):
+    """귀 홀 반지름 범위에서 원형 공구가 지나가는 원호 장공 포락체."""
+    inner, outer = specs.ARM1_HOLE_RADII
+    first, last = angles
+    radial = slot(diameter, outer - inner + diameter, (inner + outer) / 2, 0, z, height)
+    # 원호 구간의 내·외측은 동심원이고 끝 두 곳은 반지름 방향 캡슐이다.
+    a, b = radians(first), radians(last)
+    wedge = prism([(0, 0, z), (120 * cos(a), 120 * sin(a), z),
+                   (120 * cos(b), 120 * sin(b), z)], height, (0, 0, 1))
+    sector = (cylinder(2 * outer + diameter, height, z=z)
+              - cylinder(2 * inner - diameter, height, z=z)) & wedge
+    return radial.rotate(Axis.Z, first) + sector + radial.rotate(Axis.Z, last)
+
+
+def ear_slot_angles():
+    travel = specs.ARM1_ARC_TRAVEL
+    return tuple((angle - travel, angle + travel) for angle in specs.ARM1_ARC_CENTERS)
+
+
+def _rect(x_min, x_max, y_min, y_max, z, height):
+    return box(x_max - x_min, y_max - y_min, height,
+               (x_min + x_max) / 2, (y_min + y_max) / 2, z)
+
+
+def _white_tower(height):
+    def wall(x_min, x_max, y_min, y_max):
+        return _rect(x_min, x_max, y_min, y_max, 0, height)
+
+    # 바깥 벽은 M5 공구 쪽을 국소적으로 물린다.
+    # 상류 모서리는 바닥 플랜지 릴리프를 따른다.
+    tower = (wall(-83.5, -79.5, -82, -57) + wall(-86.5, -79.5, -61, -57)
+             + wall(-86.5, -82.5, -61, 86)
+             + wall(-85.5, 38, 82.5, 86.5) + wall(34, 58, 79.5, 83.5)
+             + wall(-83.5, -63, -82, -78) + wall(-63, -59, -86.5, -78)
+             + wall(-63, 38, -86.5, -82.5) + wall(34, 58, -83.5, -79.5))
+    tower += wall(53, 58, -28.5, 28.5)
+    # 내측 벽을 소켓이 지나는 두 구간에서 안으로 물린다.
+    # 길이 방향으로 남기는 상판 아래 브리지 구간은 44.5 mm다.
+    for sign in (-1, 1):
+        relief = (wall(24.5, 28.5, 24.5, 77) + wall(24.5, 58, 24.5, 28.5)
+                  + wall(24.5, 58, 73, 77) + wall(53, 58, 73, 83.5))
+        tower += relief if sign > 0 else relief.mirror(Plane.XZ)
+    for x in (-65, -44, -22, 22):
+        front = -82 if x < -63 else -86.5
+        tower += wall(x - 1.5, x + 1.5, front, 86.5)
+    # 소켓 통로에 끊긴 두 리브가 혼자 서지 않게 바깥벽과 묶는다.
+    for y in (-14, 14):
+        tower += wall(-83, -22, y - 1.5, y + 1.5)
+    return tower
+
+
+def _black_tower(height):
+    front = specs.ARM2_TOP_FRONT
+    tower = (_rect(-58, 64, front, 48, 0, height)
+             - _rect(-54, 60, front + 4, 43, -0.1, height + 0.2))
+    for x in (-12, 19):
+        tower += _rect(x - 1.5, x + 1.5, front, 48, 0, height)
+    return tower
+
+
 def arm(white):
-    width, depth = (158, 158) if white else (128, 122)
     flange_w, flange_d = (204, 204) if white else (176, 172)
-    mid_height = ARM_Z - 24.4
-    shell = (box(width, depth, mid_height, z=14.5)
-             - box(width - 10, depth - 10, mid_height + 0.2, z=14.4))
-    # 두 대각선이 X자 하중 경로를 만든다. 가로·세로 리브로 상판의
-    # 브리지 구획도 40 mm 이하로 나눈다.
-    diagonal_length = (width * width + depth * depth) ** 0.5
-    for angle in (-1, 1):
-        rib = box(diagonal_length, 4, mid_height, z=14.5)
-        rib = rib.rotate(Axis.Z, angle * degrees(atan2(depth - 5, width - 5)))
-        shell += rib & box(width, depth, mid_height, z=14.5)
-    for x in (-48, -16, 16, 48):
-        shell += box(4, depth, mid_height, x=x, z=14.5)
-    for y in (-48, -16, 16, 48):
-        shell += box(width, 4, mid_height, y=y, z=14.5)
+    inward = 1 if white else -1
+    limit = specs.ARM_TOWER_INBOARD
+    trim = box(100, flange_d + 1, 15.2, x=inward * (limit + 50), z=-0.1)
+    # 바닥판 안쪽 구멍은 기둥 안쪽에만 둔다.
+    well = (_rect(-74, 74, -74, 74, -0.1, 15.2) if white
+            else _rect(-59, 59, specs.ARM2_TOP_FRONT + 4, 43, -0.1, 15.2))
+    flange = box(flange_w, flange_d, 15) - well
+    flange = (flange - trim) + box(5, 158 if white else 122, 15, x=inward * (limit - 2.5))
     if white:
-        top = box(166, 166, 10, z=115)
+        edge_x, edge_y = specs.ARM1_NOTCH
+        flange -= box(100, 100, 15.2, x=edge_x - 50, y=edge_y - 50, z=-0.1)
+        tower = _white_tower(specs.ARM_TOP_BOTTOM)
+        top = _rect(-86.5, specs.ARM1_TOP_INBOARD, -86.5, 86.5,
+                    specs.ARM_TOP_BOTTOM, specs.ARM_TOP_THICKNESS)
     else:
-        top = box(138, 121, 10, y=-12.5, z=115)
-        # 케이스 앞면은 열고 뒤·좌·우만 막는다.
+        front = specs.ARM2_TOP_FRONT
+        tower = _black_tower(specs.ARM_TOP_BOTTOM)
+        top = _rect(-69, 69, front, 48, specs.ARM_TOP_BOTTOM, specs.ARM_TOP_THICKNESS)
         top += box(3, 87, 4.2, -57.5, 0, 124.8) + box(3, 87, 4.2, 57.5, 0, 124.8)
         top += box(118, 3, 4.2, y=45.3, z=124.8)
-        # 전면 벽을 물려 상판 아래 클램프 물림 폭을 확보한다.
-        shell -= box(129, 12, 21, y=-58, z=94)
-        shell += box(128, 5, 22, y=-49.5, z=93)
-    shell = shell & box(width, depth, mid_height, z=14.5)
-    # 턴테이블 쪽만 좁혀 책상부터 회전판 윗면까지 접촉을 없앤다.
-    inward = 1 if white else -1
-    limit = ARM_TOWER_INBOARD
-    trim = box(100, flange_d + 1, ARM_Z, x=inward * (limit + 50), z=-0.1)
-    inner_wall = box(5, depth, mid_height, x=inward * (limit - 2.5), z=14.5)
-    shell = (shell - trim) + inner_wall
-    if not white:
-        shell &= box(width, 109, mid_height, y=-6.5, z=14.5)
-        back = box(width, 5, mid_height, y=45.5, z=14.5)
-        shell += back - trim
-    # 내측 상판 돌출부는 회전 높이 위에서 측면 리브로 지지한다.
-    inner_edge = 82 if white else 68
-    for y in (-32, 32):
-        shell += prism([(inward * (limit - 1), y-2, TABLE_Z + 1),
-                        (inward * inner_edge, y-2, 115.2),
-                        (inward * (limit - 1), y-2, 115.2)], 4, (0, 1, 0))
-    well_depth = depth - 10 if white else 99
-    well_y = 0 if white else -6.5
-    flange = box(flange_w, flange_d, 15) - box(width - 10, well_depth, 15.2, y=well_y, z=-0.1)
-    flange = (flange - trim) + box(5, depth, 15, x=inward * (limit - 2.5))
+    model = Model(flange + tower + top)
     if white:
-        edge_x, edge_y = ARM1_NOTCH
-        flange -= box(100, 100, 15.2, x=edge_x - 50, y=edge_y - 50, z=-0.1)
-    model = Model(flange + shell + top)
+        for angles in ear_slot_angles():
+            model.shape -= ear_slot(angles, CLEARANCE["M4"], specs.ARM_TOP_BOTTOM - 0.05,
+                                    specs.ARM_TOP_THICKNESS + 0.1)
+            model.shape -= ear_slot(angles, specs.ARM_SOCKET_D + 0.2, -0.05,
+                                    specs.ARM_TOP_BOTTOM + 0.05)
+        model.wall("외벽", (-86.5, 0, 70), (-82.5, 0, 70), minimum=4)
+        model.wall("리브", (-23.5, 0, 70), (-20.5, 0, 70), minimum=3)
+    else:
+        for x, y in specs.ARM2_MOUNT_HOLES:
+            model.bore(specs.ARM2_MOUNT_HOLE_D, (x, y, specs.ARM_TOP_BOTTOM), "z", specs.ARM_TOP_THICKNESS)
+            model.shape -= cylinder(specs.ARM_SOCKET_D + 0.2, specs.ARM_TOP_BOTTOM + 0.05, x, y, -0.05)
+        model.wall("뒷벽", (0, 43, 70), (0, 48, 70), minimum=4)
+        model.wall("리브", (-13.5, 0, 70), (-10.5, 0, 70), minimum=3)
     for x in (-inward * (flange_w / 2 - 10), inward * (limit - 10)):
         for y in (-flange_d / 2 + 10, flange_d / 2 - 10):
-            hole_x, hole_y = ARM1_MOVED_M5 if white and x < 0 and y < 0 else (x, y)
+            hole_x, hole_y = specs.ARM1_MOVED_M5 if white and x < 0 and y < 0 else (x, y)
             model.bore("M5", (hole_x, hole_y, 0), "z", 15)
-    if white:
-        for index in range(4):
-            angle = index * 90
-            model.shape -= slot(4.5, 8.5, 65, 0, 114.2, 11).rotate(Axis.Z, angle)
-            model.shape -= box(25, 22, 18, 69, 0, 97.1).rotate(Axis.Z, angle)
-            centers = ((65, 0), (0, 65), (-65, 0), (0, -65))
-            x, y = centers[index]
-            model.holes.append(Hole(4.5, (x, y, 115), (x, y, 125), "xy"[index % 2]))
     model.wall("플랜지", (0, -flange_d / 2 + 4, 0), (0, -flange_d / 2 + 4, 15))
-    model.wall("상판", (8, 0, 115), (8, 0, 125))
+    model.wall("상판", (8, 0, specs.ARM_TOP_BOTTOM), (8, 0, specs.ARM_Z))
     return model
 
 

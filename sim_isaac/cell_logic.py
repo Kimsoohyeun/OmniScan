@@ -196,9 +196,15 @@ def grasps(box: Box, boxes: list[Box], tray: Tray, depth: float, tip_to_grip: fl
     잡는 점은 윗면에서 grip_depth만큼 내려간 손끝보다 tip_to_grip(so101.GRIP_DEPTH) 위다.
     clear: 박스 면에서 (고정 손가락 쪽, 움직이는 손가락 쪽)으로 비어 있어야 하는 폭 (mm). None이면 FIXED_CLEAR, MOVING_CLEAR.
     guide: 벨트 옆 가이드의 (|y|, 윗면 높이 z). 손끝이 이 높이보다 낮으면 손가락 자리가 |y|를 넘지 못한다."""
-    fixed_clear, moving_clear = clear or (FIXED_CLEAR, MOVING_CLEAR)
     if box.tilt > max_tilt or covered(box, boxes):
         return []
+    low, candidates = _grasp_candidates(box, tray, depth, tip_to_grip, clear, end_max, end_clear, finger_span, guide)
+    return [g for g, fingers in candidates if not any(_blocked(p, low, boxes, box.id, tray) for p in fingers)]
+
+
+def _grasp_candidates(box, tray, depth, tip_to_grip, clear, end_max, end_clear, finger_span, guide):
+    """다른 박스와 무관한 집기 자세와 두 손가락 자리."""
+    fixed_clear, moving_clear = clear or (FIXED_CLEAR, MOVING_CLEAR)
     along, across = box.axes()
     length, width, _ = box.dims
     low = box.top - grip_depth(box, depth)
@@ -217,13 +223,60 @@ def grasps(box: Box, boxes: list[Box], tray: Tray, depth: float, tip_to_grip: fl
         moving = mid + sign * across * (opening / 2 + moving_clear / 2)
         fingers = (rect(fixed, along, across, finger_span / 2, fixed_clear / 2),
                    rect(moving, along, across, finger_span / 2, moving_clear / 2))
-        if any(_blocked(poly, low, boxes, box.id, tray) for poly in fingers):
+        if low < tray.wall_top and any((np.abs(p) > tray.half - WALL_MARGIN).any() for p in fingers):
             continue
         if guide and low < guide[1] and any(np.abs(poly[:, 1]).max() > guide[0] for poly in fingers):
             continue
         yaw = math.atan2(sign * across[1], sign * across[0])
-        out.append(Grasp(box.id, np.array([*mid, low + tip_to_grip]), yaw, shift, end_width))
-    return out
+        out.append((Grasp(box.id, np.array([*mid, low + tip_to_grip]), yaw, shift, end_width), fingers))
+    return low, out
+
+
+class GraspGeometryCache:
+    """한 번의 밀기 탐색에서 자세가 같은 박스 쌍의 집기 방해를 재사용한다."""
+
+    def __init__(self, tray, tip_to_grip, clear, end_max, end_clear, finger_span, guide):
+        self.geometry = (tray, tip_to_grip, clear, end_max, end_clear, finger_span, guide)
+        self.candidates = {}
+        self.clear_masks = {}
+        self.poses = {}
+
+    def _pose(self, b):
+        # 가상 밀기로 만든 박스도 id와 좌표·자세가 정확히 같으면 결과를 공유한다.
+        key = (b.id, b.center.dtype, b.center.tobytes(), b.rot.dtype, b.rot.tobytes(), tuple(b.size))
+        pose = self.poses.get(key)
+        if pose is None:
+            self.poses[key] = pose = (len(self.poses), b.footprint(), b.bottom, b.top)
+        return pose
+
+    def grasps(self, b, boxes, depth):
+        if b.tilt > MAX_TILT:
+            return []
+        pose, footprint, _, top = self._pose(b)
+        key = (pose, depth)
+        if key not in self.candidates:
+            tray, tip_to_grip, *settings = self.geometry
+            self.candidates[key] = _grasp_candidates(b, tray, depth, tip_to_grip, *settings)
+        low, candidates = self.candidates[key]
+        full = available = (1 << len(candidates)) - 1
+        for other in boxes:
+            if not available:
+                break
+            if other.id == b.id:
+                continue
+            neighbor, fp, bottom, neighbor_top = self._pose(other)
+            pair = (key, neighbor)
+            if pair not in self.clear_masks:
+                mask = full
+                if bottom > top - 8 and _sep_axis_overlap(footprint, fp, -2):
+                    mask = 0
+                elif neighbor_top > low + 1:
+                    for i, (_, fingers) in enumerate(candidates):
+                        if any(_sep_axis_overlap(p, fp) for p in fingers):
+                            mask &= ~(1 << i)
+                self.clear_masks[pair] = mask
+            available &= self.clear_masks[pair]
+        return [g for i, (g, _) in enumerate(candidates) if available & (1 << i)]
 
 
 def moved(box: Box, offset: np.ndarray) -> Box:
@@ -233,7 +286,7 @@ def moved(box: Box, offset: np.ndarray) -> Box:
 def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade: tuple[float, float],
            push_height: float, bounds=None, graspable=None, distances=PUSH_DISTANCES, lookahead: int = 0,
            first: bool = False, keep_zero: bool = False, *, fork_thickness: float = 0.0,
-           allowances: dict[frozenset, float] | None = None) -> list[Push]:
+           allowances: dict[frozenset, float] | None = None, expired=None, on_candidate=None) -> list[Push]:
     """집을 수 있는 박스를 늘리는 밀기 후보. 좋은 것부터. blade는 푸셔 (폭, 두께).
     bounds: 민 뒤 박스가 있어야 할 (x 최소, x 최대, y 최소, y 최대). None이면 트레이 안 (가운데 기준 ±half).
     graspable(box, boxes): 집을 수 있는가. 없으면 grasps가 있는가로 본다 (손가락 바깥에 푸셔 판이 있는 팔은 그 자리도 봐야 한다).
@@ -242,7 +295,8 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
     밀기를 돌려준다 (gain은 다음 밀기 gain의 절반, 1 미만). 밀고 나서 다시 보고 계획하므로 첫 밀기만 돌려준다.
     first: 집기가 늘어나는 밀기를 하나 찾으면 바로 돌려준다 (lookahead 안쪽에서 '있는가'만 볼 때).
     keep_zero: 집기가 늘지 않는 밀기(gain 0)도 돌려준다. 학습한 점수 모델이 후보 전체에 순위를 매길 때 쓴다.
-    allowances: 맞닿은 박스 쌍의 겹침 허용값 (push_allowances). 몇 수 앞을 볼 때 처음 배치의 값을 그대로 넘겨 수마다 커지지 않게 한다."""
+    allowances: 맞닿은 박스 쌍의 겹침 허용값 (push_allowances). 몇 수 앞을 볼 때 처음 배치의 값을 그대로 넘겨 수마다 커지지 않게 한다.
+    expired, on_candidate: 시간이 제한되면 지금까지의 후보를 돌려주고, 후보를 찾을 때마다 호출 쪽에서 미리 검증할 수 있게 알린다."""
     if allowances is None:
         allowances = push_allowances(boxes, tray.floor)
     plate_width, blade_t = blade
@@ -250,6 +304,15 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
         graspable = lambda b, layout: bool(grasps(b, layout, tray, depth, tip_to_grip))  # noqa: E731
     before = sum(graspable(b, boxes) for b in boxes)
     out = []
+
+    def add(candidate):
+        out.append(candidate)
+        if on_candidate is not None:
+            on_candidate(candidate)
+
+    def ordered():
+        return sorted(out, key=lambda p: (p.height > push_height, -p.gain, p.distance))
+
     prep = {}  # gain 0인 밀기: (박스, 방향, 거리) -> (Push, 민 뒤 배치). 푸셔를 옆으로 옮긴 후보(slide)는 민 뒤 배치가 같아 하나만 둔다
     for box in boxes:
         if box.tilt > MAX_TILT or covered(box, boxes) or box.bottom > tray.floor + 5:
@@ -283,6 +346,8 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
                 for slide in slides:
                     behind = face - d * (PUSH_GAP + blade_t / 2) + side * slide
                     for dist in distances:
+                        if expired is not None and expired():
+                            return ordered()
                         after = moved(box, d * dist)
                         # 처음부터 맞닿아 있던 이웃을 따라 미끄러지는 것은 허용하고, 새로 파고드는 것만 막는다
                         fp = after.footprint()
@@ -298,21 +363,23 @@ def pushes(boxes: list[Box], tray: Tray, depth: float, tip_to_grip: float, blade
                         gain = sum(graspable(b, layout) for b in layout) - before
                         if gain > 0:
                             for h in clear_heights:
-                                out.append(Push(box.id, behind + d * blade_t / 2, d, dist, gain, h, fork_gap))
+                                add(Push(box.id, behind + d * blade_t / 2, d, dist, gain, h, fork_gap))
                             if first:
                                 return out
                         elif keep_zero and gain == 0:
-                            out.append(Push(box.id, behind + d * blade_t / 2, d, dist, 0, clear_heights[0], fork_gap))
+                            add(Push(box.id, behind + d * blade_t / 2, d, dist, 0, clear_heights[0], fork_gap))
                         elif lookahead > 0 and gain == 0:
                             prep.setdefault((box.id, sign, axis is along, dist),
                                             (Push(box.id, behind + d * blade_t / 2, d, dist, 0, clear_heights[0], fork_gap), layout))
     if not out and lookahead > 0:
         for step, layout in prep.values():
+            if expired is not None and expired():
+                break
             nxt = pushes(layout, tray, depth, tip_to_grip, blade, push_height, bounds, graspable, distances, lookahead - 1, first=True, fork_thickness=fork_thickness,
-                         allowances=allowances)
+                         allowances=allowances, expired=expired)
             if nxt:
-                out.append(replace(step, gain=nxt[0].gain / 2))
-    return sorted(out, key=lambda p: (p.height > push_height, -p.gain, p.distance))
+                add(replace(step, gain=nxt[0].gain / 2))
+    return ordered()
 
 
 @dataclass

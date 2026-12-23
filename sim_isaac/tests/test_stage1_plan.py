@@ -14,12 +14,85 @@ from belt_split import split_options
 from cell_logic import PUSH_GAP, Box, Grasp, Push, Tray, _overlap_depth, moved, push_allowances, pushes
 from config import load_config
 from hand_clear import overlap
-from push_learn import PlanSim
+from push_learn import PlanSim, boxes_of, todo_of
 from replay_rgbd import Replay
 from so101 import (FIXED_FINGER_X, JAW_CLOSED, JAW_ORIGIN_RPY, JAW_ORIGIN_XYZ, So101, finger_spec, hand_parts,
                    load_joints, model_dir, rpy_matrix)
 from stage1_plan import FORK_HEIGHT, Stage1Planning, stall_action
 from test_reference_photos import load_flow_line
+from trials import make_pile
+
+
+class PlanBudgetTest(unittest.TestCase):
+    def setUp(self):
+        cfg = load_config("workcell_stage2_fast.yaml")
+        real = load_config("workcell_real_setup.yaml")
+        cfg["stage1"] = dict(real["stage1"])
+        cfg["arm1"] = dict(real["arm1"], park_pan=90)
+        cfg["belt"] = dict(real["belt"], length=450, width=150, downhill_deg=2.7)
+        self.plan = PlanSim(cfg, lookahead=1)
+
+    def boxes(self, seed, density):
+        return boxes_of(self.plan.cfg, make_pile(seed, self.plan.cfg, density))
+
+    def decide(self, boxes):
+        return next(self.plan.basic_choices(boxes, todo_of(self.plan, boxes)))[0]
+
+    def test_original_choices_and_cache_scope(self):
+        """기준 코드에서 기록한 집기·밀기·막힘을 같은 계획기로 교차 재생한다."""
+        pick = {"action": "pick", "track": "pile1", "slot": 105.0, "point": [58.1, -5.4, 82.3],
+                "finger_yaw": -0.942478, "shift": 0.0}
+        push = {"action": "push", "track": "pile0", "distance": 10.0, "start": [-64.25, 24.1],
+                "direction": [0.9993908270190958, -0.03489949670250097], "fork_gap": 24.0, "turned": False}
+        middle = self.boxes(8, "mid")
+        crowded = self.boxes(4, "high")
+        for b in crowded:
+            b.center[0] += 105
+        self.assertEqual(self.decide(self.boxes(0, "low")), pick)
+        self.assertEqual(self.decide(middle), push)
+        self.assertEqual(self.decide(crowded), {"action": "stuck"})
+        for b in middle:
+            b.center[0] += 125
+        self.assertEqual(self.decide(middle)["action"], "pick")
+        for b in middle:
+            b.center[0] -= 125
+        self.assertEqual(self.decide(middle), push)
+
+    def test_expiration_without_a_candidate_is_reported(self):
+        boxes = self.boxes(0, "low")
+        self.plan.cfg["stage1"]["plan_time_limit_s"] = 0
+        with patch.object(self.plan, "plan_log") as log, patch.object(self.plan, "arm1_grasps") as grasps:
+            self.assertEqual(self.decide(boxes), {"action": "stuck", "plan_timed_out": True})
+        log.assert_called_once()
+        self.assertTrue(log.call_args.kwargs["plan_timed_out"])
+        grasps.assert_not_called()
+        self.plan.cfg["stage1"]["plan_time_limit_s"] = None
+        self.assertEqual(self.decide(boxes)["action"], "pick")
+
+    def test_expiration_returns_only_a_verified_push(self):
+        boxes = self.boxes(0, "low")
+        safe = Push(boxes[0].id, np.array([-70., 0.]), np.array([1., 0.]), 20.0, 0.5, 76.0, 24.0)
+        unchecked = replace(safe, distance=10.0)
+        now = 0.0
+
+        def geometry(*_, on_candidate, **kwargs):
+            nonlocal now
+            on_candidate(safe)
+            now = 2.0
+            on_candidate(unchecked)
+            return [unchecked, safe]
+
+        self.plan.cfg["stage1"]["plan_time_limit_s"] = 1
+        with patch("stage1_plan.time.monotonic", side_effect=lambda: now), \
+                patch("stage1_plan.pushes", side_effect=geometry), \
+                patch.object(self.plan, "arm1_grasps", return_value=[]), \
+                patch.object(self.plan, "fork_push", return_value=safe) as verify:
+            decision, payload = next(self.plan.basic_choices(boxes, boxes))
+        verify.assert_called_once_with(safe, boxes)
+        self.assertIs(payload, safe)
+        self.assertEqual(decision, {"action": "push", "track": safe.box_id, "distance": 20.0,
+                                    "start": [-70., 0.], "direction": [1., 0.], "fork_gap": 24.0,
+                                    "turned": False, "plan_timed_out": True})
 
 
 class BeltGuardTest(unittest.TestCase):

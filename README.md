@@ -121,7 +121,7 @@ git config fetch.prune true
 
 ## 만든 사람
 
-피지컬 AI Vision Edge 전문가 부트캠프 4인 팀 프로젝트로 시작했습니다. 2026-12-21부터는 [Kimsoohyeun](https://github.com/Kimsoohyeun)이 혼자 이어 갑니다.
+피지컬 AI Vision Edge 전문가 부트캠프에서 2인 팀으로 시작했고, 2026-12-21부터 현재까지 [Kimsoohyeun](https://github.com/Kimsoohyeun)이 단독으로 진행합니다.
 
 - [jangjunseo05](https://github.com/jangjunseo05): 레포 개설과 계획 문서 초안(#1~#5), MuJoCo 시뮬레이션(`sim/`, #6~#11, #23), 깃 규칙과 자동 테스트(#12~#14, #17), Isaac Sim 움직이는 벨트 라인(#25, #27, #30~#34, #40, #41)
 - [Kimsoohyeun](https://github.com/Kimsoohyeun): 계획 수정(#16, #19), Isaac Sim 일렬 배치 셀·RGB-D 인지·KPI 실험(#15, #18, #20~#22, #26, #28, #29, #35~#39), 실물 준비·자동 라벨과 재학습·부품 설계(#43 이후)
