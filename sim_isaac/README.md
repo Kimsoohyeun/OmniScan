@@ -59,6 +59,30 @@ python sim_isaac/flow_line.py --perception model --no-movie   # Arm 1이 분할 
 | `--no-push` | 밀지 않고 바로 집기 (비교 실험용) |
 | `--baseline` | 팔 없이 벨트로 흘려보내며 읽기 (비교 실험용) |
 
+**모의 셀** (Isaac 없이 흐름만 확인)
+
+물리 엔진 대신 정해진 규칙으로 상자를 옮기고, 카메라 영상은 numpy와 OpenCV로 그립니다. 흐름 코드는 그대로 씁니다. `SO101_DIR`(팔 모델)과 torch가 필요합니다.
+
+```bash
+python sim_isaac/mock_cell.py --config workcell_stage2_fast.yaml --out sim_isaac/out/mock_run --no-movie --human-remove
+```
+
+`flow_line.py`의 옵션을 그대로 받고, `log.jsonl`과 `summary.json`에 더해 명령 기록 `commands.json`(팔, 그리퍼, 벨트, 턴테이블, 촬영)을 남깁니다. 같은 입력이면 명령 기록도 같으므로 흐름을 고치기 전과 후를 비교할 수 있습니다.
+
+설정에 `mock_faults`를 넣으면 정한 상자의 정한 번째 동작에서 실패를 일으킵니다. 일어나지 않은 실패는 끝날 때 기록에 남습니다.
+
+```yaml
+mock_faults:
+- {kind: 함께 들림, name: pile0, occurrence: 1, other: pile1}   # pile0을 처음 집을 때 pile1도 같이 든다
+- {kind: 빈 영상, name: wrist, occurrence: 10}                  # 손목 카메라의 열 번째 촬영이 까맣다
+```
+
+종류는 `놓침`(집지 못함), `운반 중 놓침`, `함께 들림`, `다른 상자를 집음`, `놓은 자리 어긋남`(y로 22mm), `벨트가 덜 감`(속도 12%), `굴림 실패`, `빈 영상`입니다.
+
+- 확인할 수 있는 것: 흐름이 끝까지 도는지, 판단과 명령의 순서, 실패를 알아채고 처리하는지, 어느 카메라에 무엇이 보이는지.
+- 확인할 수 없는 것: 집기·굴리기 성공률, 미끄러짐, 충돌, 걸리는 시간, 바코드 인식률. 모의 셀의 결과를 Isaac이나 실물의 성능으로 쓰지 않습니다.
+- 단순하게 둔 것: 팔은 명령한 각도에 그대로 가고 아무것에도 막히지 않습니다. 상자는 손안에서 밀리지 않고, 놓으면 가까운 면으로 바로 눕습니다. 밀린 상자가 이웃 상자를 다시 밀지 않고, 속 물건의 쏠림이 없습니다. 영상에는 그림자, 잡음, 번짐이 없습니다.
+
 **여러 더미 반복**
 
 ```bash
@@ -117,6 +141,7 @@ python sim_isaac/trials.py selftest-density     # 더미 생성 자체 시험
 | 박스 찾기 | `perception.py`, `perception_data.py`, `seg_train.py`, `lift_rgbd.py` (측면 RGB-D로 이중 들림 확인) |
 | 신상품 학습 | `vision/` — `primary_labels.py` (자동 라벨), `head_train.py` (재학습), `unknown.py` (미등록 거르기), `deploy.py` (교체), `jetson_trt.py` (Jetson 변환, 실기기 미확인) |
 | 팔 | `so101.py` (역기구학), `arms.py` (Isaac에서 움직이기), `so101_io.py` (실물 연결, 위치 읽기만) |
+| 셀 연결 | `cell_port.py` (흐름이 셀에 바라는 약속), `arm_motion.py` (팔 목표 만들기), `isaac_cell.py` (Isaac), `mock_cell.py`·`mock_render.py` (모의 셀) |
 | 장면과 박스 | `workcell_scene.py`, `box_model.py`, `incline.py` (벨트 경사) |
 | 반복 실험 | `trials.py`, `trial_batch.py`, `sensitivity.py` |
 | 실물 전환 | `sim2real.py`, `replay_rgbd.py`, `calibration.py`, `real_box_dielines.py`, `cad/` |
