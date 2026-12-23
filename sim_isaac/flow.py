@@ -46,6 +46,7 @@ from config import HERE, KNOWN, OUT as OUT_ROOT, known_products, load_config
 from place_path import CLEAR_ABOVE, arc_points, high_place_candidates, release_offset
 from scan_geometry import flatten_top
 from so101 import FIXED_GAP, GRIP_DEPTH, OPEN_GAP, collision_boxes, end_open_gap, finger_spec, grip_offset, jaw_angle, pusher_tcp, rot_z
+from surface_check import is_unusable_image
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--boxes", type=int, default=99, help="이 개수만큼 집으면 멈춘다")
@@ -618,6 +619,18 @@ class Flow:
             height=low, moved=float(np.linalg.norm((after - before)[:2])))
 
     # -- Stage 2 --
+    def _shoot_usable(self, cam: str, **kwargs) -> tuple[dict, bool]:
+        """영상을 찍어 쓸 수 없는 사진(거의 한 가지 값)이면 한 번만 다시 찍는다. 반환: (촬영 결과, 쓸 수 있는가)."""
+        shot = self.cell.shoot(cam, **kwargs)
+        if not is_unusable_image(shot.get("rgb")):
+            return shot, True
+        log("촬영", f"{cam} 카메라 영상이 비어 있어 한 번 다시 찍는다", camera=cam, reason="unusable_photo")
+        shot = self.cell.shoot(cam, **kwargs)
+        if not is_unusable_image(shot.get("rgb")):
+            return shot, True
+        log("촬영", f"{cam} 카메라 재촬영도 비어 있어 보지 못함으로 남긴다", camera=cam, reason="unusable_photo")
+        return shot, False
+
     def on_inspect_flat(self, name: str, face: str, flat: np.ndarray) -> None:
         """검사 카메라로 면을 편 뒤 호출된다. 일렬 배치에서는 파손 검사용 기록에 넣는다."""
 
@@ -685,7 +698,13 @@ class Flow:
                 shown.append({"face": face, "result": "떨어뜨림"})
                 break
             try:
-                rgb = self.cell.shoot("inspect", subframes=24)["rgb"]
+                shot, usable = self._shoot_usable("inspect", subframes=24)
+                if not usable:
+                    shown.append({"face": face, "result": "보지 못함", "reason": "unusable_photo"})
+                    log("검사 카메라", f"{name} {face}면 영상이 비어 있어 보지 못함", box=name, face=face, reason="unusable_photo")
+                    arm.move(rolled, 0.4)
+                    continue
+                rgb = shot["rgb"]
                 b = self.cell.box(name)  # 손 안에서 밀렸을 수 있어 면을 펼 때는 정답 자세를 쓴다 (인지는 정답값이라는 가정)
                 t_box = np.block([[b.rot, b.center[:, None]], [np.zeros((1, 3)), np.ones((1, 1))]])
                 c, n, u, size_uv = face_frame(face, size)
@@ -726,9 +745,12 @@ class Flow:
                 (np.zeros(2), 150, self.carry_height(0, name) - self.grip_h)]
 
     # -- Core --
-    def scan(self, name: str) -> tuple[str | None, np.ndarray]:
+    def scan(self, name: str) -> tuple[str | None, np.ndarray | None]:
         """스캔 카메라로 슬롯의 박스를 찍어 바코드를 읽고 외관 특징을 낸다. 박스 영역은 빈 슬롯과의 깊이 차이로 정한다."""
-        shot = self.cell.shoot("scan", depth=True, subframes=24)
+        shot, usable = self._shoot_usable("scan", depth=True, subframes=24)
+        if not usable:
+            log("스캔 카메라", f"{name} 스캔 영상이 비어 있어 보지 못함", box=name, reason="unusable_photo")
+            return None, None
         rgb = shot["rgb"]
         flat = slot_crop(rgb, self.cfg)
         code = decode([flat])
@@ -809,9 +831,19 @@ class Flow:
         for k in range(12):
             if k:
                 self.rotate_turntable(30)
-            shot = self.cell.shoot(self.table_cam, depth=True, segment=True)
+            shot, usable = self._shoot_usable(self.table_cam, depth=True, segment=True)
             bg = self.backgrounds[k]
             rgb = shot["rgb"]
+            if not usable:
+                mask = np.zeros(rgb.shape[:2], dtype=bool)
+                by_color = mask
+                ids, labels = shot["seg"]
+                truth = np.isin(ids, [i for i, v in labels.items() if f"/Boxes/{name}/" in v])
+                img = save(f"stage3/{name}/view{k:02d}.png", rgb)
+                cv2.imwrite(str(OUT / f"stage3/{name}/view{k:02d}_mask.png"), mask.astype(np.uint8) * 255)
+                views.append({"angle": 30 * k, "image": img, "bbox": None, "iou": 0.0,
+                              "iou_color": 0.0, "code": None, "rgb": rgb, "mask": mask, "unusable": True})
+                continue
             with np.errstate(invalid="ignore"):  # 둘 다 무한대(배경 없음)인 곳은 nan이 되고 False로 친다
                 closer = (bg["depth"] - shot["depth"]) > 0.003  # 배경보다 3mm 이상 가까운 곳
             # 턴테이블 위 공간만 본다. 트레이나 격리 트레이처럼 배경을 찍은 뒤 바뀐 곳을 물건으로 잡지 않게 한다
@@ -899,7 +931,8 @@ class Flow:
             for view in views:
                 if view["bbox"]:
                     self.gallery.add(self.features(view["rgb"], view["mask"]), new_id)
-            self.gallery.add(slot_feature, new_id)
+            if slot_feature is not None:
+                self.gallery.add(slot_feature, new_id)
             log("등록", f"{name}을 신상품 {new_id}(바코드 {verdict['code']})로 등록: 턴테이블 사진 {len(views)}장 + 스캔 슬롯 사진 1장. "
                        f"사람의 첫 등록 승인은 자동으로 승인한 것으로 처리", box=name, product=new_id)
             self.isolate(name, "new_product")
@@ -908,7 +941,7 @@ class Flow:
         else:
             codes = {v["code"] for v in views if v["code"]}
             known = [c for c in codes if c in self.db and self.db[c] == verdict.get("product")]
-            if verdict["result"] in ("barcode_damage", "hold") and known:
+            if verdict["result"] in ("barcode_damage", "hold") and verdict.get("reason") != "unusable_photo" and known:
                 # 집게가 가린 면에 바코드가 있어 못 읽었던 경우: 턴테이블에서 읽혔고 외관과도 맞으면 정상으로 돌린다
                 log("판정", f"{name}: 턴테이블에서 바코드 {known[0]}를 읽음. 외관과 같은 상품 {self.db[known[0]]}이라 "
                            f"{verdict['result']} → normal로 정정하고 벨트로 돌려보낸다", box=name, code=known[0])
@@ -1048,11 +1081,14 @@ class Flow:
                 return
             scan_code, feature = self.scan(name)
         code = code or scan_code
-        appearance = self.gallery.nearest(feature)
+        appearance = self.gallery.nearest(feature) if feature is not None else (None, None)
         verdict = judge(code, self.db, appearance, MATCH_THRESHOLD)
+        if any(s.get("reason") == "unusable_photo" for s in shown) and verdict["result"] in ("normal", "barcode_damage", "hold"):
+            verdict = {"result": "hold", "product": self.db.get(code), "reason": "unusable_photo"}
+        app_txt = f"{appearance[0]} ({appearance[1]:.3f})" if appearance[1] is not None else "판정 불가"
         log("판정", f"{name}(상품 {self.cell.meta[name]['product']}, 바코드 {self.cell.meta[name]['barcode']}): "
                    f"검사 카메라 {[s['face'] + ' ' + s['result'] for s in shown]}, 스캔 카메라 {scan_code or '못 읽음'}, "
-                   f"외관 {appearance[0]} ({appearance[1]:.3f}) → {verdict['result']}",
+                   f"외관 {app_txt} → {verdict['result']}",
             box=name, verdict=verdict, scan_code=scan_code, shown=shown, appearance=appearance)
         if verdict["result"] == "normal":
             self.discharge(name)
