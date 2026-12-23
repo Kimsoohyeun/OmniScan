@@ -731,8 +731,8 @@ class LineFlow(Stage1Planning, flow.Flow):
                 for n, parts in self.col_boxes.items() if n in links for _, c, sz, _ in parts]
 
     def wrist_mask_path(self) -> Path:
-        """손목 카메라 설정(자리·화각·해상도)과 손가락 각별 손가락 가림 마스크 파일 경로."""
-        return OUT_ROOT / "db_cache" / f"{wrist_mask_key(self.wrist, CLOSED)}.png"
+        """손목 카메라 설정(자리·화각·해상도)과 손가락 각·모양별 손가락 가림 마스크 파일 경로."""
+        return OUT_ROOT / "db_cache" / f"{wrist_mask_key(self.wrist, CLOSED, (self.finger_trim, self.finger_thickness))}.png"
 
     def hidden(self) -> np.ndarray:
         """손목 카메라 화면에서 손가락(닫은 상태)이 늘 가리는 자리.

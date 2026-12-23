@@ -40,8 +40,8 @@ class WristMaskResult:
     stats: dict  # 요약 통계
 
 
-def wrist_mask_key(wrist_cfg: dict, gripper_rad: float) -> str:
-    """손목 카메라 설정(자리·화각·해상도)과 손가락 각으로 마스크 파일 이름 키를 만든다."""
+def wrist_mask_key(wrist_cfg: dict, gripper_rad: float, fingers: Sequence[float | None]) -> str:
+    """손목 카메라 설정(자리·화각·해상도)과 손가락 각·모양(깎은 양, 두께 mm)으로 마스크 파일 이름 키를 만든다."""
     spec = {
         "v": WRIST_MASK_VERSION,
         "eye": [round(float(v), 3) for v in wrist_cfg["eye"]],
@@ -49,6 +49,7 @@ def wrist_mask_key(wrist_cfg: dict, gripper_rad: float) -> str:
         "up": [round(float(v), 3) for v in wrist_cfg["up"]],
         "hfov": round(float(wrist_cfg["hfov"]), 3),
         "resolution": [int(v) for v in wrist_cfg["resolution"]],
+        "fingers": [None if v is None else round(float(v), 3) for v in fingers],
         "gripper_deg": round(math.degrees(float(gripper_rad)), 2),
     }
     digest = hashlib.sha1(json.dumps(spec, sort_keys=True).encode("utf-8")).hexdigest()[:12]

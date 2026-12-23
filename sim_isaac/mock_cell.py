@@ -665,7 +665,7 @@ def main(argv=None):
 
         def wrist_mask_path(self):
             # 매 실행의 손목 마스크도 출력 폴더에 저장하고 Isaac 캐시와 분리한다.
-            return flow.OUT / f"{flow_line.wrist_mask_key(self.wrist, flow.CLOSED)}.png"
+            return flow.OUT / f"{flow_line.wrist_mask_key(self.wrist, flow.CLOSED, (self.finger_trim, self.finger_thickness))}.png"
 
     flow.log("실행 환경", MODE, cell=MODE)
     try:

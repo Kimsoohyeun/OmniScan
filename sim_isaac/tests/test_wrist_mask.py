@@ -91,7 +91,7 @@ class WristMaskKeyTests(unittest.TestCase):
             "hfov": 66,
             "resolution": [2592, 1944],
         }
-        k0 = wrist_mask_key(base, math.radians(-20))
+        k0 = wrist_mask_key(base, math.radians(-20), (0.0, None))
         self.assertIn("2592x1944", k0)
         self.assertIn("fov66", k0)
         self.assertIn("grip-20", k0)
@@ -103,8 +103,9 @@ class WristMaskKeyTests(unittest.TestCase):
             {**base, "resolution": [1280, 960]},
         ]
         for v in variants:
-            self.assertNotEqual(k0, wrist_mask_key(v, math.radians(-20)))
-        self.assertNotEqual(k0, wrist_mask_key(base, math.radians(-10)))
+            self.assertNotEqual(k0, wrist_mask_key(v, math.radians(-20), (0.0, None)))
+        self.assertNotEqual(k0, wrist_mask_key(base, math.radians(-10), (0.0, None)))
+        self.assertNotEqual(k0, wrist_mask_key(base, math.radians(-20), (0.0, 5.0)))
 
 
 class WristMaskEstimationTests(unittest.TestCase):
