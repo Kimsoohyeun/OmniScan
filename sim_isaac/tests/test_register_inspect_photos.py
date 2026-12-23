@@ -1,5 +1,6 @@
 """검사 카메라로 신상품을 등록하고 다시 판정하는 흐름을 Isaac 없이 시험한다."""
 
+import json
 import unittest
 from contextlib import nullcontext
 from pathlib import Path
@@ -7,6 +8,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
+import cv2
 import numpy as np
 
 from test_reference_photos import load_flow_line
@@ -32,7 +34,7 @@ class RegisterInspectPhotosTests(unittest.TestCase):
         line.cfg = {"cameras": {"inspect": {}}, "turntable": {"center_xy": (200, 0)}}
         line.stats = dict.fromkeys(
             ("scanned", "inspect_shots", "inspect_boxes", "inspect_s", "end_reads", "picks", "table_wait_s",
-             "register_inspect_boxes", "register_inspect_shots", "register_inspect_s"), 0,
+             "register_inspect_boxes", "register_inspect_shots", "register_inspect_s", "damage_checked", "damage_faces"), 0,
         )
         line.db, line.registered, line.registered_inspect, line.ref_flats = {}, {}, {}, {}
         line.tracked, line.reinducted, line.first_pass_reads, line.final_barcode_reads = {}, {}, {}, {}
@@ -52,6 +54,7 @@ class RegisterInspectPhotosTests(unittest.TestCase):
         line.stage3, line.dropped, line.outcome, line.reinduct = Mock(), Mock(), Mock(), Mock()
         line.check_hold = Mock(return_value=0)
         line.check_flats_damage = Mock(return_value=(0.0, [], None, False))
+        line.isolate, line._inspect_capture_s = Mock(), None
 
     def scan(self, name, *, inspection_code_face=None, fail_capture=False, drop=False):
         line = self.line
@@ -85,9 +88,9 @@ class RegisterInspectPhotosTests(unittest.TestCase):
         line.find_barcode, line.show_faces = find_barcode, show_faces
         line.judge_at_scan(name)
 
-    def finish_table(self, verdict, flats):
+    def finish_table(self, verdict, flats, *, readable=True):
         line = self.line
-        view = {"angle": 0, "code": self.code, "bbox": [0, 0, 2, 2], "iou": 0.98, "iou_depth": 0.99,
+        view = {"angle": 0, "code": self.code if readable else None, "bbox": [0, 0, 2, 2], "iou": 0.98, "iou_depth": 0.99,
                 "rgb": self.flat, "mask": np.ones(self.flat.shape[:2], bool)}
         job = SimpleNamespace(
             name="original", verdict=verdict, views=[view], movie=None, seconds=1, waited=0,
@@ -99,7 +102,55 @@ class RegisterInspectPhotosTests(unittest.TestCase):
             (Path(root) / "stage3" / job.name).mkdir(parents=True)
             with patch.object(self.module, "log") as log:
                 line.finish_table()
+                self.table_label = json.loads((Path(root) / "stage3" / job.name / "label.json").read_text(encoding="utf-8"))
         return log
+
+    def test_unreadable_known_product_checks_damage_outside_label(self):
+        from box_model import _draw_face
+
+        line = self.line
+        line.db[self.code] = 3
+        line.check_flats_damage = self.module.LineFlow.check_flats_damage.__get__(line)
+        ref, blank = (cv2.resize(np.asarray(_draw_face(3, 80, 40, with_bar)), (640, 320), interpolation=cv2.INTER_AREA)
+                      for with_bar in (True, False))
+        line.ref_flats[(3, "up", ref.shape[:2], True)] = [ref]
+        covered = ref.copy()
+        yy, xx = np.nonzero(np.any(ref != blank, axis=2))
+        covered[yy.min():yy.max() + 1, xx.min():xx.max() + 1] = (135, 140, 150)
+        damaged = covered.copy()
+        damaged[24:80, 24:130] = (24, 35, 41)
+        verdict = {"result": "barcode_damage", "product": 3}
+        for flat, expected in ((blank, "barcode_damage"), (covered, "barcode_damage"),
+                               (damaged[::-1, ::-1], "item_damage")):
+            with self.subTest(expected=expected), patch.object(self.module, "save"):
+                line.isolate.reset_mock()
+                self.finish_table(verdict, [("top", "up", flat, False)], readable=False)
+                line.isolate.assert_called_once_with("original", expected)
+                self.assertEqual(line.outcome.call_args.args[1], expected)
+                self.assertEqual(self.table_label["result"], expected)
+        self.assertEqual(line.stats["damage_faces"], 3)
+        self.assertEqual(verdict["result"], "barcode_damage")
+
+        line.ref_flats.clear()
+        line.isolate.reset_mock()
+        self.finish_table(verdict, [("top", "up", damaged, False)], readable=False)
+        line.isolate.assert_called_once_with("original", "barcode_damage")
+
+    def test_table_damage_check_respects_barcode_reads_and_hold(self):
+        line = self.line
+        line.db[self.code] = 3
+        verdict = {"result": "barcode_damage", "product": 3}
+        self.finish_table(verdict, [], readable=True)
+        line.check_flats_damage.assert_called_once_with("original", 3, [])
+        line.reinduct.assert_called_once()
+        line.isolate.assert_not_called()
+        for kind, reason in (("hold", None), ("hold", "inspect_blocked"), ("barcode_damage", "inspect_blocked")):
+            with self.subTest(kind=kind, reason=reason):
+                line.check_flats_damage.reset_mock()
+                line.isolate.reset_mock()
+                self.finish_table({"result": kind, "product": 3, "reason": reason}, [], readable=False)
+                line.check_flats_damage.assert_not_called()
+                line.isolate.assert_called_once_with("original", kind)
 
     def test_known_new_barcode_takes_every_unseen_face_and_moves_held(self):
         self.line.one_grip = True

@@ -77,9 +77,11 @@ def _lab(img: np.ndarray) -> np.ndarray:
     return lab
 
 
-def changed_mask(flat: np.ndarray, ref: np.ndarray, edge: int = EDGE_PX) -> np.ndarray:
+def changed_mask(flat: np.ndarray, ref: np.ndarray, edge: int = EDGE_PX, *,
+                 exclude: np.ndarray | None = None) -> np.ndarray:
     """ref와 비교해 바뀐 자리 (flat 크기의 bool). 두 영상은 같은 면을 같은 방향으로 편 것이어야 한다.
 
+    exclude를 받으면 바코드 밖의 밝기를 맞추고 그 자리만 비교한다.
     질의와 등록 사진이 모두 흑백일 때만 DIFF_LAB_MONO(18)를 쓰고, 둘 다 컬러이면 기존 DIFF_LAB(28)
     경로를 그대로 탄다. 한쪽만 흑백이면 카메라 설정 불일치나 캐시 혼입을 숨기지 않도록 ValueError를 낸다.
     """
@@ -93,31 +95,117 @@ def changed_mask(flat: np.ndarray, ref: np.ndarray, edge: int = EDGE_PX) -> np.n
         ref = _as_3ch_gray(ref)
     h, w = flat.shape[:2]
     ref = cv2.resize(ref, (w, h), interpolation=cv2.INTER_AREA) if ref.shape[:2] != (h, w) else ref
+    if exclude is not None:
+        if exclude.shape != (h, w):
+            exclude = cv2.resize(exclude.astype(np.uint8), (w, h), interpolation=cv2.INTER_NEAREST).astype(bool)
+        outside = ~exclude[edge:-edge, edge:-edge]
+        if not outside.any():
+            return np.zeros((h, w), dtype=bool)
+        ref = _match_exposure(flat, ref, exclude, edge)
     q, r = _lab(flat), _lab(ref)
+    if exclude is not None:
+        # 바코드 자리의 밝기 변화가 면의 나머지까지 번지지 않게 한다.
+        q[..., 0] -= q[edge:-edge, edge:-edge, 0][outside].mean()
+        r[..., 0] -= r[edge:-edge, edge:-edge, 0][outside].mean()
     pad = cv2.copyMakeBorder(r, SHIFT_PX, SHIFT_PX, SHIFT_PX, SHIFT_PX, cv2.BORDER_REPLICATE)
-    best = np.full((h, w), np.inf, np.float32)
-    for dy in range(2 * SHIFT_PX + 1):
-        for dx in range(2 * SHIFT_PX + 1):
-            best = np.minimum(best, np.linalg.norm(q - pad[dy:dy + h, dx:dx + w], axis=2))
-    mask = (best > diff_thr).astype(np.uint8)
+    if exclude is None:
+        best = np.full((h, w), np.inf, np.float32)
+        for dy in range(2 * SHIFT_PX + 1):
+            for dx in range(2 * SHIFT_PX + 1):
+                best = np.minimum(best, np.linalg.norm(q - pad[dy:dy + h, dx:dx + w], axis=2))
+        mask = (best > diff_thr).astype(np.uint8)
+    else:
+        # 이웃 한 곳이라도 비슷하면 그 점은 나머지 이동에서 다시 비교하지 않는다.
+        yy, xx = np.nonzero(outside)
+        yy, xx = yy + edge, xx + edge
+        for dy in range(2 * SHIFT_PX + 1):
+            for dx in range(2 * SHIFT_PX + 1):
+                different = np.linalg.norm(q[yy, xx] - pad[yy + dy, xx + dx], axis=1) > diff_thr
+                yy, xx = yy[different], xx[different]
+        mask = np.zeros((h, w), np.uint8)
+        mask[yy, xx] = 1
     mask = cv2.morphologyEx(mask, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
     mask[:edge], mask[-edge:], mask[:, :edge], mask[:, -edge:] = 0, 0, 0, 0
     return mask.astype(bool)
 
 
-def damage_score(flat: np.ndarray, refs: list[np.ndarray], edge: int = EDGE_PX) -> tuple[float, np.ndarray | None]:
+def damage_score(flat: np.ndarray, refs: list[np.ndarray], edge: int = EDGE_PX, *,
+                 unreadable: bool = False) -> tuple[float, np.ndarray | None]:
     """등록 사진 중 가장 잘 맞는 것(180도 돌린 것 포함, 정사각형 면은 90도도)과 비교해 바뀐 자리의 비율과 그 자리를 돌려준다.
-    등록 사진이 없으면 (0, None)."""
+    unreadable이면 바코드 라벨 위치를 알 수 있는 등록 사진의 라벨 밖만 본다.
+    비교할 사진이 없으면 (0, None)."""
     best, best_mask = None, None
     square = abs(flat.shape[0] - flat.shape[1]) <= 2
+    turns = (0, 2, 1, 3) if square else (0, 2)
     for ref in refs:
-        turns = (ref, ref[::-1, ::-1]) + ((np.rot90(ref), np.rot90(ref, 3)) if square else ())
-        for r in turns:
-            mask = changed_mask(flat, r, edge)
+        exclude = None
+        if unreadable:
+            if _is_monochrome(flat) != _is_monochrome(ref):
+                continue
+            exclude = _barcode_region(ref)
+            if exclude is None:
+                continue
+        for k in turns:
+            region = None if exclude is None else np.rot90(exclude, k)
+            mask = changed_mask(flat, np.rot90(ref, k), edge, exclude=region)
             score = float(mask.mean())
             if best is None or score < best:
                 best, best_mask = score, mask
+            if unreadable and best == 0:
+                return best, best_mask
     return (best, best_mask) if best is not None else (0.0, None)
+
+
+def _barcode_region(ref: np.ndarray) -> np.ndarray | None:
+    """등록 사진에서 읽힌 막대의 범위와 라벨 여백을 제외한다."""
+    detector = cv2.barcode.BarcodeDetector()
+    boxes = []
+    for scale in (1, 2, 0.5):
+        interp = cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA
+        image = ref if scale == 1 else cv2.resize(ref, None, fx=scale, fy=scale, interpolation=interp)
+        if image.ndim == 3 and image.shape[2] == 3:
+            image = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+        _, codes, kinds, points = detector.detectAndDecodeWithType(image)
+        if points is not None:
+            boxes.extend(box / scale for code, kind, box in zip(codes, kinds, points)
+                         if kind == "EAN_13" and len(code) == 13)
+    if not boxes:
+        return None
+    x, y, w, h = cv2.boundingRect(np.concatenate(boxes))
+    pad = 24  # 막대 바깥 흰 여백과 촬영 오차 (3mm)
+    region = np.zeros(ref.shape[:2], dtype=bool)
+    region[max(0, y - pad):y + h + pad, max(0, x - pad):x + w + pad] = True
+    return region
+
+
+def _match_exposure(flat: np.ndarray, ref: np.ndarray, exclude: np.ndarray, edge: int) -> np.ndarray:
+    """바코드 밖의 밝기 비율에 평면을 맞춘다. 구역별 중앙값으로 얼룩의 영향을 줄인다."""
+    src, dst = (cv2.GaussianBlur(cv2.cvtColor(im, cv2.COLOR_RGB2GRAY), (9, 9), 2).astype(np.float32)
+                for im in (ref, flat))
+    h, w = src.shape
+    x, y = np.linspace(-1, 1, w, dtype=np.float32), np.linspace(-1, 1, h, dtype=np.float32)
+    valid = ~exclude & (src >= 30) & (dst <= 247)
+    valid[:edge], valid[-edge:], valid[:, :edge], valid[:, -edge:] = False, False, False, False
+    coords, gains = [], []
+    for yi in np.array_split(np.arange(0, h, 4), 6):
+        for xi in np.array_split(np.arange(0, w, 4), 6):
+            ids = np.ix_(yi, xi)
+            keep = valid[ids]
+            if keep.sum() >= 10:
+                gains.append(np.median(dst[ids][keep] / src[ids][keep]))
+                coords.append((1.0, x[xi].mean(), y[yi].mean()))
+    if len(gains) < 6:
+        return ref
+    coords, gains = np.asarray(coords), np.asarray(gains)
+    good = np.ones(len(gains), dtype=bool)
+    for _ in range(3):
+        coef, _, rank, _ = np.linalg.lstsq(coords[good], gains[good], rcond=None)
+        if rank < 3:
+            return ref
+        err = np.abs(coords @ coef - gains)
+        good = err <= max(0.035, 2.5 * np.median(err))
+    gain = np.clip(coef[0] + coef[1] * x[None, :] + coef[2] * y[:, None], 0.45, 1.55)
+    return np.rint(np.clip(ref * gain[..., None], 0, 255)).astype(np.uint8)
 
 
 def self_test() -> None:
