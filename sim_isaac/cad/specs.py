@@ -1,11 +1,12 @@
 """장비 치수와 출력 카탈로그. CAD 패키지 없이 읽을 수 있다."""
 
 from dataclasses import dataclass
-from math import radians, tan
+from math import cos, radians, sin, tan
 
 BELT_Z = 75.0
 BELT_WIDTH = 85.0
 FRAME_WIDTH = 100.0
+FRAME_LENGTH = 460
 FRAME_FLANGE_REACH = 4.5
 FRAME_FLANGE_THICKNESS = 1.5
 FRAME_FLANGE_BOTTOM_Z = BELT_Z - 24
@@ -22,6 +23,14 @@ ARM_AXES_X = (-125, 125)
 ARM_AXES_Y = 150
 TABLE_CENTER_Y = 170
 ARM_TOWER_INBOARD = 58
+ARM1_NOTCH = (-63, -82)  # X·Y가 모두 이 경계보다 작은 플랜지 모서리
+ARM1_MOVED_M5 = (-92, -70)
+# 공식 받침의 후면턱 안쪽 Y43.8, 공식 바닥판 깊이 87 mm.
+ARM2_SEAT_Y = 43.8 - 87 / 2
+ARM2_BASE_BEHIND_AXIS = 38.8353 - 21
+ARM2_STAND_Y = ARM_AXES_Y + ARM2_BASE_BEHIND_AXIS - ARM2_SEAT_Y
+TRAY_CENTERS = ((-289, 115), (275, 115), (275, 191))
+INSPECTION_CENTER = (280, 30)
 ACRYLIC_Z = BELT_Z - 10
 LENS_Z = BELT_Z - 45
 ACRYLIC_RECESS = (70.8, 70.8, 3.3)
@@ -30,10 +39,15 @@ ASSIST_ANGLE = 50
 ASSIST_SHIFT = (0, 2, 24)
 ASTRA_BODY = (165, 40, 30)
 ASTRA_M6_Y = 17
-MAST_TOP_Z = 177
-MAST_HINGE_Z = 193
+MAST_TOP_Z = 222
+MAST_HINGE_Z = 238
+MAST_SPACER_HEIGHTS = (20, 30, 40)
+TABLE_CAMERA_TILT = 57
+TABLE_CAMERA_TILTS = range(45, 66)
+TABLE_CAMERA_FOV = 76
 TRAY_HINGE = (-13, 7)
 TRAY_BOARD_Y = 14
+TABLE_LENS_LOCAL = (TRAY_BOARD_Y, 8)  # 명목 렌즈 중심 Y, 기판·렌즈 포락체 정상 Z
 GUIDE_LENGTH = 110
 GUIDE_THICKNESS = 4
 GUIDE_RISE = 8
@@ -85,8 +99,21 @@ SENSOR_SLOT_WIDTH = 5
 SENSOR_GATE = (8, 12, 9.5)
 FLIP_LENGTH = 100
 FLIP_RUNOUT = 25
+FLIP_NOTCH = (-63, -7, 56)  # 형상 로컬 X 상한, Y 상한, 수직 릴리프 높이
+FLIP_MOVED_M4 = (-82, 5)
 FLIP_ANGLE = 12
 FLIP_FAR_Z = BELT_Z + FLIP_LENGTH * tan(radians(FLIP_ANGLE))
+FLIP_ORIGIN = (ARM_AXES_X[1], -FRAME_WIDTH / 2 - FLIP_RUNOUT)
+
+
+def table_camera_position(spacer):
+    """중앙을 57°로 보는 기둥 Y와 렌즈 Y·Z의 명목 설치 위치."""
+    rotation = radians(90 + TABLE_CAMERA_TILT)
+    y, z = (a - b for a, b in zip(TABLE_LENS_LOCAL, TRAY_HINGE))
+    dy, dz = y * cos(rotation) - z * sin(rotation), y * sin(rotation) + z * cos(rotation)
+    lens_z = MAST_HINGE_Z + spacer + dz
+    lens_y = TABLE_CENTER_Y + (lens_z - TABLE_Z) / tan(radians(TABLE_CAMERA_TILT))
+    return lens_y - dy, lens_y, lens_z
 LIPS = (-2, 0, 2)
 FINGER_GAUGE = tuple((74 + i * 2) / 10 for i in range(11))
 CLEARANCE = {"M3": 3.4, "M4": 4.5, "M5": 5.5, "M6": 6.6}
@@ -139,7 +166,7 @@ PARTS = (
     Part("04", "pad", "공식손가락_패드20도", (13, 18, 8), qty=4,
          material="TPU 95A", fill=100, small=True, value=20),
     Part("05", "arm1", "흰색팔_받침", (185, 204, 125), fill=55,
-         supports=True, notes="M4 장공 4개. 짧아진 플랜지를 턴테이블 쪽으로. 옆 접근구에서 M4 와셔와 너트 조임. 바닥판 M5 ×4."),
+         supports=True, notes="M4 장공 4개. 모서리 릴리프를 상류 벨트 끝에 맞춤. 옆 접근구에서 M4 와셔와 너트 조임. 바닥판 M5 ×4."),
     Part("05", "arm2", "검은색팔_받침", (157, 172, 129), fill=55,
          supports=True, notes="위치결정 턱 사이에 베이스를 놓고 돌출된 앞 상판을 클램프로 조임. 짧아진 플랜지는 턴테이블 쪽. 바닥판 M5 ×4."),
     *(Part("06a", "clip", f"케이블_클립{d}", (d + 14, 12, d/2 + 3 + ((d/2 + 2)**2 - (d*0.315)**2)**0.5), qty=2, small=True,
@@ -150,10 +177,10 @@ PARTS = (
          notes="70×70×3 mm 아크릴 별도. 좌우 USB 플러그 홈 3.6 mm. OV5640은 폼테이프와 케이블타이로 고정해 렌즈 Z30 조절."),
     Part("12", "astra", "AstraS_직각어댑터", (176, 66, 50), supports=True,
          notes="M6×12 이하 볼트 사용, 나사 깊이 7.2 mm 주의. 클립 내폭 168 mm. 밴드 2개와 기둥 별도."),
-    Part("12a", "mast", "턴테이블카메라_기둥", (50, 48, 202), supports=True,
-         notes="M4 힌지 1개. 턴테이블 중심에서 약 150 mm 뒤에 세워 카메라 각도 조정."),
+    Part("12a", "mast", "턴테이블카메라_기둥", (50, 48, MAST_HINGE_Z + 9), supports=True,
+         notes="M4 힌지 1개. 바닥에 20·30·40 mm 금속 스페이서 중 한 높이, M4 4곳으로 체결."),
     Part("12a", "camera_tray", "턴테이블카메라_힌지받침", (68, 43, 14), supports=True,
-         notes="OV5640을 폼테이프·케이블타이로 고정. 각도는 우선 33° 하향으로 조정."),
+         notes="OV5640을 폼테이프·케이블타이로 고정. 수평에서 아래로 57° 조정."),
     *(Part("13", "platter", f"턴테이블_상판_{color}", (120, 120, 20), orientation=INVERTED,
            supports=True, notes=f"{finish} M8×50 mm 강재 육각볼트와 M8 너트 사용(명목 물림 5.5 mm). "
                                 "작은 육각 홈에만 필요한 서포트 적용.")
@@ -184,7 +211,7 @@ PARTS = (
     Part("15", "flag", "홈센서_감지편", (20, 4, FLAG_HEIGHT), material="PLA", orientation=INVERTED,
          small=True, notes="M3 가로 볼트와 와셔로 높이 조절. 5 mm 홈 가운데로 지나가게 조절."),
     Part("16", "flip", "뒤집기_경사받침", (190, 125, FLIP_FAR_Z), qty=2, supports=True,
-         notes="25 mm 평탄부를 벨트 쪽에 설치. M4 나사발 또는 심으로 높이 조절."),
+         notes="25 mm 평탄부를 벨트 쪽에 설치. 하류 크래들 쪽 릴리프를 맞춤. M4 나사발 또는 심으로 높이 조절."),
     *(Part("16", "lip", f"뒤집기_탈착립{rise:+d}", (176, 12, 12 + max(0, rise)), value=rise,
            orientation=BACK, notes="상대 높이 −2/0/+2 mm 중 하나 선택. M3 관통 볼트 두 개 사용.")
       for rise in LIPS),
