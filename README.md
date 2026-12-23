@@ -66,6 +66,7 @@
 | 문서 | 내용 |
 | --- | --- |
 | [스캔 셀 구조](sim_isaac/docs/셀_구조.md) | 셀 배치, 두 팔의 판단 순서, 카메라 역할 ([웹 페이지](https://claude.ai/artifact/KXmLYEG24hu8Ev1rx63WtP)) |
+| [전체 과정](sim_isaac/docs/전체_과정.md) | 처음 보는 사람용. 더미가 들어와서 나갈 때까지를 사진과 함께 차례대로 설명 |
 | [진행 상황](sim_isaac/docs/README.md) | 어디까지 했고 다음에 무엇을 하는지, 문서 전체 목록 |
 | [결정 기록](sim_isaac/docs/결정_기록.md) | 무엇을 왜 정했는지, 버린 대안과 근거 숫자 |
 | [Isaac Sim 실행 안내](sim_isaac/README.md) | 설정 파일, 실행 명령, 코드 구성 |
