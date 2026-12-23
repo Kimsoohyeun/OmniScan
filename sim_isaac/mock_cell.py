@@ -16,6 +16,7 @@ if _HERE not in sys.path:
 
 from arm_motion import ArmMotion
 from box_model import barcode_scale
+from ground_truth_cell import GroundTruthConfirmation
 from cell_logic import Box, _sep_axis_overlap
 from config import box_size, known_products, product_size
 from incline import belt_center, desk_z, geometry, input_area, resting_z
@@ -136,7 +137,7 @@ class MockArm(ArmMotion):
                 if p[0] in ("pad", "jaw_pad")] + self._blade
 
 
-class MockCell:
+class MockCell(GroundTruthConfirmation):
     """60Hz 제어 시계, 기하 접촉, 규칙 기반 안착."""
 
     parking_yaw = 90.0
