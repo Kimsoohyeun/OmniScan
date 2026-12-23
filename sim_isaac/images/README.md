@@ -31,7 +31,7 @@
 | [flow_steps.jpg](flow_steps.jpg) | 일렬 배치 흐름을 단계별로 찍은 사진 6장 (시뮬레이션) | docs/포트폴리오/에서 이동 (PR #20) | 1b3a976 | 2026-12-14 | 155KB |
 | [layout_cameras.jpg](layout_cameras.jpg) | 작업 셀과 카메라 세 대의 화면: 전체, 상부 카메라, 보조 카메라, Arm 2 손목 카메라 (시뮬레이션) | docs/포트폴리오/에서 이동 (PR #20) | 1b3a976 | 2026-12-14 | 145KB |
 | [tipping_angle.png](tipping_angle.png) | 넘어가는 각의 분포와 Arm 2가 기울일 수 있는 각(50°, 61°, 64°) (시뮬레이션) | docs/포트폴리오/에서 이동 (PR #20) | 1b3a976 | 2026-12-14 | 53KB |
-| [cell_layout_top.png](cell_layout_top.png) | 위에서 본 셀 배치 개념도: Arm 1·Arm 2, 턴테이블, 격리 트레이 세 개, 12° 뒤집기 받침, 카메라 다섯 대의 자리와 보는 방향 (시뮬레이션 구성, 비율 무시. 12-22에 다시 그림) | 설명 페이지 SVG를 PNG로 렌더 ([셀 구조](../docs/셀_구조.md)) | 이 PR | 2026-12-22 | 179KB |
+| [cell_layout_top.png](cell_layout_top.png) | 위에서 본 셀 배치 개념도: Arm 1·Arm 2, 턴테이블, 격리 트레이 세 개, 12° 뒤집기 받침, 카메라 다섯 대의 자리와 보는 방향 (시뮬레이션 구성, 비율 무시. 12-22에 다시 그림. 12-23에 서로 바뀌어 있던 물건 파손·바코드 훼손 트레이 이름을 고침) | 설명 페이지 SVG를 PNG로 렌더 ([셀 구조](../docs/셀_구조.md)) | 이 PR | 2026-12-22 | 179KB |
 | [backbone_dinov2_compare.png](backbone_dinov2_compare.png) | 저장 Stage 3 시뮬레이션의 외관 백본 4종 유사도 분포·마진·CPU 지연 비교 | `vision.compare_backbones`, seed 42, 평가 18 trial·216장 | 이 PR | 2026-12-21 | 176KB |
 | [stage3_gdino_sam2_audit.png](stage3_gdino_sam2_audit.png) | Stage 3 시뮬레이션 780장의 차이 마스크 독립 검산 분포와 대표 오버레이 4장 | `vision.label_audit`, 저장 65 trial | 이 PR | 2026-12-21 | 466 kB |
 | [real_workcell_stl_overview.png](real_workcell_stl_overview.png) | 실측 기반 외주 부품 44종 등각 모음 | cad/generate.py | 이 변경 | 2026-12-22 | 69 KB |
