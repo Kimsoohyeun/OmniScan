@@ -164,7 +164,7 @@ PARTS = (
                    "흰색·회색·아이보리 등 무채색으로 대체 불가."),
       )),
     Part("14", "housing", "모터_베어링_하우징", (122, 132, 72), fill=50, supports=True,
-         notes="출력축과 베어링 중심 일치. 귀 M4×2. +Y 판은 센서와 ULN2003 결속용."),
+         notes="출력축과 베어링 중심 일치. 아래 개구부로 모터 직선 삽입, 위 M4 너트 자리×2, 앞쪽 전선 배출 홈. +Y 판은 센서와 ULN2003 결속용."),
     *(Part("14", "ring", f"608ZZ_링{bore:.2f}", (30, 30, 9), qty=2, small=True,
            orientation=INVERTED, value=bore, supports=True,
            notes="동일 규격 두 개 선택. Ø22.8 파일럿을 Ø23 하우징에 삽입.") for bore in BEARING_RING_IDS),

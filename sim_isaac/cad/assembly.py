@@ -6,7 +6,7 @@ from math import hypot, sqrt
 from build123d import Axis
 
 from . import arms, cameras, conveyor, specs, turntable
-from .geometry import axial_cylinder, box, cylinder, double_d, hex_prism, prism
+from .geometry import axial_cylinder, box, cylinder, double_d, hex_prism, prism, slot
 
 
 def verify_assembly():
@@ -27,13 +27,38 @@ def verify_assembly():
     upper_ring = ring.translate((0, 0, specs.BEARING_CENTERS[1] - pilot_offset))
     lower_ring = ring.rotate(Axis.X, 180).translate((0, 0, specs.BEARING_CENTERS[0] + pilot_offset))
     platter = turntable.platter(0).shape.translate((0, 0, specs.TABLE_BOTTOM))
-    # 사진 기준에서 잠정 채택한 모터 몸통·축 명목 치수.
+    # 28BYJ-48 공개 도면 기준 명목 치수(몸통 Ø28×19, 귀 42×7×1, 배선 커버 17×17.5×19, 보스 Ø9×1.5, 축 Ø5×8.5).
     motor_body = cylinder(28, 19, y=-specs.MOTOR_OFFSET, z=specs.MOTOR_FACE-19)
+    motor_ears = slot(7, 42, 0, -specs.MOTOR_OFFSET, specs.MOTOR_FACE - 1, 1)
+    motor_cover = box(17, 17.5, 19, y=-specs.MOTOR_OFFSET - 17.5 / 2, z=specs.MOTOR_FACE - 19)
     motor_boss = cylinder(9, 1.5, z=specs.MOTOR_FACE)
     shaft = double_d(3.0, 10 - 1.5, z=specs.MOTOR_FACE+1.5, diameter=5.0)
     clearance("28BYJ-48 몸통과 하우징", housing, motor_body)
+    clearance("28BYJ-48 고정 귀와 하우징", housing, motor_ears)
+    clearance("28BYJ-48 배선 커버와 하우징", housing, motor_cover)
     clearance("28BYJ-48 편심 돌출부와 하우징", housing, motor_boss)
     clearance("28BYJ-48 출력축과 하우징", housing, shaft)
+    # 아래에서 곧게(+Z) 넣는 연속 삽입 경로 및 귀·커버·몸통 각 1 mm 여유 포락체.
+    motor_insert_path = (cylinder(28, specs.MOTOR_FACE, y=-specs.MOTOR_OFFSET, z=0)
+                         + slot(7, 42, 0, -specs.MOTOR_OFFSET, 0, specs.MOTOR_FACE)
+                         + box(17, 17.5, specs.MOTOR_FACE, y=-specs.MOTOR_OFFSET - 17.5 / 2, z=0)
+                         + cylinder(9, specs.MOTOR_FACE + 1.5, z=0)
+                         + double_d(3.0, specs.MOTOR_FACE + 10, z=0, diameter=5.0))
+    clearance("28BYJ-48 아래 삽입 경로와 하우징", housing, motor_insert_path)
+    motor_margin_path = (cylinder(30, specs.MOTOR_FACE, y=-specs.MOTOR_OFFSET, z=0)
+                         + slot(9, 44, 0, -specs.MOTOR_OFFSET, 0, specs.MOTOR_FACE)
+                         + box(19, 18.5, specs.MOTOR_FACE, y=-specs.MOTOR_OFFSET - 18.5 / 2, z=0))
+    clearance("28BYJ-48 아래 삽입 1 mm 여유 포락체와 하우징", housing, motor_margin_path)
+    wire_exit = box(15, 27, 5, y=-specs.MOTOR_OFFSET - 17.5 - 27 / 2, z=0)
+    clearance("28BYJ-48 전선 배출 홈과 하우징", housing, wire_exit)
+    for x in (-specs.MOTOR_EAR_PITCH / 2, specs.MOTOR_EAR_PITCH / 2):
+        tool = cylinder(12, specs.MOTOR_FACE, x=x, y=-specs.MOTOR_OFFSET, z=0)
+        clearance(f"28BYJ-48 M4 볼트 공구 경로와 하우징 (x={x:+.1f})", housing, tool)
+        bolt = cylinder(4, 10, x=x, y=-specs.MOTOR_OFFSET, z=specs.MOTOR_FACE - 1)
+        clearance(f"28BYJ-48 M4 고정 볼트와 하우징 (x={x:+.1f})", housing, bolt)
+        nut = (hex_prism(7, 3.2, specs.MOTOR_FACE + 4.5) - cylinder(4, 3.4, z=specs.MOTOR_FACE + 4.4))
+        nut = nut.translate((x, -specs.MOTOR_OFFSET, 0))
+        clearance(f"28BYJ-48 M4 너트와 하우징 (x={x:+.1f})", housing, nut)
     clearance("회전 상판과 하우징", platter, housing)
     clearance("위 링의 파일럿과 하우징", upper_ring, housing)
     clearance("아래 링의 파일럿과 하우징", lower_ring, housing)
