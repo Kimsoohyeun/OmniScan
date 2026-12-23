@@ -4,11 +4,13 @@ import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from box_ledger import BoxLedger, Check, Detection, Observation, Region, depth_surface
+import box_ledger
+from box_ledger import BoxLedger, Check, DepthSurface, Detection, Observation, Region
 from cell_logic import Box
 
 
@@ -18,12 +20,21 @@ def detection(x, y=0, z=20, *, kind="standard", size=(80, 40, 40), rot=None,
     return Detection(kind, pose, zone, label)
 
 
+def small(x, y=0, **options):
+    return detection(x, y, 15, kind="small", size=(30, 30, 30), **options)
+
+
 def rectangle(x0, y0, x1, y1, z=0):
     return Region(np.array([[x0, y0], [x1, y0], [x1, y1], [x0, y1]], float), z)
 
 
-def frame(tick, *detections, surface=lambda region: (region.z, region.z), valid=True):
-    return Observation(tick, detections, surface, valid)
+def frame(tick, *detections):
+    return World(enumerate(detections)).observe(tick)
+
+
+def lean(degrees):
+    c, s = np.cos(np.deg2rad(degrees)), np.sin(np.deg2rad(degrees))
+    return np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
 
 
 def hand(z):
@@ -50,14 +61,14 @@ class LedgerTest(unittest.TestCase):
 
     def test_assignment_uses_all_boxes_to_resolve_a_greedy_conflict(self):
         ledger = BoxLedger()
-        left, right = ledger.observe(frame(0, detection(0), detection(40)))
-        self.assertEqual(ledger.observe(frame(1, detection(20), detection(-20))), (right, left))
+        left, right = ledger.observe(frame(0, small(0), small(40)))
+        self.assertEqual(ledger.observe(frame(1, small(20), small(-20))), (right, left))
 
     def test_touch_and_collapse_invalidates_both_name_epochs(self):
         ledger = BoxLedger()
-        a, b = ledger.observe(frame(0, detection(0), detection(40, z=33)))
+        a, b = ledger.observe(frame(0, small(0), small(40)))
         ledger.arm_touch(1, (a, b))
-        ledger.observe(frame(2, detection(30), detection(10)))
+        ledger.observe(frame(2, small(20, 20), small(20, -20)))
         for name in (a, b):
             self.assertFalse(ledger.box(name).certain)
             self.assertEqual(ledger.box(name).epoch, 1)
@@ -65,9 +76,9 @@ class LedgerTest(unittest.TestCase):
 
     def test_reidentify_requires_fresh_observation_and_keeps_epoch(self):
         ledger = BoxLedger()
-        a, b = ledger.observe(frame(0, detection(0), detection(40)))
+        a, b = ledger.observe(frame(0, small(0), small(40)))
         ledger.arm_touch(1, (a, b))
-        ledger.observe(frame(2, detection(30), detection(10)))
+        ledger.observe(frame(2, small(20, 20), small(20, -20)))
         with self.assertRaises(ValueError):
             ledger.reidentify(1, a)
         ledger.reidentify(2, a)
@@ -159,7 +170,7 @@ class LedgerTest(unittest.TestCase):
         world.pop("target")
         ledger.observe(world.observe(2, arm=(-40, -20, 40, 20)))
         self.assertIs(ledger.confirm_lift(target).check, Check.UNKNOWN)
-        ledger.observe(world.observe(3, hole=(0, 0)))
+        ledger.observe(world.observe(3, hole=(-20, -20, 20, 20)))
         self.assertIs(ledger.confirm_lift(target).check, Check.UNKNOWN)
 
     def test_exit_failure_and_confirmed_removal(self):
@@ -189,7 +200,7 @@ class LedgerTest(unittest.TestCase):
         ledger.belt_move(1, 30, 5)
         ledger.observe(world.observe(2))
         self.assertIs(ledger.confirm_empty(belt).check, Check.UNKNOWN)
-        ledger.observe(world.observe(3, hole=(0, 0)))
+        ledger.observe(world.observe(3, hole=(-20, -20, 20, 20)))
         ledger.observe(world.observe(4))
         self.assertIs(ledger.confirm_empty(belt).check, Check.UNKNOWN)
         ledger.observe(world.observe(5))
@@ -216,26 +227,22 @@ class LedgerTest(unittest.TestCase):
                   "fx": 100, "fy": 100, "cx": 16, "cy": 16}
         depth = np.full((32, 32), 90.0)
         region = rectangle(3, 3, 10, 10, z=10)
-        self.assertEqual(depth_surface(depth, camera)(region), (10, 10))
+        self.assertTrue(DepthSurface(depth, camera).clear(region))
         depth[8, 22] = 60
-        self.assertEqual(depth_surface(depth, camera)(region), (10, 40))
-        ledger = BoxLedger()
-        for tick in (0, 1):
-            ledger.observe(frame(tick, surface=depth_surface(depth, camera)))
-        self.assertIs(ledger.confirm_empty(region).check, Check.YES)
+        self.assertTrue(DepthSurface(depth, camera).clear(region))
+        depth[7:9, 21:23] = 60
+        self.assertFalse(DepthSurface(depth, camera).clear(region))
+        depth[7:9, 21:23] = 90
         depth[8, 22] = np.nan
-        self.assertEqual(depth_surface(depth, camera)(region), (10, 10))
+        self.assertTrue(DepthSurface(depth, camera).clear(region))
         depth[4:15, 18:29] = np.nan
-        self.assertIsNone(depth_surface(depth, camera)(region))
-        self.assertIsNone(depth_surface(depth, camera)(rectangle(-90, -90, 0, 0)))
+        self.assertFalse(DepthSurface(depth, camera).clear(region))
+        self.assertFalse(DepthSurface(depth, camera).clear(rectangle(-90, -90, 0, 0)))
 
     def test_lift_beside_stack_and_lean(self):
-        angle = np.deg2rad(30)
-        c, s = np.cos(angle), np.sin(angle)
-        lean = np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])
         for neighbors in (
             {"low": detection(0, kind="wide", size=(110, 60, 40)), "up": detection(0, z=60)},
-            {"lean": detection(0, z=40, rot=lean)},
+            {"lean": detection(0, z=40, rot=lean(30))},
         ):
             with self.subTest(neighbors=tuple(neighbors)):
                 world = World(target=detection(220), **neighbors)
@@ -278,8 +285,187 @@ class LedgerTest(unittest.TestCase):
         for tick in (0, 1):
             depth = 600 + rng.normal(0, 2.2, (480, 640))
             depth[rng.random(depth.shape) < .018] = 0
-            ledger.observe(frame(tick, surface=depth_surface(depth, camera)))
-        self.assertIs(ledger.confirm_empty(rectangle(-200, -65, 200, 65)).check, Check.YES)
+            belt = rectangle(-200, -65, 200, 65)
+            ledger.observe(Observation(tick, (), DepthSurface(depth, camera), belt))
+        self.assertIs(ledger.confirm_empty(belt).check, Check.YES)
+
+    def test_standard_order_needs_no_observation_while_holding(self):
+        world = World(target=detection(0), neighbor=detection(110))
+        ledger, (target, _) = self.carry(world, detection(0, y=90))
+        self.assertIs(ledger.confirm_lift(target).check, Check.YES)
+        self.assertIs(ledger.confirm_place(target).check, Check.YES)
+        ledger.arm_touch(3, (target,))
+        ledger.observe(world.observe(4))
+        self.assertIs(ledger.confirm_lift(target).check, Check.UNKNOWN)
+        self.assertIs(ledger.confirm_place(target).check, Check.UNKNOWN)
+
+    def test_missed_and_wrong_pick_in_standard_order(self):
+        for case in ("missed", "wrong", "double", "slid"):
+            with self.subTest(case=case):
+                world = World(target=detection(0), neighbor=detection(110))
+                changes = {"missed": {"target": detection(0)}, "wrong": {"neighbor": None, "target": detection(12)},
+                           "double": {"neighbor": None}, "slid": {"target": detection(30)}}[case]
+                goal = detection(0, y=90) if case in ("wrong", "double") else None
+                ledger, (target, neighbor) = self.carry(world, detection(0, y=90), changes, arrives=goal)
+                self.assertIsNot(ledger.confirm_lift(target).check, Check.YES)
+                if case != "double":  # 함께 들려도 목표는 놓을 자리에 있을 수 있다.
+                    self.assertIsNot(ledger.confirm_place(target).check, Check.YES)
+                else:
+                    self.assertEqual(ledger.confirm_lift(target).neighbors, (neighbor,))
+
+    def test_neighbor_nudged_by_pick_is_reported(self):
+        for distance in (5, 12, 25):
+            with self.subTest(distance=distance):
+                world = World(target=detection(0), neighbor=detection(90), far=detection(300))
+                ledger, (target, neighbor, _) = self.carry(
+                    world, detection(0, y=90), {"neighbor": detection(90 + distance)})
+                result = ledger.confirm_lift(target)
+                self.assertIs(result.check, Check.YES)
+                self.assertEqual(result.neighbors, (neighbor,))
+                self.assertTrue(ledger.box(neighbor).certain)
+
+    def test_leaning_neighbor_falls_after_pick(self):
+        world = World(target=detection(0), lean=detection(66, z=42, kind="long", size=(100, 40, 30), rot=lean(35)))
+        ledger, (target, neighbor) = self.carry(
+            world, detection(0, y=90), {"lean": detection(45, z=15, kind="long", size=(100, 40, 30))})
+        result = ledger.confirm_lift(target)
+        self.assertIs(result.check, Check.YES)
+        self.assertEqual(result.neighbors, (neighbor,))
+        self.assertIs(ledger.confirm_place(target).check, Check.YES)
+
+    def test_same_kind_neighbor_halfway_is_ambiguous(self):
+        # 이웃이 밀렸는지, 이웃을 집고 목표가 밀렸는지 영상만으로 구분할 수 없다.
+        world = World(target=small(0), neighbor=small(50))
+        ledger, (target, _) = self.carry(world, small(0, y=90), {"neighbor": small(25)})
+        self.assertIsNot(ledger.confirm_lift(target).check, Check.YES)
+        self.assertIsNot(ledger.confirm_place(target).check, Check.YES)
+
+    def test_same_kind_was_already_at_the_goal(self):
+        for detected in (True, False):
+            with self.subTest(detected=detected):
+                world = World(target=detection(0), occupied=detection(0, y=90))
+                ledger = BoxLedger()
+                before = world.observe(0)
+                target = ledger.observe(before if detected else replace(before, detections=before.detections[:1]))[0]
+                ledger.grip(1, target, hand(100), np.eye(4))
+                ledger.place(1, target, detection(0, y=90).pose)
+                world.pop("target")
+                ledger.observe(world.observe(2))
+                self.assertIsNot(ledger.confirm_lift(target).check, Check.YES)
+                self.assertIsNot(ledger.confirm_place(target).check, Check.YES)
+
+    def test_goal_unseen_before_pick_does_not_prove_place(self):
+        # 집기 전 깊이가 비어 있던 자리의 같은 종류 상자는 원래 있던 것일 수 있다.
+        world = World(target=detection(0), occupied=detection(0, y=90))
+        ledger = BoxLedger()
+        target, = ledger.observe(world.observe(0, hole=(-45, 65, 45, 115)))
+        ledger.grip(1, target, hand(100), np.eye(4))
+        ledger.place(1, target, detection(0, y=90).pose)
+        world.pop("target")
+        ledger.observe(world.observe(2))
+        self.assertIs(ledger.confirm_place(target).check, Check.UNKNOWN)
+        self.assertIsNot(ledger.confirm_lift(target).check, Check.YES)
+        self.assertFalse(ledger.box(target).certain)
+
+    def test_box_missed_before_pick_does_not_replace_a_lost_neighbor(self):
+        world = World(target=small(0), neighbor=small(110), missed=small(160))
+        ledger = BoxLedger()
+        before = world.observe(0)
+        target, neighbor = ledger.observe(replace(before, detections=before.detections[:2]))
+        ledger.grip(1, target, hand(100), np.eye(4))
+        ledger.place(1, target, small(0, y=90).pose)
+        del world["target"], world["neighbor"]
+        world["arrived"] = small(0, y=90)
+        ledger.observe(world.observe(2))
+        result = ledger.confirm_lift(target)
+        self.assertIs(result.check, Check.NO)
+        self.assertEqual(result.neighbors, (neighbor,))
+
+    def test_arm_at_target_height_hides_the_origin(self):
+        # 높은 목표 자리에서는 팔이 목표 윗면보다 거의 높지 않아 깊이가 올라가지 않는다.
+        world = World(target=detection(0, z=60, size=(80, 40, 120)))
+        ledger, (target,) = self.carry(world, detection(2000, zone="table"), arm=(-40, -20, 0, 20))
+        self.assertIs(ledger.confirm_lift(target).check, Check.UNKNOWN)
+
+    def test_pick_to_a_place_outside_the_belt(self):
+        for changes, expected in (({}, Check.YES), ({"neighbor": None}, Check.NO),
+                                  ({"target": detection(0)}, Check.NO)):
+            with self.subTest(changes=changes):
+                world = World(target=detection(0), neighbor=detection(110))
+                ledger, (target, _) = self.carry(world, detection(2000, zone="table"), changes)
+                self.assertIs(ledger.confirm_lift(target).check, expected)
+                self.assertIsNot(ledger.confirm_place(target).check, Check.YES)
+
+    def test_box_revealed_below_target(self):
+        for kind in ("standard", "other"):
+            for zone in ("belt", "table"):
+                goal = detection(150) if zone == "belt" else detection(2000, zone=zone)
+                with self.subTest(kind=kind, zone=zone):
+                    world = World(target=detection(0, z=60), below=detection(0, kind=kind))
+                    ledger, (target,) = self.carry(world, goal)
+                    self.assertIs(ledger.confirm_lift(target).check, Check.YES)
+                    # 드러난 상자를 가린 팔은 그 상자의 높이로 설명되지 않는다.
+                    world = World(target=detection(0, z=60), below=detection(0, kind=kind))
+                    ledger, (target,) = self.carry(world, goal, arm=(-10, -20, 40, 20))
+                    self.assertIs(ledger.confirm_lift(target).check, Check.UNKNOWN)
+
+    def test_hidden_box_below_target_also_disappears(self):
+        world = World(target=detection(0, z=60), below=detection(0))
+        ledger, (target,) = self.carry(world, detection(150), {"below": None})
+        self.assertIsNot(ledger.confirm_lift(target).check, Check.YES)
+
+        # 옆 상자의 가장자리만 목표 밑에 걸쳐 있으면 받침이 남은 것이 아니다.
+        world = World(target=detection(0, z=60), side=detection(76), below=detection(0))
+        ledger, (target, _) = self.carry(world, detection(0, y=90), {"below": None})
+        self.assertIsNot(ledger.confirm_lift(target).check, Check.YES)
+
+    def test_neighbor_with_changed_kind_stays_by_depth(self):
+        world = World(target=small(0), neighbor=small(110))
+        ledger, (target, _) = self.carry(world, small(0, y=90), {"neighbor": replace(small(110), kind="other")})
+        self.assertIs(ledger.confirm_lift(target).check, Check.YES)
+        self.assertIs(ledger.confirm_place(target).check, Check.YES)
+
+    def test_push_keeps_names_of_boxes_with_unchanged_depth(self):
+        world = World(pushed=small(0), still=small(50), other=small(50, y=40))
+        ledger = BoxLedger()
+        names = ledger.observe(world.observe(0))
+        ledger.arm_touch(1, names)
+        world["pushed"] = small(0, y=30)
+        self.assertEqual(ledger.observe(world.observe(2)), names)
+        self.assertTrue(all(ledger.box(name).certain for name in names))
+        self.assertIs(ledger.confirm_arrival(names[0], [0, 30, 15]).check, Check.YES)
+
+    def test_push_by_one_pitch_does_not_bind_names_by_depth(self):
+        # 두 상자가 한 칸씩 밀리면 뒤 상자의 자리는 깊이가 그대로여도 다른 상자다.
+        for count in (2, 3):
+            with self.subTest(count=count):
+                world = World({i: small(30 * i) for i in range(count)})
+                ledger = BoxLedger()
+                names = ledger.observe(world.observe(0))
+                ledger.arm_touch(1, names)
+                world.shift(30)
+                after = ledger.observe(world.observe(2))
+                wrong = [n for n, true in zip(after, names) if n != true and ledger.box(n).certain and n in names]
+                self.assertEqual(wrong, [])
+
+    def carry(self, world, goal, changes=None, *, arrives=None, arm=None):
+        """도중 관측 없이 목표를 옮긴다. changes는 그동안 달라진 상자이고 None은 사라짐이다.
+
+        목표가 changes에 있으면 목표는 옮겨지지 않았고, arrives가 있으면 대신 그 상자가 놓였다."""
+        ledger, changes = BoxLedger(), dict(changes or {})
+        names = ledger.observe(world.observe(0))
+        ledger.grip(1, names[0], hand(100), np.eye(4))
+        ledger.place(1, names[0], goal.pose, goal.zone)
+        if "target" not in changes:
+            changes["target"], arrives = None, goal
+        for key, value in changes.items():
+            world.pop(key)
+            if value is not None:
+                world[key] = value
+        if arrives is not None and arrives.zone == "belt":
+            world["arrived"] = arrives
+        ledger.observe(world.observe(2, arm=arm))
+        return ledger, names
 
     def pick_scene(self):
         world = World(target=detection(0), neighbor=detection(110))
@@ -290,134 +476,261 @@ class LedgerTest(unittest.TestCase):
 
 
 class World(dict):
-    """실제 위치를 따로 저장하는 작은 세계. 카메라 높이는 5 mm 격자의 가장 높은 물체다."""
+    """실제 위치를 따로 저장하는 작은 세계. 카메라 높이는 2.5 mm 격자의 가장 높은 물체다."""
+
+    xs, ys = np.arange(-100, 900, 2.5) + 1.25, np.arange(-60, 120, 2.5) + 1.25
+    area = rectangle(-95, -55, 895, 115)
 
     def shift(self, distance):
         for key, obj in self.items():
             self[key] = replace(obj, pose=replace(obj.pose, center=obj.pose.center + [distance, 0, 0]))
 
     def observe(self, tick, *, rng=None, arm=None, hole=None, blank=False):
-        # 장부의 대응 결과를 사용하지 않고 이 시점의 물체로 높이 영상을 계산한다.
-        objects = tuple(self.values())
-        height = np.zeros((56, 240))
-        xs, ys = np.arange(-100, 1100, 5), np.arange(-100, 180, 5)
+        # 장부의 대응 결과를 사용하지 않고 이 시점의 물체로 높이 영상과 상자 화소를 계산한다.
+        height = np.zeros((len(self.ys), len(self.xs)))
+        owner = np.full(height.shape, -1)
 
-        def indices(x0, y0, x1, y1):
-            x = np.searchsorted(xs, [x0, x1], side="left")
-            y = np.searchsorted(ys, [y0, y1], side="left")
+        def window(x0, y0, x1, y1):
+            x, y = np.searchsorted(self.xs, [x0, x1]), np.searchsorted(self.ys, [y0, y1])
             return np.s_[y[0]:y[1], x[0]:x[1]]
 
-        for obj in objects:
+        for i, obj in enumerate(self.values()):
             x, y, z = obj.pose.center
-            a, b, c = obj.pose.dims
-            patch = indices(*obj.pose.footprint().min(axis=0), *obj.pose.footprint().max(axis=0))
-            normal = obj.pose.rot[:, obj.pose.lying[2]]
-            normal = np.copysign(1, normal[2]) * normal
-            top = z + (c / 2 - normal[0] * (xs[patch[1]] - x)[None, :]
-                       - normal[1] * (ys[patch[0]] - y)[:, None]) / normal[2]
-            height[patch] = np.maximum(height[patch], top)
-        if rng is not None:
-            height += rng.normal(0, 1.2, size=height.shape)
-            height[rng.random(height.shape) < .018] = np.nan
+            patch = window(*obj.pose.footprint().min(axis=0), *obj.pose.footprint().max(axis=0))
+            dx, dy = np.meshgrid(self.xs[patch[1]] - x, self.ys[patch[0]] - y)
+            # 기운 상자는 수직선이 들어가는 면과 나오는 면 중 높은 쪽을 본다.
+            enter, leave = np.full(dx.shape, -np.inf), np.full(dx.shape, np.inf)
+            for axis, size in zip(obj.pose.rot.T, obj.pose.size):
+                offset = axis[0] * dx + axis[1] * dy
+                if abs(axis[2]) < 1e-9:
+                    leave[np.abs(offset) > size / 2] = -np.inf
+                    continue
+                low, high = sorted((-size / 2 / axis[2], size / 2 / axis[2]))
+                enter, leave = np.maximum(enter, low - offset / axis[2]), np.minimum(leave, high - offset / axis[2])
+            seen = (leave > enter) & (z + leave > height[patch])
+            height[patch][seen] = (z + leave)[seen]
+            owner[patch][seen] = i
         if arm is not None:
-            height[indices(*arm)] = 130
+            height[window(*arm)] = 130
+            owner[window(*arm)] = -1
+        if rng is not None:
+            height += 2.2 * rng.standard_normal(height.shape, dtype=np.float32)
+            height[rng.random(height.shape, dtype=np.float32) < .018] = np.nan
         if hole is not None:
-            x, y = hole
-            height[indices(x - 15, y - 15, x + 15, y + 15)] = np.nan
-        camera = {"eye": [0, 0, 50000], "R": np.diag([1, 1, -1]),
-                  "fx": 10000, "fy": 10000, "cx": 20.5, "cy": 20.5}
-        surface = depth_surface(camera["eye"][2] - height, camera)
-
-        visible = []
-        for obj in objects if not blank else ():
-            x, y, _ = obj.pose.center
-            if arm is not None and arm[0] <= x <= arm[2] and arm[1] <= y <= arm[3]:
-                continue
+            height[window(*hole)] = np.nan
+            owner[window(*hole)] = -1
+        camera = {"eye": [0, 0, 50000], "R": np.diag([1, 1, -1]), "fx": 20000, "fy": 20000, "cx": 40, "cy": 24}
+        detections = []
+        for i, obj in enumerate(() if blank else self.values()):
+            mask = owner == i
+            if mask.sum() * 6.25 < 0.4 * np.prod(obj.pose.dims[:2]):
+                continue  # 절반 넘게 가린 상자는 인지도 놓친다고 본다.
             if rng is not None:
-                obj = replace(obj, pose=replace(obj.pose, center=obj.pose.center + rng.normal(0, 0.4, 3)))
-            visible.append(obj)
-        return frame(tick, *visible, surface=surface)
+                obj = replace(obj, pose=replace(obj.pose, center=obj.pose.center + rng.normal(0, 0.6, 3)))
+            detections.append(replace(obj, mask=mask))
+        return Observation(tick, tuple(detections), DepthSurface(camera["eye"][2] - height, camera), self.area)
+
+
+KINDS = {"standard": (80, 40, 40), "cube": (40, 40, 40), "mini": (45, 30, 30), "tiny": (40, 30, 25),
+         "flat": (60, 40, 25)}
+FAULTS = ("wrong", "double", "drop", "missed", "slid", "misplaced", "arm", "hole", "blank", "occupied", "hidden",
+          "short", "exit")
+
+
+class RandomCells:
+    """무작위 더미에서 집기, 놓기, 벨트, 배출을 이어 보고 장부의 답을 세계의 실제 위치와 비교한다."""
+
+    def __init__(self, seed):
+        self.rng = np.random.default_rng(seed)
+        self.checks = self.wrong = 0
+        self.false_yes, self.missed = [], []
+        self.normal_yes = self.normal = 0
+
+    def record(self, verdict, truth, scene):
+        """truth가 None이면 채점하지 않는다. 정상 장면만 YES 비율에 넣는다."""
+        if truth is None:
+            return
+        yes = verdict.check is Check.YES
+        self.checks += 1
+        self.wrong += not truth
+        if yes and not truth:
+            self.false_yes.append((scene, verdict))
+        if truth and scene[0] == "normal":
+            self.normal += 1
+            self.normal_yes += yes
+            if not yes:
+                self.missed.append((scene, verdict))
+
+    def box(self, x, y=0, base=0, kind=None):
+        kind = kind or str(self.rng.choice(list(KINDS), p=(.4, .15, .15, .15, .15)))
+        return detection(x, y, base + KINDS[kind][2] / 2, kind=kind, size=KINDS[kind])
+
+    def pile(self):
+        """한 줄로 붙거나 떨어진 상자. 목표는 줄의 끝, 줄 가운데, 2단 위 중 하나다."""
+        rng, world, x = self.rng, World(), -90.0
+        for i in range(int(rng.integers(2, 7))):
+            box = self.box(0)
+            half = box.pose.dims[0] / 2
+            world[i] = replace(box, pose=replace(box.pose, center=box.pose.center + [x + half, 0, 0]))
+            x += 2 * half + float(rng.choice((rng.uniform(1, 6), rng.uniform(6, 40))))
+        target = int(rng.integers(len(world)))
+        low = world[target].pose
+        shape = str(rng.choice(("flat", "stack", "lean")))
+        if shape == "stack" and low.dims[0] >= 60:
+            world["low"] = world.pop(target)
+            world[target] = self.box(low.center[0], base=low.dims[2])
+        if shape == "lean":
+            # 이웃 하나가 기대어 있다. 목표를 빼면 쓰러질 수 있다.
+            world["lean"] = detection(x + 50, z=40, kind="leaning", size=(90, 40, 30), rot=lean(30))
+        return world, target, shape
+
+    def run(self, trials):
+        for _ in range(trials):
+            self.trial()
+        return self
+
+    def trial(self):
+        rng = self.rng
+        world, target, shape = self.pile()
+        fault = "normal" if rng.random() < .4 else str(rng.choice(FAULTS))
+        zone = "belt" if fault in ("drop", "misplaced", "occupied", "short", "exit") or rng.random() < .7 else "storage"
+        picked = world[target]
+        x = picked.pose.center[0]
+        goal = replace(picked, pose=replace(picked.pose, center=np.array([
+            x if zone == "belt" else 2000, 90, picked.pose.dims[2] / 2])), zone=zone)
+        others = [k for k in world if k != target]
+        near = min(others, key=lambda k: abs(world[k].pose.center[0] - x))
+        hidden = "low" in world and picked.pose.dims[0] >= world["low"].pose.dims[0] * .7
+        scene = [fault, shape, zone, picked.kind, ""]
+        if fault == "occupied":
+            center = goal.pose.center + rng.normal(0, 2, 3) * [1, 1, 0]
+            world["old"] = replace(goal, pose=replace(goal.pose, center=center))
+
+        ledger = BoxLedger()
+        first = world.observe(0, rng=rng)
+        names = dict(zip([k for k in world if any(d.pose.size == world[k].pose.size and np.linalg.norm(
+            d.pose.center - world[k].pose.center) < 6 for d in first.detections)], ledger.observe(first)))
+        if target not in names:
+            return
+        name = names[target]
+        ledger.grip(1, name, hand(100), np.eye(4))
+        if rng.random() < .3:
+            ledger.move_hand(2, hand(130))
+        closed = fault == "drop" and bool(rng.integers(2))  # 빈손 각을 읽지 못한 낙하도 있다.
+        ledger.grip_contact(3, empty_jaw=closed)
+        ledger.place(3, name, goal.pose, zone)
+
+        # 실제로 일어난 일
+        lifted, placed = True, zone == "belt" or None
+        if fault == "wrong":
+            carried = world.pop(near)
+            if zone == "belt":
+                world["other"] = replace(carried, pose=replace(carried.pose, rot=np.eye(3), center=np.array(
+                    [x, 90, carried.pose.size[2] / 2])))
+            if rng.random() < .5:  # 다른 상자를 집으면서 목표도 조금 밀린다.
+                self.push(world, target, rng.uniform(0, 12))
+            lifted = placed = False
+        elif fault in ("missed", "slid", "occupied"):
+            if fault == "slid":
+                self.push(world, target, rng.uniform(4, 30))
+            if fault == "occupied" and rng.random() < .7:
+                world.pop(target)
+            lifted = placed = False
+        else:
+            world.pop(target)
+            if zone == "belt":
+                offset = np.zeros(3)
+                if fault == "misplaced":
+                    angle = rng.uniform(0, 2 * np.pi)
+                    offset[:2] = rng.uniform(13, 28) * np.array([np.cos(angle), np.sin(angle)])
+                    placed = False
+                if fault == "drop":
+                    offset[:2] = rng.uniform(-20, 20), -rng.uniform(15, 45)
+                    lifted, placed = (False if closed else None), False
+                world[target] = replace(goal, pose=replace(goal.pose, center=goal.pose.center + offset))
+            if fault == "double":
+                world.pop(near)
+                lifted = False
+                placed = None  # 함께 들려도 목표는 놓을 자리에 있다.
+            if fault == "hidden":
+                if not hidden:
+                    return
+                world.pop("low")
+                lifted, placed = False, None
+        if fault == "normal":
+            event = rng.random()
+            movable = [k for k in others if k not in ("low", "lean")]
+            if event < .25 and movable:
+                scene[4] = "이웃 밀림"
+                self.push(world, movable[int(rng.integers(len(movable)))], rng.uniform(1, 10))
+            elif event < .5 and "lean" in world:
+                scene[4] = "이웃 쓰러짐"
+                center = world["lean"].pose.center * [1, 1, 0] + [rng.uniform(-30, 10), 0, 15]
+                world["lean"] = detection(*center, kind="leaning", size=(90, 40, 30))
+            elif event < .6 and movable:
+                scene[4] = "종류 바뀜"
+                key = movable[int(rng.integers(len(movable)))]
+                world[key] = replace(world[key], kind="unknown")
+
+        cover = None
+        if fault in ("arm", "hole"):
+            spots = {"목표": (x, 0), "이웃": world[near].pose.center[:2]}
+            if zone == "belt":
+                spots["놓을 자리"] = (x, 90)
+            scene[4] = str(rng.choice(list(spots)))
+            u, v = spots[scene[4]]
+            cover = (u - 22, v - 22, u + 22, v + 22)
+            lifted = False  # 관련된 자리를 가리면 YES라고 답하지 않아야 한다.
+            placed = False if scene[4] == "놓을 자리" else None
+        # blank는 검출만 비고 깊이는 온전하므로, 옮김을 깊이로 확인하면 맞는 답이다.
+        ledger.observe(world.observe(4, rng=rng, arm=cover if fault == "arm" else None,
+                                     hole=cover if fault == "hole" else None, blank=fault == "blank"))
+        lift, place = ledger.confirm_lift(name), ledger.confirm_place(name)
+        self.record(lift, lifted, tuple(scene))
+        self.record(place, placed if zone == "belt" else False, tuple(scene))
+        if fault not in ("normal", "short", "exit") or place.check is not Check.YES:
+            return
+
+        distance = float(rng.uniform(55, 120))
+        moved = distance + (float(rng.uniform(-2, 2)) if fault != "short" else -30.0)
+        ledger.belt_move(5, distance, 32.0 if fault == "short" else 3.0)
+        world.shift(moved)
+        ledger.observe(world.observe(6, rng=rng))
+        self.record(ledger.confirm_arrival(name, goal.pose.center + [distance, 0, 0]), fault != "short", tuple(scene))
+
+        edge = x + moved
+        outlet = rectangle(edge + 50, 65, edge + 100, 115)
+        ledger.belt_move(7, 155, 3)
+        if fault != "exit":
+            world.pop(target)
+            world.shift(155)
+        ledger.observe(world.observe(8, rng=rng))
+        self.record(ledger.confirm_exit(name, outlet), fault != "exit", tuple(scene))
+
+    def push(self, world, key, distance):
+        """빈 옆쪽(y)으로 민다."""
+        box = world[key]
+        world[key] = replace(box, pose=replace(box.pose, center=box.pose.center - [0, distance, 0]))
 
 
 class RandomizedLedgerTest(unittest.TestCase):
     def test_randomized_world(self):
-        rng = np.random.default_rng(241223)
-        false_yes = wrong = normal_yes = normal_total = checks = 0
+        cells = RandomCells(241223).run(2200)
+        rate = cells.normal_yes / cells.normal
+        print(f"무작위 2200회, 판정 {cells.checks}건, 잘못된 동작 {cells.wrong}건 중 YES {len(cells.false_yes)}건, "
+              f"정상 동작 YES {cells.normal_yes}/{cells.normal} ({rate:.2%})")
+        self.assertEqual(cells.false_yes, [])
+        self.assertGreaterEqual(rate, .95)
 
-        def record(verdict, truth, normal):
-            nonlocal false_yes, wrong, normal_yes, normal_total, checks
-            yes = verdict.check is Check.YES
-            false_yes += yes and not truth
-            wrong += not truth
-            normal_yes += normal and yes
-            normal_total += normal
-            checks += 1
+    def test_thresholds_have_margin(self):
+        for depth in (.7, 1.3):
+            for keep in (.6, .8):
+                with self.subTest(depth=depth, keep=keep), mock.patch.multiple(
+                        box_ledger, DEPTH_MM=box_ledger.DEPTH_MM * depth, KEEP_FRACTION=keep):
+                    cells = RandomCells(7).run(100)
+                    self.assertEqual(cells.false_yes, [])
+                    self.assertGreaterEqual(cells.normal_yes / cells.normal, .9)
 
-        trials = 2200
-        for _ in range(trials):
-            fault = rng.choice(["normal", "wrong", "double", "drop", "short", "arm",
-                                "hole", "blank", "exit"], p=[.3, .08, .08, .09, .09, .09, .09, .09, .09])
-            count = int(rng.integers(2, 7))
-            xs = np.arange(count, dtype=float) * 110 + rng.uniform(-6, 6, count)
-            world = World({i: detection(x) for i, x in enumerate(xs)})
-            target = count - 1
-            x = xs[target]
-            geometry = rng.choice(("flat", "stack", "lean"))
-            if geometry == "lean":
-                a = np.deg2rad(28)
-                c, s = np.cos(a), np.sin(a)
-                world[0] = detection(xs[0], z=38, kind="lean",
-                                     rot=np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]]))
-            if geometry == "stack":
-                world[0] = detection(x, kind="wide", size=(110, 60, 40))
-                world[target] = detection(x, z=60)
-            ledger = BoxLedger()
-            names = ledger.observe(world.observe(0, rng=rng))
-            name = names[target]
-            ledger.grip(1, name, hand(100), np.eye(4))
-            neighbor = int(rng.integers(target))
-            picked = world.pop(neighbor if fault == "wrong" else target)
-            if fault == "double":
-                world.pop(neighbor)
-            ledger.observe(world.observe(2, rng=rng,
-                                         arm=(x - 30, -20, x + 30, 20) if fault == "arm" else None,
-                                         hole=(x, 0) if fault == "hole" else None,
-                                         blank=fault == "blank"))
-            lift = ledger.confirm_lift(name)
-            normal = fault == "normal"
-            record(lift, fault not in ("wrong", "double"), normal)
-            if lift.check is not Check.YES:
-                continue
 
-            goal = detection(x, y=90)
-            ledger.move_hand(3, hand(130))
-            ledger.grip_contact(4, empty_jaw=fault == "drop")
-            ledger.place(5, name, goal.pose)
-            world[target] = (replace(picked, pose=replace(picked.pose, center=np.array([x, 45, 20])))
-                             if fault == "drop" else goal)
-            ledger.observe(world.observe(6, rng=rng))
-            place = ledger.confirm_place(name)
-            record(place, fault != "drop", normal)
-            if place.check is not Check.YES:
-                continue
-
-            distance = (110.0 if rng.integers(2) else float(rng.uniform(55, 75)))
-            delta = float(rng.uniform(-2, 2)) if fault != "short" else -30.0
-            ledger.belt_move(7, distance, 32.0 if fault == "short" else 3.0)
-            world.shift(distance + delta)
-            ledger.observe(world.observe(8, rng=rng))
-            record(ledger.confirm_arrival(name, [x + distance, 90, 20]), fault != "short", normal)
-
-            final_x = world[target].pose.center[0]
-            outlet = rectangle(final_x + 50, 65, final_x + 100, 115)
-            ledger.belt_move(9, 155, 3)
-            if fault != "exit":
-                world.pop(target)
-                world.shift(155)
-            ledger.observe(world.observe(10, rng=rng))
-            record(ledger.confirm_exit(name, outlet), fault != "exit", normal)
-
-        print(f"무작위 {trials}회, 판정 {checks}건, 잘못된 동작 {wrong}건 중 YES {false_yes}건, "
-              f"정상 동작 YES {normal_yes}/{normal_total} ({normal_yes / normal_total:.2%})")
-        self.assertEqual(false_yes, 0)
-        self.assertGreaterEqual(normal_yes / normal_total, .95)
+if __name__ == "__main__":
+    unittest.main()

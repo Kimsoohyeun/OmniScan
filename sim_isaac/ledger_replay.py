@@ -14,7 +14,7 @@ import numpy as np
 import yaml
 
 import perception
-from box_ledger import BoxLedger, Check, Detection, Observation, Region, Verdict, depth_surface
+from box_ledger import BoxLedger, Check, DepthSurface, Detection, Observation, Region, Verdict
 from config import load_config
 
 ARRIVAL_MM = 8
@@ -46,8 +46,8 @@ def decode(cfg, cam, depth, masks, tick, area):
     detections = tuple(Detection(f["type"], perception.perceived_box(f, "", cfg, area.z),
                                  mask=masks[f["mask_index"]]) for f in found)
     face = min(np.prod(sorted(size)[:2]) for size in cfg["box_types"].values())
-    return Observation(tick, detections, depth_surface(depth, cam, min_box_face_mm2=face),
-                       not perception.insufficient_depth(cfg, cam, depth, masks), area)
+    return Observation(tick, detections, DepthSurface(depth, cam, min_box_face_mm2=face), area,
+                       valid=not perception.insufficient_depth(cfg, cam, depth, masks))
 
 
 def match_source(frame, position):
@@ -92,8 +92,10 @@ def lift(before, after, index, destination):
         return Verdict(Check.UNKNOWN, "집기 전 깊이 관측이 유효하지 않습니다.")
     name = names[index]
     ledger.grip(1, name, np.eye(4), np.eye(4))
+    if destination is not None:
+        ledger.place(1, name, destination)
     ledger.observe(after)
-    return ledger.confirm_lift(name, destination=destination)
+    return ledger.confirm_lift(name)
 
 
 def synthetic(cam, before, after, raw_before, raw_after, index, destination, area):
