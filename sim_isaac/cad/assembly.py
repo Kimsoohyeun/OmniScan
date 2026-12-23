@@ -9,7 +9,7 @@ from . import arms, cameras, conveyor, specs, turntable
 from .geometry import axial_cylinder, box, cylinder, double_d, hex_prism, prism, slot
 
 
-def verify_assembly():
+def verify_assembly(*, arm_stands=None):
     results = []
 
     def clearance(name, first, second):
@@ -69,14 +69,18 @@ def verify_assembly():
     height("턴테이블 상판", platter.bounding_box().max.Z, specs.TABLE_Z)
     height("하우징과 상판 사이 틈 확보", min(specs.TABLE_HOUSING_LIMIT, housing.bounding_box().max.Z),
            housing.bounding_box().max.Z)
-    for label, white, x in zip(("Arm 1", "Arm 2"), (True, False), specs.ARM_AXES_X):
-        y = (specs.ARM_AXES_Y if white else specs.ARM2_STAND_Y) - specs.TABLE_CENTER_Y
-        stand = arms.arm(white).shape.translate((x, y, 0))
+    if arm_stands is None:
+        arm_stands = (arms.arm(True).shape, arms.arm(False).shape)
+    for label, stand, x, center_y in zip(("Arm 1", "Arm 2"), arm_stands, specs.ARM_AXES_X,
+                                         (specs.ARM_AXES_Y, specs.ARM2_STAND_Y), strict=True):
+        y = center_y - specs.TABLE_CENTER_Y
+        stand = stand.translate((x, y, 0))
         clearance(f"{label} 받침과 턴테이블 하우징", stand, housing)
         clearance(f"{label} 받침과 턴테이블 회전판", stand, platter)
         results.append({"check": f"{label} 착좌면", "expected_mm": specs.ARM_Z,
                         "passed": bool(stand.is_inside((x, y, specs.ARM_Z - 0.01)) and
                                        not stand.is_inside((x, y, specs.ARM_Z + 0.01)))})
+    results.extend(verify_arm_mounts(*arm_stands))
     height("뒤집기 받침 끝", conveyor.flip(0).shape.bounding_box().max.Z, specs.FLIP_FAR_Z)
     acrylic = box(70, 70, 3, z=specs.ACRYLIC_Z-3)
     inspect_housing = cameras.inspection(0).shape
@@ -107,6 +111,68 @@ def _overlap_volume(first, second):
         return 0.0
     overlap = first & second
     return 0.0 if not overlap else overlap.volume
+
+
+def verify_arm_mounts(white_stand, black_stand):
+    """실물 베이스와 체결 공구의 포락체를 설치 및 받침 좌표에서 확인한다."""
+    results = []
+
+    def clear(name, first, second):
+        volume = _overlap_volume(first, second)
+        results.append({"check": name, "intersection_mm3": volume, "passed": volume < 0.02})
+
+    def supported(name, contact, stand):
+        missing = abs(contact.volume - _overlap_volume(contact, stand))
+        results.append({"check": name, "missing_mm3": missing, "passed": missing < 0.02})
+
+    radius = hypot(80 / 2, 40 / 2) + 5
+    sweep = cylinder(2 * radius, 40, y=specs.TABLE_CENTER_Y, z=specs.TABLE_Z)
+    white_origin = (specs.ARM_AXES_X[0], specs.ARM_AXES_Y, 0)
+    black_origin = (specs.ARM_AXES_X[1], specs.ARM2_STAND_Y, 0)
+    clear("회전 상자와 Arm 1 받침", sweep, white_stand.translate(white_origin))
+    clear("회전 상자와 Arm 2 받침", sweep, black_stand.translate(black_origin))
+    ear_w = specs.ARM1_EAR_WIDTH
+    ear_h = specs.ARM1_EAR_THICKNESS
+    cap_center = specs.ARM1_EAR_TIP_RADIUS - ear_w / 2
+    ear = (box(cap_center, ear_w, ear_h, x=cap_center / 2, z=specs.ARM_Z)
+           + cylinder(ear_w, ear_h, x=cap_center, z=specs.ARM_Z))
+    white_base = cylinder(100, ear_h, z=specs.ARM_Z)
+    for angle in (0, 90, 180, 270):
+        white_base += ear.rotate(Axis.Z, angle)
+    for angle in (30, 45, 60):
+        base = white_base.rotate(Axis.Z, angle).translate(white_origin)
+        clear(f"회전 상자와 Arm 1 베이스 ({angle}°)", sweep, base)
+    (x_min, y_min), (x_max, y_max) = specs.ARM2_BASE_BOUNDS
+    black_base = box(x_max - x_min, y_max - y_min, specs.ARM2_BASE_HEIGHT,
+                     (x_min + x_max) / 2, (y_min + y_max) / 2, specs.ARM_Z)
+    clear("회전 상자와 Arm 2 베이스", sweep, black_base.translate(black_origin))
+    clear("Arm 2 베이스와 위치결정 턱", black_base, black_stand)
+
+    bottom = specs.ARM_TOP_BOTTOM
+    top = specs.ARM_Z
+    thickness = specs.ARM_TOP_THICKNESS
+    for angles in arms.ear_slot_angles():
+        label = f"Arm 1 {angles[0]}–{angles[1]}°"
+        clear(f"{label} M4 장공 정렬",
+              arms.ear_slot(angles, specs.CLEARANCE["M4"], bottom, thickness), white_stand)
+        clear(f"{label} Ø14 소켓 통로",
+              arms.ear_slot(angles, specs.ARM_SOCKET_D, 0, bottom), white_stand)
+        for z, face in ((bottom, "아래"), (top - 0.1, "위")):
+            bearing = (arms.ear_slot(angles, specs.ARM_WASHER_D, z, 0.1)
+                       - arms.ear_slot(angles, specs.CLEARANCE["M4"], z, 0.1))
+            supported(f"{label} Ø12 와셔 {face} 착좌면", bearing, white_stand)
+    for x, y in specs.ARM2_MOUNT_HOLES:
+        label = f"Arm 2 ({x:g}, {y:g})"
+        bore = cylinder(specs.ARM2_MOUNT_HOLE_D, thickness, x, y, bottom)
+        clear(f"{label} M4 관통 홀 정렬", bore, black_stand)
+        clear(f"{label} Ø14 소켓 통로", cylinder(specs.ARM_SOCKET_D, bottom, x, y), black_stand)
+        bearing = cylinder(specs.ARM_WASHER_D, 0.1, x, y, bottom) - bore
+        supported(f"{label} Ø12 와셔 아래 착좌면", bearing, black_stand)
+
+    axis_y = black_origin[1] + specs.ARM2_BASE_Y_OFFSET - specs.ARM2_BASE_AXIS_X
+    results.append({"check": "Arm 2 회전축 Y", "actual_mm": axis_y, "expected_mm": specs.ARM_AXES_Y,
+                    "passed": abs(axis_y - specs.ARM_AXES_Y) < 0.001})
+    return results
 
 
 def _check_cameras(clearance, minimum):

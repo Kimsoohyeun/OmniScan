@@ -3,6 +3,7 @@
 from pathlib import Path
 
 VIEWS = (("정면", 0, 0), ("측면", 90, 0), ("평면", 0, 90), ("등각", 34, 28))
+ARM_STAND_VIEWS = (("정면", 0, 0), ("아래", 0, -90), ("위", 0, 90), ("등각", 34, 28))
 PALETTE = {"PETG": (82, 159, 176), "PLA": (127, 167, 115), "TPU 95A": (234, 162, 92)}
 
 
@@ -90,7 +91,8 @@ def part_sheet(part, mesh, path, original=None):
     draw.text((27, 18), f"{part.number}  {part.name.replace('_', ' ')}", fill="#182730", font=font(28))
     extents = " × ".join(f"{value:.2f}" for value in mesh.extents)
     draw.text((27, 55), f"{extents} mm   /   출력 {part.orientation}", fill="#435767", font=font(18))
-    for index, (name, azimuth, elevation) in enumerate(VIEWS):
+    views = ARM_STAND_VIEWS if part.number == "05" else VIEWS
+    for index, (name, azimuth, elevation) in enumerate(views):
         x, y = 20 + (index % 2) * 520, 95 + (index // 2) * 355
         draw.rounded_rectangle((x, y, x + 510, y + 345), radius=12, fill="white")
         draw.text((x + 16, y + 10), name, fill="#435767", font=font(19))

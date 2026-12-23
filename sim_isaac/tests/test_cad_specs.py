@@ -45,6 +45,9 @@ class CadSpecsTests(unittest.TestCase):
 
     def test_layout_clearance_datums(self):
         self.assertAlmostEqual(specs.ARM2_STAND_Y, 167.5353, places=4)
+        self.assertEqual(specs.ARM2_MOUNT_HOLES,
+                         ((-31.75, 34.63), (31.75, 34.63), (-27.78, -35.15), (27.78, -35.15)))
+        self.assertGreaterEqual(specs.ARM2_BASE_BOUNDS[0][1] - specs.ARM2_TOP_FRONT, 5)
         self.assertEqual(specs.FLIP_ORIGIN, (125, -75))
         table_side = specs.ARM_AXES_Y + specs.ARM1_NOTCH[1]
         ramp_side = specs.FLIP_ORIGIN[1] - specs.FLIP_NOTCH[1]
@@ -104,6 +107,12 @@ class CadSpecsTests(unittest.TestCase):
         self.assertIn("19번 날개 돌출 4~5 mm", table)
         self.assertIn("M6×12 이하 볼트 사용, 나사 깊이 7.2 mm 주의", table)
         self.assertIn("TPU 95A", table)
+        arm_rows = [row for row in table.splitlines() if row.startswith("| 05 |")]
+        self.assertEqual(len(arm_rows), 2)
+        for row, fastener in zip(arm_rows, ("M4×30", "M4×35"), strict=True):
+            self.assertIn(fastener, row)
+            self.assertIn("| 30% | 0.2 mm | 4겹 이상 |", row)
+            self.assertIn("안쪽 칸 천장은 서포트 없이 브리지로 출력, 바깥 돌출부만 서포트", row)
         self.assertIn("0.2 mm", table)
         self.assertIn("07–09", table)
         platters = [part for part in specs.PARTS if part.number == "13"]
@@ -139,6 +148,13 @@ class CadGeometryTests(unittest.TestCase):
         names = {check["check"] for check in checks}
         self.assertTrue({
             "Astra S 본체와 직각 어댑터",
+            "회전 상자와 Arm 1 받침", "회전 상자와 Arm 2 받침",
+            "회전 상자와 Arm 1 베이스 (30°)", "회전 상자와 Arm 1 베이스 (45°)",
+            "회전 상자와 Arm 1 베이스 (60°)", "회전 상자와 Arm 2 베이스",
+            "Arm 1 30–60° M4 장공 정렬", "Arm 1 30–60° Ø14 소켓 통로",
+            "Arm 1 270–270° Ø12 와셔 아래 착좌면",
+            "Arm 2 (31.75, 34.63) M4 관통 홀 정렬", "Arm 2 (-27.78, -35.15) Ø14 소켓 통로",
+            "Arm 2 (27.78, -35.15) Ø12 와셔 아래 착좌면", "Arm 2 베이스와 위치결정 턱",
             "기둥과 힌지 받침 (하향 45°)", "기둥과 힌지 받침 (하향 65°)",
             "힌지 받침과 OV5640 (하향 45°)", "힌지 받침과 OV5640 (하향 65°)",
             "보조 카메라 PCB와 브래킷",

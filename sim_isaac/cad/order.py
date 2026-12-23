@@ -27,7 +27,7 @@ def order_table(parts, finger_status):
         supports = " 필요한 개구부/돌출부의 서포트는 제거 가능한 방향에서 적용." if part.supports else ""
         brim = " 브림 권장." if part.small else ""
         rows.append(f"| {part.number} | `{files[0]}` | {step} | {part.material} | "
-                    f"{part.fill}% | {part.layer_height:g} mm | 3겹 이상 | {part.qty} | {part.orientation} | "
+                    f"{part.fill}% | {part.layer_height:g} mm | {part.perimeters}겹 이상 | {part.qty} | {part.orientation} | "
                     f"{(part.notes + supports + brim).strip()} |")
     rows.extend(("", "## 주문 제외 및 검토", ""))
     rows.extend(f"- {number}번 {reason}" for number, reason in OMITTED.items())

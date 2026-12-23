@@ -25,10 +25,31 @@ TABLE_CENTER_Y = 170
 ARM_TOWER_INBOARD = 58
 ARM1_NOTCH = (-63, -82)  # X·Y가 모두 이 경계보다 작은 플랜지 모서리
 ARM1_MOVED_M5 = (-92, -70)
-# 공식 받침의 후면턱 안쪽 Y43.8, 공식 바닥판 깊이 87 mm.
-ARM2_SEAT_Y = 43.8 - 87 / 2
-ARM2_BASE_BEHIND_AXIS = 38.8353 - 21
-ARM2_STAND_Y = ARM_AXES_Y + ARM2_BASE_BEHIND_AXIS - ARM2_SEAT_Y
+ARM_TOP_THICKNESS = 10
+ARM_TOP_BOTTOM = ARM_Z - ARM_TOP_THICKNESS
+ARM_SOCKET_D = 14
+ARM_WASHER_D = 12
+ARM1_HOLE_RADII = (72.0, 75.0)
+ARM1_ARC_CENTERS = (45, 135, 225, 315)
+ARM1_ARC_TRAVEL = 15
+ARM1_SPARE_ANGLES = (90, 180, 270)
+ARM1_TOP_INBOARD = 72
+ARM1_EAR_WIDTH = 27
+ARM1_EAR_TIP_RADIUS = 86.5
+ARM1_EAR_THICKNESS = 10
+# so101_new_calib.urdf의 base_so101_v2 visual을 base_link로 변환한 실측 메시 치수.
+# 받침 로컬 X = base_link Y, 로컬 Y = 21.3 - base_link X.
+ARM2_BASE_Y_OFFSET = 21.3
+ARM2_BASE_AXIS_X = 38.8353
+ARM2_STAND_Y = ARM_AXES_Y + ARM2_BASE_AXIS_X - ARM2_BASE_Y_OFFSET
+ARM2_BASE_HOLES = ((-13.33, -31.75), (-13.33, 31.75),
+                   (56.45, -27.78), (56.45, 27.78))
+ARM2_MOUNT_HOLES = tuple((y, round(ARM2_BASE_Y_OFFSET - x, 2)) for x, y in ARM2_BASE_HOLES)
+ARM2_BASE_BOUNDS = ((-55.47, -43.34), (55.47, 43.67))
+ARM2_BASE_HEIGHT = 72.01
+ARM2_TOP_FRONT = -48.4
+ARM2_MOUNT_HOLE_D = 5.5
+ARM_STAND_PRINT_NOTES = "안쪽 칸 천장은 서포트 없이 브리지로 출력, 바깥 돌출부만 서포트."
 TRAY_CENTERS = ((-289, 115), (275, 115), (275, 191))
 INSPECTION_CENTER = (280, 30)
 ACRYLIC_Z = BELT_Z - 10
@@ -155,6 +176,7 @@ class Part:
     value: float = 0.0
     supports: bool = False
     layer_height: float = 0.2
+    perimeters: int = 3
 
     @property
     def stem(self):
@@ -174,10 +196,12 @@ PARTS = (
     Part("01", "hole_gauge", "볼트_홀게이지", (48, 14, 4), material="PLA"),
     Part("04", "pad", "공식손가락_패드20도", (13, 18, 8), qty=4,
          material="TPU 95A", fill=100, small=True, value=20),
-    Part("05", "arm1", "흰색팔_받침", (185, 204, 125), fill=55,
-         supports=True, notes="M4 장공 4개. 모서리 릴리프를 상류 벨트 끝에 맞춤. 옆 접근구에서 M4 와셔와 너트 조임. 바닥판 M5 ×4."),
-    Part("05", "arm2", "검은색팔_받침", (157, 172, 129), fill=55,
-         supports=True, notes="위치결정 턱 사이에 베이스를 놓고 돌출된 앞 상판을 클램프로 조임. 짧아진 플랜지는 턴테이블 쪽. 바닥판 M5 ×4."),
+    Part("05", "arm1", "흰색팔_받침", (174, 204, 125), fill=30, perimeters=4,
+         notes="45° 방향 원호 장공 4개, 예비 축 방향 장공 3개. M4×30·Ø12 큰 와셔·너트 4세트, "
+               "책상에 고정하기 전에 바닥에서 Ø14 소켓으로 조임. 바닥판 M5 ×4. " + ARM_STAND_PRINT_NOTES),
+    Part("05", "arm2", "검은색팔_받침", (157, 172, 129), fill=30, perimeters=4,
+         notes="좌우·뒤 위치결정 턱, Ø5.5 관통 홀 4개. M4×35 접시머리·와셔·너트 4세트, "
+               "책상에 고정하기 전에 바닥에서 Ø14 소켓으로 조임. 바닥판 M5 ×4. " + ARM_STAND_PRINT_NOTES),
     *(Part("06a", "clip", f"케이블_클립{d}", (d + 14, 12, d/2 + 3 + ((d/2 + 2)**2 - (d*0.315)**2)**0.5), qty=2, small=True,
            orientation=SIDE, value=d, notes="얇은 케이블타이로 평면 받침에 고정.") for d in (4, 5, 6, 8)),
     Part("10", "assist", "보조카메라_브래킷", (45, 43, 40.36), supports=True,

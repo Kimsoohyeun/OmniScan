@@ -167,6 +167,8 @@ def audit(part, stl, step=None, model=None):
 
 
 def main():
+    from build123d import import_step
+
     from .assembly import verify_assembly
     from .fingers import FINGER_PARTS, inspect_candidate, modify
     from .models import build
@@ -176,10 +178,12 @@ def main():
     parser.add_argument("--source", type=Path, help="원본 대비 손가락의 불리언 검증 재실행")
     parser.add_argument("--report", type=Path, help="검증 리포트 경로")
     args = parser.parse_args()
-    report = []
+    report, arm_stands = [], {}
     for part in PARTS:
         stl, step = (args.directory / name for name in part.files)
         report.append(audit(part, stl, step, build(part)))
+        if part.key in ("arm1", "arm2"):
+            arm_stands[part.key] = import_step(step)
     fingers_ordered = any((args.directory / part.files[0]).exists() for part in FINGER_PARTS.values())
     for key, part in FINGER_PARTS.items():
         source_dir = args.directory if fingers_ordered else args.directory / "review"
@@ -202,7 +206,7 @@ def main():
         if not result["passed"] and not fingers_ordered:
             print(f"경고 · {part.stem} 발주 보류 · {', '.join(result['failures'])}", flush=True)
         report.append(result)
-    report.extend(verify_assembly())
+    report.extend(verify_assembly(arm_stands=(arm_stands["arm1"], arm_stands["arm2"])))
     (args.report or args.directory / "verification_report.json").write_text(
         json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
     return int(not all(item["passed"] for item in report if item.get("required", True)))
