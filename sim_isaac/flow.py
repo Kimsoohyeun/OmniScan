@@ -240,10 +240,12 @@ class Recorder:
     def marked_top(self) -> np.ndarray:
         """집을 박스를 색으로 칠한 상부 영상. 상부 카메라의 인스턴스 분할 정답으로 칠한다."""
         shot = self.cell.shoot("top", segment=True)
-        ids, labels = shot["seg"]
-        mask = np.isin(ids, [k for k, v in labels.items() if f"/Boxes/{self.box}/" in v])
         out = shot["rgb"].copy()
-        out[mask] = (0.45 * out[mask] + 0.55 * np.array([255, 0, 255])).astype(np.uint8)
+        seg = shot.get("seg")
+        if seg is not None:
+            ids, labels = seg
+            mask = np.isin(ids, [k for k, v in labels.items() if f"/Boxes/{self.box}/" in v])
+            out[mask] = (0.45 * out[mask] + 0.55 * np.array([255, 0, 255])).astype(np.uint8)
         return out
 
     def save(self, success: bool, task: str) -> None:
@@ -254,6 +256,19 @@ class Recorder:
             joints=np.array(self.q), targets=np.array(self.target), frames=np.array(self.frames),
             frame_ticks=np.array(self.frame_ticks), success=success, task=task, box=self.box, fps_joints=30, fps_frames=RECORD_HZ,
         )
+
+
+def box_answer(cell: CellPort, name: str) -> dict | None:
+    """시뮬레이션 정답(상품·바코드·파손)을 돌려준다. 정답이 없는 셀이면 None."""
+    meta = getattr(cell, "meta", None)
+    if not isinstance(meta, dict):
+        return None
+    entry = meta.get(name)
+    if not isinstance(entry, dict):
+        return None
+    if not any(k in entry for k in ("product", "barcode", "damage", "damage_face")):
+        return None
+    return entry
 
 
 # ---- 동작 ----
@@ -328,6 +343,10 @@ class Flow:
 
     def let_go(self, name: str) -> None:
         self.held.pop(name, None)
+
+    def answer(self, name: str) -> dict | None:
+        """상자의 시뮬레이션 정답(상품·바코드·파손). 정답이 없으면 None."""
+        return box_answer(self.cell, name)
 
     def confirmed_pose(self, ask: Ask, name: str, *, arm: ArmPort | None = None) -> Box | None:
         verdict = self.cell.confirm(ask, name, arm=arm)
@@ -911,11 +930,14 @@ class Flow:
             above = (np.hypot(pts[..., 0] - tt[0], pts[..., 1] - tt[1]) < radius) & (pts[..., 2] > self.z0 + 1.5) & (pts[..., 2] < self.z0 + 150)
             mask = self.largest(closer & above & np.isfinite(shot["depth"]))
             by_color = self.largest((np.abs(rgb.astype(int) - bg["rgb"].astype(int)).sum(axis=2) > 45) & self.color_roi(cam, rgb.shape))
-            ids, labels = shot["seg"]
-            truth = np.isin(ids, [i for i, v in labels.items() if f"/Boxes/{name}/" in v])
-
-            def iou(m):
-                return float((m & truth).sum() / max(1, (m | truth).sum()))
+            seg = shot.get("seg")
+            if seg is not None:
+                ids, labels = seg
+                truth = np.isin(ids, [i for i, v in labels.items() if f"/Boxes/{name}/" in v])
+                iou_depth = round(float((mask & truth).sum() / max(1, (mask | truth).sum())), 3)
+                iou_color = round(float((by_color & truth).sum() / max(1, (by_color | truth).sum())), 3)
+            else:
+                iou_depth = iou_color = None
 
             ys, xs = np.nonzero(mask)
             bbox = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())] if len(xs) else None
@@ -926,12 +948,14 @@ class Flow:
                 code = decode([cv2.resize(part, None, fx=2, fy=2, interpolation=cv2.INTER_CUBIC), part])
             img = save(f"stage3/{name}/view{k:02d}.png", rgb)
             cv2.imwrite(str(OUT / f"stage3/{name}/view{k:02d}_mask.png"), mask.astype(np.uint8) * 255)
-            views.append({"angle": 30 * k, "image": img, "bbox": bbox, "iou": round(iou(mask), 3),
-                          "iou_color": round(iou(by_color), 3), "code": code, "rgb": rgb, "mask": mask})
+            views.append({"angle": 30 * k, "image": img, "bbox": bbox, "iou": iou_depth,
+                          "iou_color": iou_color, "code": code, "rgb": rgb, "mask": mask})
         self.rotate_turntable(-self.cell.turn_angle)  # 처음 각도로 되돌린다
-        ious, colors = [v["iou"] for v in views], [v["iou_color"] for v in views]
-        log("Stage 3", f"{name} 12방향 촬영과 자동 라벨 (깊이 차이): 정답 분할과의 IoU 평균 {np.mean(ious):.3f}, 최소 {min(ious):.3f}. "
-                      f"비교용 색 차이 라벨은 평균 {np.mean(colors):.3f}. 바코드를 읽은 방향 {[v['angle'] for v in views if v['code']]}",
+        ious = [v["iou"] for v in views if v.get("iou") is not None]
+        colors = [v["iou_color"] for v in views if v.get("iou_color") is not None]
+        iou_text = (f"정답 분할과의 IoU 평균 {np.mean(ious):.3f}, 최소 {min(ious):.3f}. "
+                    f"비교용 색 차이 라벨은 평균 {np.mean(colors):.3f}. " if ious and colors else "")
+        log("Stage 3", f"{name} 12방향 촬영과 자동 라벨 (깊이 차이): {iou_text}바코드를 읽은 방향 {[v['angle'] for v in views if v['code']]}",
             box=name, ious=ious, ious_color=colors, codes=[v["code"] for v in views])
         return views
 
@@ -1094,9 +1118,13 @@ class Flow:
         return True
 
     def outcome(self, name: str, result: str, note: str = "") -> None:
-        m = self.cell.meta[name]
-        self.outcomes.append({"box": name, "product": m["product"], "barcode": m["barcode"], "damage": m.get("damage"),
-                              "damage_face": m.get("damage_face"), "result": result, "note": note})
+        ans = self.answer(name)
+        row = {"box": name}
+        if ans is not None:
+            row |= {"product": ans.get("product"), "barcode": ans.get("barcode"),
+                    "damage": ans.get("damage"), "damage_face": ans.get("damage_face")}
+        row |= {"result": result, "note": note}
+        self.outcomes.append(row)
 
     def dropped(self, name: str, phase: str) -> None:
         """든 박스를 놓쳤을 때: 팔을 빼고, 트레이 안에 떨어졌으면 다음 판단에 맡기고, 밖이면 사람이 치운 것으로 처리한다."""
@@ -1157,7 +1185,10 @@ class Flow:
         if any(s.get("reason") == "unusable_photo" for s in shown) and verdict["result"] in ("normal", "barcode_damage", "hold"):
             verdict = {"result": "hold", "product": self.db.get(code), "reason": "unusable_photo"}
         app_txt = f"{appearance[0]} ({appearance[1]:.3f})" if appearance[1] is not None else "판정 불가"
-        log("판정", f"{name}(상품 {self.cell.meta[name]['product']}, 바코드 {self.cell.meta[name]['barcode']}): "
+        ans = self.answer(name)
+        who = (f"{name}(상품 {ans['product']}, 바코드 {ans['barcode']})"
+               if ans is not None and "product" in ans and "barcode" in ans else name)
+        log("판정", f"{who}: "
                    f"검사 카메라 {[s['face'] + ' ' + s['result'] for s in shown]}, 스캔 카메라 {scan_code or '못 읽음'}, "
                    f"외관 {app_txt} → {verdict['result']}",
             box=name, verdict=verdict, scan_code=scan_code, shown=shown, appearance=appearance)
