@@ -1,0 +1,43 @@
+# 이 파일을 복사한 뒤 팔별 실측값을 입력한다. null은 실측 필요.
+# 배열 순서: shoulder_pan, shoulder_lift, elbow_flex, wrist_flex, wrist_roll, gripper
+# 상대 경로는 이 YAML 파일이 있는 폴더 기준이다.
+arms:
+  arm1:
+    port: null  # /dev/serial/by-id/ 아래에서 흰색 팔의 USB 어댑터 확인
+    robot_id: arm1  # lerobot-calibrate에서 똑같은 ID 사용
+    mapping: arm1.joint-map.json  # map 명령이 생성
+    model_reference_deg: null  # 각도 6개로 이뤄진 두 기준 자세
+    axis_xy_mm: [null, null]  # 셀 좌표에서 어깨 회전축 위치
+    facing_deg: null  # 모델 기준 앞 방향
+    base_z_mm: null  # 팔 받침 윗면 높이
+    urdf: null  # 비우면 SO101_DIR 등의 공식 URDF 사용
+    park_pan_deg: null  # 대기 자세의 어깨 회전각
+    limits:
+      park_rad_s: null  # jog·park 최고 명령 속도, 0.2 rad/s 이하
+      max_step: null  # 연속 목표 사이 허용 변화량 6개, LeRobot 도 및 그리퍼 0~100 단위
+      tracking_deg: null  # 모델 각도 오차 5개(°), 그리퍼 제외
+      tracking_s: null  # 추종 오차 허용 시간(초)
+      read_failures: null  # 연속 읽기 실패 허용 기준(이 횟수에 도달하면 정지)
+      load: null  # 모터 6개의 Present_Load 절댓값 한도
+      temperature_c: null  # 모터 온도 정지 기준, 소프트웨어 입력 상한 60°C
+      gripper_torque_limit: null  # STS3215 Torque_Limit 원시 단위, 1~1000
+
+  arm2:
+    port: null  # /dev/serial/by-id/ 아래에서 검은색 팔의 USB 어댑터 확인
+    robot_id: arm2
+    mapping: arm2.joint-map.json
+    model_reference_deg: null
+    axis_xy_mm: [null, null]
+    facing_deg: null
+    base_z_mm: null
+    urdf: null
+    park_pan_deg: null
+    limits:
+      park_rad_s: null
+      max_step: null
+      tracking_deg: null
+      tracking_s: null
+      read_failures: null
+      load: null
+      temperature_c: null
+      gripper_torque_limit: null
