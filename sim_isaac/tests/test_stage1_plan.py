@@ -1,21 +1,25 @@
+import contextlib
 import itertools
 import sys
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import Mock, patch
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from belt_split import split_options
-from cell_logic import PUSH_GAP, Box, Grasp, Push, Tray, pushes
+from cell_logic import PUSH_GAP, Box, Grasp, Push, Tray, _overlap_depth, moved, push_allowances, pushes
 from config import load_config
 from hand_clear import overlap
+from push_learn import PlanSim
 from replay_rgbd import Replay
 from so101 import (FIXED_FINGER_X, JAW_CLOSED, JAW_ORIGIN_RPY, JAW_ORIGIN_XYZ, So101, finger_spec, hand_parts,
                    load_joints, model_dir, rpy_matrix)
 from stage1_plan import FORK_HEIGHT, Stage1Planning, stall_action
+from test_reference_photos import load_flow_line
 
 
 class BeltGuardTest(unittest.TestCase):
@@ -39,11 +43,153 @@ class StallActionTest(unittest.TestCase):
         for human, last in ((True, "human"), (False, "give_up")):
             self.assertEqual([stall_action(n, human, True) for n in (3, 2, 1, 0)], ["ready_first"] * 3 + [last])
 
+    def test_finished_boxes_go_before_human_only_when_retry_is_on(self):
+        self.assertEqual(stall_action(1, True, True, done_left=True), "ready_first")
+        self.assertEqual(stall_action(0, True, True, done_left=True), "exit_done")
+        self.assertEqual(stall_action(0, True, False, done_left=True), "human")
+
     def test_only_real_setup_turns_it_on(self):
         root = Path(__file__).resolve().parents[1]
         line, real = (load_config(root / f"workcell_{n}.yaml") for n in ("line", "real_setup"))
         self.assertFalse(line.get("stage1", {}).get("retry_after_ready", False))
         self.assertTrue(real["stage1"]["retry_after_ready"])
+
+
+class StallExitTest(unittest.TestCase):
+    """판정이 끝난 상자가 벨트 끝에 걸려 Arm 1이 막혔을 때의 run_line 흐름."""
+
+    def stalled_line(self, done_x=184.7, *, human=True, safe=True, exits=True, dx=2.0):
+        self.module = module = load_flow_line()
+        line = module.LineFlow.__new__(module.LineFlow)
+        line.cfg = {"stage1": {"retry_after_ready": True}}
+        line.basic = line.stage1_only = line.sensor_plan = line.no_push = False
+        line.human_remove = human
+        line.perception = "gt"
+        line.cell = SimpleNamespace(ticks=0)
+        line.done, line.finished = {"done"}, set()
+        line.table_job, line.buffered = None, []
+        line.box_pick_fails, line._stage1_ticks = {}, 0
+        todo = Box("todo", 0, np.array([-43., 0., 20.]), np.eye(3), (50, 40, 40))
+        done = replace(todo, id="done", center=np.array([done_x, 0., 20.]))
+        line.film = Mock(return_value=contextlib.nullcontext())
+        line.check_lost = Mock()
+        line.reinduct_buffered = Mock(return_value=False)
+        line.belt_boxes = lambda: [b for b in (todo, done) if b.id not in line.finished]
+        line.lined_up = lambda boxes: dict.fromkeys((b.id for b in boxes), False)
+        line.stage1_step = Mock(return_value="stuck")
+        line._todo_safe_after_belt = Mock(return_value=safe)
+        line.loose_front = line.arm2_direct = Mock(return_value=None)
+        line.hand_off = line.set_aside = line.clear_scan = Mock(return_value=False)
+        line.human_remove_one = Mock(side_effect=lambda *_: line.finished.add("todo"))
+
+        def run_belt(stop, reason, ref=None, limit_s=10.0, *, distance_mm=None):
+            if exits or distance_mm is None:
+                line.finished.add("done")
+            return dx
+
+        line.run_belt = Mock(side_effect=run_belt)
+        return line
+
+    def run_line(self, line):
+        with patch.object(self.module.args, "boxes", 1, create=True):
+            line.run_line()
+
+    def test_replans_after_finished_box_leaves(self):
+        for dx in (2.0, 0.0):  # 기준 상자가 걸려 이동량이 0으로 재져도, 나갔으면 다시 계획한다
+            with self.subTest(dx=dx):
+                line = self.stalled_line(dx=dx)
+                self.run_line(line)
+                self.assertAlmostEqual(line.run_belt.call_args.kwargs["distance_mm"], 7.3)
+                # 정지 오차 여유는 실제로 돌리는 거리 위에 더 본다
+                self.assertAlmostEqual(line._todo_safe_after_belt.call_args.args[1], 7.3)
+                self.assertEqual([[b.id for b in c.args[0]] for c in line.stage1_step.call_args_list], [["todo", "done"], ["todo"]])
+                line.human_remove_one.assert_called_once()
+
+    def test_box_already_past_exit_line_still_moves_forward(self):
+        line = self.stalled_line(done_x=188.0)
+        self.run_line(line)
+        self.assertAlmostEqual(line.run_belt.call_args_list[0].kwargs["distance_mm"], 6.0)
+
+    def test_unsafe_move_calls_human_without_running_belt(self):
+        line = self.stalled_line(safe=False)
+        self.run_line(line)
+        self.assertEqual(line.stage1_step.call_count, 1)
+        line.human_remove_one.assert_called_once()
+
+    def test_without_human_other_recovery_and_final_discharge_remain(self):
+        """돌리지 못했으면 clear_scan을 시도하고, 돌렸는데 안 나갔으면 되풀이하지 않는다. 끝낼 때는 언제나 내보낸다."""
+        for safe, tries_clear in ((False, True), (True, False)):
+            with self.subTest(safe=safe):
+                line = self.stalled_line(human=False, safe=safe, exits=False)
+                line.clear_scan = Mock(return_value=False)
+                self.run_line(line)
+                self.assertEqual(line.clear_scan.called, tries_clear)
+                self.assertEqual(line.finished, {"done"})
+
+    def test_no_room_keeps_its_own_recovery(self):
+        line = self.stalled_line()
+        line.stage1_step = Mock(return_value="no_room")
+        line.make_room, line.push_options = Mock(return_value=False), Mock(return_value=[])
+        line.exit_done_after_stall = Mock(side_effect=AssertionError("make_room이 이미 확인한 이동"))
+        self.run_line(line)
+
+
+class TouchingPushTest(unittest.TestCase):
+    target = Box("target", 0, np.array([0., 0., 20.]), np.eye(3), (50, 40, 40))
+
+    def allowed(self, side, distances=(20,), goal=19, **kw):
+        return bool(pushes([self.target, side], Tray(200., 0., 0.), 22., 14.3, (16, 24), 16.,
+                           graspable=lambda b, _: b.id == "target" and b.center[0] >= goal,
+                           distances=distances, fork_thickness=8, **kw))
+
+    def side(self, x, y, **kw):
+        return replace(self.target, id="side", center=np.array([x, y, 20.]), **kw)
+
+    def test_push_along_neighbor_respects_initial_overlap(self):
+        self.assertTrue(self.allowed(self.side(0, 38.8)))  # 시작부터 1.2mm 겹친 옆면을 따라 민다
+        self.assertTrue(self.allowed(self.side(52, 39.2)))  # 처음에는 떨어져 있고 민 뒤에도 기본 허용 한도 이내
+        self.assertFalse(self.allowed(self.side(52, 38.0)))  # 떨어진 이웃에 새로 2mm 파고든다
+        self.assertFalse(self.allowed(self.side(49.25, 38.5)))  # 처음엔 0.75mm, 민 뒤엔 1.5mm
+        self.assertFalse(self.allowed(self.side(0, 36.9)))  # 3mm 넘는 겹침은 인지 오차로 보지 않는다
+
+    def test_leaning_or_raised_neighbor_gets_no_extra_allowance(self):
+        flat = self.side(0, 38.0)  # 2mm 겹쳐 보임
+        self.assertAlmostEqual(push_allowances([self.target, flat], 0.)[frozenset(("target", "side"))], 2.5)
+        leaning = replace(flat, rot=rpy_matrix(np.radians(35), 0., 0.))
+        raised = replace(flat, center=np.array([0., 38.0, 50.]))
+        for other in (leaning, raised):
+            self.assertEqual(push_allowances([self.target, other], 0.), {})
+
+    def test_allowance_does_not_grow_with_each_lookahead_step(self):
+        """떨어져 있던 비스듬한 이웃 쪽으로 두 번 나눠 밀어도 기본 허용값보다 깊이 들어가지 않는다."""
+        # 이웃의 옆면이 1도 기울어 있다. 처음에는 떨어져 있고 20mm 밀면 0.80mm, 40mm 밀면 1.15mm 겹친다
+        tilt = np.radians(1)
+        face = np.array([100.04, 19.985 - np.tan(tilt) * 100.04])
+        side = replace(self.target, id="side", size=(150, 40, 40), rot=rpy_matrix(0., 0., -tilt),
+                       center=np.array([*(face + 20 * np.array([np.sin(tilt), np.cos(tilt)])), 20.]))
+        depths = {x: _overlap_depth(moved(self.target, np.array([x, 0.])).footprint(), side.footprint()) for x in (0., 20., 40.)}
+        self.assertLess(depths[0.], 0)
+        self.assertAlmostEqual(depths[20.], 0.80, places=1)
+        self.assertAlmostEqual(depths[40.], 1.15, places=1)
+        self.assertTrue(self.allowed(side, goal=19))
+        self.assertFalse(self.allowed(side, goal=39, lookahead=1))
+
+    def test_finished_box_blocks_push_in_recorded_stall(self):
+        cfg = load_config("workcell_stage2_fast.yaml")
+        real = load_config("workcell_real_setup.yaml")
+        cfg["stage1"] = dict(real["stage1"])
+        cfg["arm1"] = dict(real["arm1"], park_pan=90, pusher=None)
+        cfg["belt"] = dict(real["belt"], length=450, width=150, downhill_deg=2.7)
+        plan = PlanSim(cfg, lookahead=1)
+        plan.cfg = cfg
+        todo = [
+            Box("pile1", 1, np.array([-43.4, -9.6, 83.]),
+                np.array([[.9992, .0393, 0.], [-.0393, .9992, 0.], [0., 0., 1.]]), (150, 40, 40)),
+            Box("pile2", 3, np.array([-26.3, 30.2, 83.]), np.eye(3), (80, 40, 40)),
+        ]
+        done = Box("pile4", 2, np.array([184.7, .5, 83.]), rpy_matrix(0., 0., np.radians(1.64)), (50, 40, 40))
+        self.assertFalse(plan.push_options([*todo, done], todo))
+        self.assertEqual({p.box_id for p in plan.push_options(todo, todo)}, {"pile1"})
 
 
 class NarrowBeltTest(unittest.TestCase):
