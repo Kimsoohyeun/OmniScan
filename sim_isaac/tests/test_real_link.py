@@ -19,6 +19,7 @@ import tempfile
 import threading
 import time
 import unittest
+import unittest.mock
 import warnings
 
 import numpy as np
@@ -666,13 +667,131 @@ class RealLinkTest(unittest.TestCase):
                 try:
                     with rl.RemoteMotion("127.0.0.1", proxy_stop.port, timeout_s=1.0, enable_heartbeat=False) as remote:
                         remote.belt_run(1)
-                        remote.belt_stop()  # 첫 시도 끊김 -> 자동 재연결 후 정지 성공
+                        # 첫 시도에서 끊겨도 다시 이어 세운다. 언제 섰는지 알 수 없으므로 조용히 성공하지 않는다
+                        with self.assertRaises(rm.MotionStoppedError):
+                            remote.belt_stop()
                         self.assertEqual(fake.belt_target, 0)
                         self.assertTrue(proxy_stop.dropped_once)
                 finally:
                     proxy_stop.close()
         finally:
             mot_ctrl.close()
+
+    def test_slow_link_and_mid_frame_stall_deliver_whole_image(self) -> None:
+        """영상 한 장이 1초 넘게 걸리고 도중에 0.5초 멈춰도 앞부분을 잃지 않는다."""
+        image = np.random.default_rng(1).integers(0, 255, (1944, 2592, 3), dtype=np.uint8)
+
+        class BigCamera:
+            camera_names, open_cameras = ["inspect"], []
+
+            def shoot(self, name, **_):
+                return dict(rgb=image, timestamp=0.0, hfov=60.0, rectified=True, warnings=[], res=(2592, 1944))
+
+        def pump(src: socket.socket, dst: socket.socket, slow: bool) -> None:
+            sent = 0
+            try:
+                while data := src.recv(65536):
+                    dst.sendall(data)
+                    if slow:
+                        time.sleep(0.5 if sent < 5_000_000 <= sent + len(data) else len(data) / 20e6)
+                    sent += len(data)
+            except OSError:
+                pass
+            rl._close_quiet(src)
+            rl._close_quiet(dst)
+
+        with rl.JetsonLinkServer(port=0, cameras=BigCamera()) as srv, socket.create_server(("127.0.0.1", 0)) as relay:
+            relay.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+
+            def bridge() -> None:
+                near, _ = relay.accept()
+                far = socket.create_connection(srv.address)
+                far.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 65536)
+                threading.Thread(target=pump, args=(near, far, False), daemon=True).start()
+                pump(far, near, True)
+
+            threading.Thread(target=bridge, daemon=True).start()
+            with rl.RemoteCameras("127.0.0.1", relay.getsockname()[1]) as remote:
+                start = time.monotonic()
+                shot = remote.shoot("inspect")
+                self.assertGreater(time.monotonic() - start, 1.0)
+            np.testing.assert_array_equal(shot["rgb"], image)
+
+    def test_command_after_lease_expired_is_rejected(self) -> None:
+        """감시 시간이 끝나 세우는 사이에 도착한 켜기 명령을 실행하지 않는다."""
+        mot_ctrl, fake = _make_motion_controller()
+        real_stop, stopping = mot_ctrl.stop_all, threading.Event()
+
+        def slow_stop() -> None:
+            real_stop()
+            stopping.set()
+            time.sleep(0.4)
+
+        mot_ctrl.stop_all = slow_stop  # type: ignore[method-assign]
+        try:
+            with rl.JetsonLinkServer(port=0, motion=mot_ctrl, motion_lease_s=0.3) as srv:
+                remote = rl.RemoteMotion(*srv.address, timeout_s=1.5, heartbeat_interval_s=0.05)
+                remote.connect()
+                remote.pause_heartbeat()
+                self.assertTrue(stopping.wait(2.0))
+                with self.assertRaises(rm.MotionError):
+                    remote.belt_run(1)
+                time.sleep(0.6)
+                self.assertEqual(fake.belt_target, 0)
+                remote.close()
+        finally:
+            mot_ctrl.stop_all = real_stop  # type: ignore[method-assign]
+            mot_ctrl.close()
+
+    def test_command_already_running_when_lease_expires_is_stopped_again(self) -> None:
+        """조종권을 확인받은 명령이 정지보다 늦게 아두이노에 닿아도 다시 세운다."""
+        mot_ctrl, fake = _make_motion_controller()
+        real_run, entered = mot_ctrl.belt_run, threading.Event()
+
+        def late_run(direction: int, speed_cmd: int | None = None) -> int:
+            entered.set()
+            time.sleep(0.8)
+            return real_run(direction, speed_cmd=speed_cmd)
+
+        mot_ctrl.belt_run = late_run  # type: ignore[method-assign]
+        try:
+            with rl.JetsonLinkServer(port=0, motion=mot_ctrl, motion_lease_s=0.3) as srv:
+                remote = rl.RemoteMotion(*srv.address, timeout_s=3.0, heartbeat_interval_s=0.05)
+                remote.connect()
+                worker = threading.Thread(target=lambda: self.assertRaises(rm.MotionError, remote.belt_run, 1), daemon=True)
+                worker.start()
+                self.assertTrue(entered.wait(2.0))
+                remote.pause_heartbeat()
+                session = srv._motion_owner
+                self.assertTrue(_wait_until(lambda: session.running == 0, timeout_s=3.0))
+                self.assertTrue(_wait_until(lambda: srv._motion_stopping == 0, timeout_s=3.0))
+                self.assertEqual(fake.belt_target, 0)
+                worker.join(timeout=2.0)
+                remote.close()
+        finally:
+            mot_ctrl.close()
+
+    def test_belt_stopped_by_lost_link_is_reported(self) -> None:
+        mot_ctrl, fake = _make_motion_controller()
+        try:
+            with rl.JetsonLinkServer(port=0, motion=mot_ctrl, motion_lease_s=0.3) as srv:
+                with rl.RemoteMotion(*srv.address, timeout_s=1.5, heartbeat_interval_s=0.05) as remote:
+                    remote.belt_run(1)
+                    remote.pause_heartbeat()
+                    self.assertTrue(_wait_until(lambda: fake.belt_target == 0))
+                    remote.resume_heartbeat()
+                    with self.assertRaises(rm.MotionStoppedError):
+                        remote.belt_stop()
+                    remote.belt_run(1)  # 한 번 알린 뒤에는 다시 쓸 수 있다
+                    self.assertEqual(fake.belt_target, 50)
+                    remote.belt_stop()
+                    self.assertEqual(fake.belt_target, 0)
+        finally:
+            mot_ctrl.close()
+
+    def test_open_remote_reads_example_settings(self) -> None:
+        cams, motion = rl.open_remote(SIM_ISAAC / "real" / "link.example.yaml")
+        self.assertEqual((cams._timeout_s, motion._timeout_s, motion._hb_s), (30.0, 2.0, 0.25))
 
     def test_auth_token_required_for_non_loopback_and_wrong_token_rejected(self) -> None:
         mot_ctrl, _ = _make_motion_controller()
@@ -714,12 +833,12 @@ class RealLinkTest(unittest.TestCase):
     def test_corrupted_header_oversized_payload_and_bad_dtype_rejected(self) -> None:
         cam_mgr, _ = _make_camera_manager()
         try:
-            with rl.JetsonLinkServer(host="127.0.0.1", port=0, cameras=cam_mgr, max_header_bytes=512, max_payload_bytes=1024) as srv:
+            with rl.JetsonLinkServer(host="127.0.0.1", port=0, cameras=cam_mgr) as srv:
                 host, port = srv.address
                 # 1) 헤더 길이 0 / 한도 초과 / 깨진 JSON
                 for raw in (
                     struct.pack("!I", 0),
-                    struct.pack("!I", 9999),
+                    struct.pack("!I", rl.MAX_HEADER_BYTES + 1),
                     struct.pack("!I", 8) + b"{broken!",
                 ):
                     with socket.create_connection((host, port), timeout=1.0) as s:
@@ -735,7 +854,7 @@ class RealLinkTest(unittest.TestCase):
 
                 # 2) 인증 후 잘못된 blobs(크기 초과 / shape 불일치 / 금지 dtype) 거절
                 bad_blobs = [
-                    [{"key": "x", "dtype": "uint8", "shape": [2048], "nbytes": 2048}],  # > 1024B
+                    [{"key": "x", "dtype": "uint8", "shape": [2048], "nbytes": 2048}],  # 요청에는 배열을 받지 않는다
                     [{"key": "x", "dtype": "uint8", "shape": [10], "nbytes": 99}],      # shape != nbytes
                     [{"key": "x", "dtype": "object", "shape": [4], "nbytes": 32}],      # 금지 dtype
                 ]

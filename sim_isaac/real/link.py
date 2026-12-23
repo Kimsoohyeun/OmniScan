@@ -6,8 +6,8 @@
 """
 from __future__ import annotations
 
-import argparse, hashlib, hmac, ipaddress, json, math, os, secrets, select, signal, socket, struct, sys, threading, time
-from contextlib import ExitStack
+import argparse, hashlib, hmac, ipaddress, json, logging, math, os, secrets, select, signal, socket, struct, sys, threading, time
+from contextlib import ExitStack, nullcontext
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, TextIO
@@ -22,13 +22,18 @@ from real.motion import (
     MotionTimeoutError, NotHomedError, ProtocolError, WrongDeviceError,
 )
 
+logger = logging.getLogger(__name__)
+
 PROTO_VER, DEFAULT_PORT = 1, 18700
 DEFAULT_MOTION_LEASE_S, DEFAULT_HEARTBEAT_S = 1.0, 0.25
-DEFAULT_CAMERA_TIMEOUT_S, DEFAULT_MOTION_TIMEOUT_S = 5.0, 2.0
+# 카메라를 처음 여는 데 10초, 다시 열기까지 한 번 더 걸릴 수 있다. 랜선이 빠진 것은 연결 유지 확인이 따로 알아낸다
+DEFAULT_CAMERA_TIMEOUT_S, DEFAULT_MOTION_TIMEOUT_S = 30.0, 2.0
+_STALL_S = 5.0  # 보내거나 받는 도중 이 시간 동안 한 바이트도 움직이지 않으면 끊긴 것으로 본다
+_SEND_CHUNK = 256 * 1024
 MAX_HEADER_BYTES, DEFAULT_MAX_PAYLOAD_BYTES = 64 * 1024, 64 * 1024 * 1024
 _HDR = struct.Struct("!I")
 _DTYPES = {"uint8": np.dtype("<u1"), "float32": np.dtype("<f4")}
-_LONG_OPS = frozenset({"belt_move", "home", "turn_to"})
+_STOP_OPS = frozenset({"belt_stop", "stop_all"})
 
 
 class LinkError(RuntimeError): ...
@@ -69,15 +74,30 @@ def _close_quiet(sock: socket.socket | None) -> None:
             pass
 
 
-def _sock_closed(sock: socket.socket) -> bool:
+def _tune(sock: socket.socket) -> None:
+    """작은 명령을 바로 보내고, 랜선이 빠지면 약 5초 안에 연결 오류가 나게 한다."""
+    sock.settimeout(_STALL_S)
+    for level, name, value in (
+        (socket.IPPROTO_TCP, "TCP_NODELAY", 1), (socket.SOL_SOCKET, "SO_KEEPALIVE", 1), (socket.IPPROTO_TCP, "TCP_KEEPIDLE", 2),
+        (socket.IPPROTO_TCP, "TCP_KEEPINTVL", 1), (socket.IPPROTO_TCP, "TCP_KEEPCNT", 3), (socket.IPPROTO_TCP, "TCP_USER_TIMEOUT", int(_STALL_S * 1000)),
+    ):
+        if hasattr(socket, name):
+            sock.setsockopt(level, getattr(socket, name), value)
+
+
+def _wait_readable(sock: socket.socket, timeout_s: float) -> bool:
+    """프레임이 시작되기를 기다린다. 프레임 중간에서 시간이 끝나 앞부분을 잃는 일이 없도록 읽기와 나눈다."""
     try:
-        if not select.select([sock], [], [], 0)[0]:
-            return False
-        return sock.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
-    except BlockingIOError:
-        return False
-    except OSError:
-        return True
+        return bool(select.select([sock], [], [], timeout_s)[0])
+    except ValueError as exc:  # 다른 스레드가 이미 닫았다
+        raise OSError("연결이 닫혔습니다.") from exc
+
+
+def _send_all(sock: socket.socket, data: bytes) -> None:
+    """sendall의 제한 시간은 전체 전송에 걸려 느린 회선의 큰 영상이 끊긴다. 조각마다 진행을 확인한다."""
+    view = memoryview(data)
+    while view:
+        view = view[sock.send(view[:_SEND_CHUNK]):]
 
 
 def is_loopback_host(host: str) -> bool:
@@ -145,9 +165,9 @@ def send_frame(sock: socket.socket, header: dict[str, Any], blobs: list[tuple[st
     hb = json.dumps(hdr, separators=(",", ":"), ensure_ascii=False, allow_nan=False).encode("utf-8")
     if len(hb) > MAX_HEADER_BYTES:
         raise LinkProtocolError(f"머리말 크기가 한도({MAX_HEADER_BYTES}B)를 넘었습니다.")
-    sock.sendall(_HDR.pack(len(hb)) + hb)
+    _send_all(sock, _HDR.pack(len(hb)) + hb)
     for raw in parts:
-        sock.sendall(raw)
+        _send_all(sock, raw)
 
 
 def recv_frame(sock: socket.socket, *, max_header_bytes: int = MAX_HEADER_BYTES, max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
@@ -191,8 +211,7 @@ def recv_frame(sock: socket.socket, *, max_header_bytes: int = MAX_HEADER_BYTES,
 def _open_auth_socket(host: str, port: int, role: str, token: str | None, timeout_s: float, max_hdr: int, max_pay: int) -> tuple[socket.socket, dict[str, Any]]:
     sock = socket.create_connection((host, int(port)), timeout=max(0.2, float(timeout_s)))
     try:
-        sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-        sock.settimeout(max(0.5, float(timeout_s)))
+        _tune(sock)
         hello, _ = recv_frame(sock, max_header_bytes=max_hdr, max_payload_bytes=max_pay)
         if hello.get("type") != "hello" or hello.get("proto") != PROTO_VER:
             raise LinkProtocolError(f"지원하지 않는 서버 응답: {hello.get('type')!r}")
@@ -214,6 +233,7 @@ def _open_auth_socket(host: str, port: int, role: str, token: str | None, timeou
 class _MotionSession:
     conn: socket.socket
     last_seen: float
+    running: int = 0  # 조종권을 확인하고 실행 중인 명령 수
     send_lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -221,8 +241,7 @@ class JetsonLinkServer:
     """Jetson 쪽 TCP 서버. 카메라와 모션은 별도 연결·스레드로 처리한다."""
 
     def __init__(self, *, host: str = "127.0.0.1", port: int = DEFAULT_PORT, cameras: CameraManager | None = None,
-                 motion: MotionController | None = None, token: str | None = None, motion_lease_s: float = DEFAULT_MOTION_LEASE_S,
-                 max_payload_bytes: int = DEFAULT_MAX_PAYLOAD_BYTES, max_header_bytes: int = MAX_HEADER_BYTES) -> None:
+                 motion: MotionController | None = None, token: str | None = None, motion_lease_s: float = DEFAULT_MOTION_LEASE_S) -> None:
         if cameras is None and motion is None:
             raise ValueError("카메라 또는 모션 중 하나 이상이 필요합니다.")
         if not is_loopback_host(host) and not token:
@@ -230,12 +249,13 @@ class JetsonLinkServer:
         if motion_lease_s <= 0:
             raise ValueError("motion_lease_s는 0보다 커야 합니다.")
         self.host, self._bind_port, self._cameras, self._motion, self._token = host, int(port), cameras, motion, token
-        self.motion_lease_s, self.max_payload_bytes, self.max_header_bytes = float(motion_lease_s), int(max_payload_bytes), int(max_header_bytes)
+        self.motion_lease_s = float(motion_lease_s)
         self._sock: socket.socket | None = None
         self._stop, self._threads = threading.Event(), []
         self._clients_lock, self._motion_lock = threading.Lock(), threading.Lock()
         self._clients: set[socket.socket] = set()
         self._motion_owner: _MotionSession | None = None
+        self._motion_stopping = 0  # 조종권을 거둔 뒤 정지를 확인하는 중에는 새 조종자를 받지 않는다
 
     @property
     def address(self) -> tuple[str, int]:
@@ -272,11 +292,10 @@ class JetsonLinkServer:
         _close_quiet(srv)
         with self._clients_lock:
             conns, self._clients = list(self._clients), set()
+        self._revoke(self._motion_owner)
+        self._emergency_stop()
         for c in conns:
             _close_quiet(c)
-        with self._motion_lock:
-            self._motion_owner = None
-        self._emergency_stop()
         for t in self._threads:
             if t.is_alive() and t is not threading.current_thread():
                 t.join(timeout=1.5)
@@ -286,17 +305,41 @@ class JetsonLinkServer:
         if self._motion is not None and self._motion.is_connected:
             try:
                 self._motion.stop_all()
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001
+                logger.error("벨트·턴테이블 정지를 확인하지 못했습니다(아두이노 감시 시간이 세웁니다): %s", exc)
+
+    def _revoke(self, session: _MotionSession | None, why: str | None = None) -> None:
+        """조종권을 거두고 세운다. 거두기 직전에 받아들인 명령이 정지보다 늦게 나갈 수 있어, 그 명령이 끝날 때까지 다시 세운다."""
+        with self._motion_lock:
+            if session is None or self._motion_owner is not session:
+                return
+            self._motion_owner = None
+            self._motion_stopping += 1
+        if why:
+            logger.warning("%s. 벨트와 턴테이블을 세웁니다.", why)
+        try:
+            deadline = time.monotonic() + 10.0
+            while True:
+                running = session.running
+                self._emergency_stop()
+                if not running or time.monotonic() > deadline:
+                    break
+                time.sleep(0.02)
+        finally:
+            with self._motion_lock:
+                self._motion_stopping -= 1
+            _close_quiet(session.conn)
 
     def _accept_loop(self) -> None:
-        while not self._stop.is_set() and self._sock is not None:
+        while not self._stop.is_set() and (srv := self._sock) is not None:
             try:
-                conn, _ = self._sock.accept()
+                conn, _ = srv.accept()
             except socket.timeout:
                 continue
-            except OSError:
-                return
+            except OSError as exc:
+                if not self._stop.wait(0.2):
+                    logger.warning("새 연결을 받지 못했습니다: %s", exc)
+                continue
             with self._clients_lock:
                 self._clients.add(conn)
             threading.Thread(target=self._handle_client, args=(conn,), daemon=True).start()
@@ -304,38 +347,24 @@ class JetsonLinkServer:
     def _watchdog_loop(self) -> None:
         step = min(0.05, self.motion_lease_s / 5.0)
         while not self._stop.wait(step):
-            expired = None
-            with self._motion_lock:
-                owner = self._motion_owner
-                if owner is not None and (time.monotonic() - owner.last_seen) > self.motion_lease_s:
-                    self._motion_owner, expired = None, owner
-            if expired is not None:
-                self._emergency_stop()
-                _close_quiet(expired.conn)
+            owner = self._motion_owner
+            if owner is not None and time.monotonic() - owner.last_seen > self.motion_lease_s:
+                self._revoke(owner, f"노트북 신호가 {self.motion_lease_s:.2f}초 동안 없습니다")
 
     def _acquire_motion(self, conn: socket.socket) -> _MotionSession | None:
-        stale = None
         with self._motion_lock:
-            owner = self._motion_owner
-            if owner is not None:
-                if not _sock_closed(owner.conn):
-                    return None
-                stale, self._motion_owner = owner, None
-            session = _MotionSession(conn=conn, last_seen=time.monotonic())
-            self._motion_owner = session
-        if stale is not None:
-            self._emergency_stop()
-            _close_quiet(stale.conn)
-        return session
+            if self._motion_owner is not None or self._motion_stopping or self._stop.is_set():
+                return None
+            self._motion_owner = _MotionSession(conn=conn, last_seen=time.monotonic())
+            return self._motion_owner
 
     def _handle_client(self, conn: socket.socket) -> None:
         session: _MotionSession | None = None
         try:
-            conn.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
-            conn.settimeout(5.0)
+            _tune(conn)
             nonce = secrets.token_hex(32)
             send_frame(conn, {"type": "hello", "proto": PROTO_VER, "nonce": nonce, "auth": bool(self._token)})
-            hdr, _ = recv_frame(conn, max_header_bytes=self.max_header_bytes, max_payload_bytes=self.max_payload_bytes)
+            hdr, _ = recv_frame(conn, max_payload_bytes=0)  # 요청에는 배열이 없다
             role, err = str(hdr.get("role") or ""), None
             if hdr.get("type") != "auth" or role not in ("camera", "motion"):
                 err = ("LinkProtocolError", "인증 요청 형식이 잘못되었습니다.")
@@ -348,30 +377,24 @@ class JetsonLinkServer:
             elif role == "motion" and (session := self._acquire_motion(conn)) is None:
                 err = ("MotionBusyError", "이미 다른 클라이언트가 모션을 제어 중입니다.")
             if err is not None:
+                logger.warning("연결 거절(%s): %s", role or "?", err[1])
                 send_frame(conn, {"type": "auth_err", "err": err[0], "msg": err[1]})
                 return
+            logger.info("연결됨: %s", role)
             send_frame(conn, {"type": "auth_ok", "proto": PROTO_VER, "lease_s": self.motion_lease_s})
-            conn.settimeout(0.3)
             while not self._stop.is_set():
-                try:
-                    req, _ = recv_frame(conn, max_header_bytes=self.max_header_bytes, max_payload_bytes=self.max_payload_bytes)
-                except socket.timeout:
+                if not _wait_readable(conn, 0.2):
                     continue
-                rid, op, args = req.get("id"), req.get("op"), req.get("args") or {}
+                req, _ = recv_frame(conn, max_payload_bytes=0)
+                rid, op, args = req.get("id"), str(req.get("op")), req.get("args") or {}
                 if not isinstance(rid, int) or not isinstance(args, dict):
                     raise LinkProtocolError("요청 형식이 잘못되었습니다.")
-                if role == "camera":
-                    self._dispatch(conn, None, "camera", rid, str(op), args)
-                else:
-                    assert session is not None
-                    session.last_seen = time.monotonic()
-                    if op == "hb":
-                        with session.send_lock:
-                            send_frame(conn, {"id": rid, "ok": True, "result": None})
-                    elif op in _LONG_OPS:
-                        threading.Thread(target=self._dispatch, args=(conn, session, "motion", rid, str(op), args), daemon=True).start()
-                    else:
-                        self._dispatch(conn, session, "motion", rid, str(op), args)
+                if session is None:
+                    self._dispatch(conn, None, rid, op, args)
+                    continue
+                session.last_seen = time.monotonic()
+                if op != "hb":  # 명령이 오래 걸려도 신호와 정지는 계속 받는다
+                    threading.Thread(target=self._dispatch, args=(conn, session, rid, op, args), daemon=True).start()
         except LinkProtocolError as exc:
             try:
                 send_frame(conn, {"id": 0, "ok": False, **_exc_dict(exc)})
@@ -380,21 +403,16 @@ class JetsonLinkServer:
         except (EOFError, OSError):
             pass
         finally:
-            if session is not None:
-                with self._motion_lock:
-                    owned = self._motion_owner is session
-                    if owned:
-                        self._motion_owner = None
-                if owned:
-                    self._emergency_stop()
+            self._revoke(session, "노트북과의 모션 연결이 끝났습니다")
             with self._clients_lock:
                 self._clients.discard(conn)
             _close_quiet(conn)
 
-    def _dispatch(self, conn: socket.socket, session: _MotionSession | None, role: str, rid: int, op: str, args: dict[str, Any]) -> None:
+    def _dispatch(self, conn: socket.socket, session: _MotionSession | None, rid: int, op: str, args: dict[str, Any]) -> None:
         blobs: list[tuple[str, np.ndarray]] | None = None
+        counted = False
         try:
-            if role == "camera":
+            if session is None:
                 c, res = self._cameras, (tuple(args["res"]) if args.get("res") is not None else None)
                 assert c is not None
                 if op == "camera_names":
@@ -425,15 +443,27 @@ class JetsonLinkServer:
                 }
                 if op not in ops:
                     raise LinkProtocolError(f"알 수 없는 모션 명령: {op!r}")
+                if op not in _STOP_OPS:
+                    with self._motion_lock:  # 확인과 세기를 함께 해야 _revoke가 이 명령을 놓치지 않는다
+                        if self._motion_owner is not session:
+                            raise MotionStoppedError("노트북 신호가 끊겨 조종권이 끝났습니다. 명령을 실행하지 않았습니다.")
+                        session.running += 1
+                        counted = True
                 result = ops[op]()
+                if counted and self._motion_owner is not session:
+                    raise MotionStoppedError("명령을 실행하는 동안 노트북 신호가 끊겨 벨트와 턴테이블을 세웠습니다.")
             reply = {"id": rid, "ok": True, "result": result}
         except Exception as exc:  # noqa: BLE001
             blobs, reply = None, {"id": rid, "ok": False, **_exc_dict(exc)}
+        finally:
+            if counted:
+                with self._motion_lock:
+                    session.running -= 1
         try:
-            with (session.send_lock if session is not None else ExitStack()):
+            with (session.send_lock if session is not None else nullcontext()):
                 send_frame(conn, reply, blobs=blobs)
         except OSError:
-            pass
+            _close_quiet(conn)  # 일부만 보낸 응답 뒤에 다른 응답을 이어 붙이지 않는다
 
 
 class _RpcClient:
@@ -460,13 +490,18 @@ class _RpcClient:
         with self._lock:
             if self._sock is not None:
                 return self._sock, self._gen
-            try:
-                sock, ans = _open_auth_socket(self.host, self.port, self._role, self._token, self._timeout_s, self._max_hdr, self._max_pay)
-            except (LinkAuthError, MotionBusyError, LinkProtocolError, CameraError, MotionError):
-                raise
-            except OSError as exc:
-                raise self._err_cls(f"Jetson({self._role}) 서버 연결 실패: {exc}") from exc
-            sock.settimeout(0.3)
+            # 방금 끊긴 내 연결을 Jetson이 세우고 정리하는 동안에는 잠시 기다린다
+            deadline = time.monotonic() + (self._lease_s + 2.0 if self._gen else 0.0)
+            while True:
+                try:
+                    sock, ans = _open_auth_socket(self.host, self.port, self._role, self._token, min(self._timeout_s, _STALL_S), self._max_hdr, self._max_pay)
+                    break
+                except MotionBusyError:
+                    if time.monotonic() > deadline:
+                        raise
+                    time.sleep(0.05)
+                except (EOFError, OSError) as exc:
+                    raise self._err_cls(f"Jetson({self._role}) 서버 연결 실패: {exc}") from exc
             self._gen += 1
             gen, self._sock, self._lease_s = self._gen, sock, float(ans.get("lease_s") or DEFAULT_MOTION_LEASE_S)
             self._hb_stop.clear()
@@ -483,6 +518,8 @@ class _RpcClient:
                 return
             sock, self._sock = self._sock, None
             self._hb_stop.set()
+            if sock is not None:
+                self._on_lost()
             waiters, self._pending = list(self._pending.values()), {}
         _close_quiet(sock)
         err = reason or self._err_cls(f"원격({self._role}) 연결이 끊겼습니다.")
@@ -490,6 +527,9 @@ class _RpcClient:
             if w[1] is None and w[3] is None:
                 w[3] = err
                 w[0].set()
+
+    def _on_lost(self) -> None:
+        """연결이 끊긴 순간 한 번 불린다."""
 
     def close(self) -> None:
         self._drop()
@@ -500,12 +540,11 @@ class _RpcClient:
     def _rx_loop(self, sock: socket.socket, gen: int) -> None:
         while True:
             try:
-                hdr, blobs = recv_frame(sock, max_header_bytes=self._max_hdr, max_payload_bytes=self._max_pay)
-            except socket.timeout:
-                with self._lock:
+                if not _wait_readable(sock, 0.2):
                     if self._sock is not sock:
                         return
-                continue
+                    continue
+                hdr, blobs = recv_frame(sock, max_header_bytes=self._max_hdr, max_payload_bytes=self._max_pay)
             except (LinkProtocolError, EOFError, OSError) as exc:
                 self._drop(expected_gen=gen, reason=exc if isinstance(exc, LinkProtocolError) else self._err_cls(f"원격({self._role}) 연결 끊김: {exc}"))
                 return
@@ -530,6 +569,7 @@ class _RpcClient:
                     with self._send_lock:
                         send_frame(sock, {"id": 0, "op": "hb", "args": {}})
                 except OSError:
+                    self._drop(expected_gen=gen)
                     return
 
     def _rpc(self, op: str, args: dict[str, Any] | None = None, *, timeout_s: float | None = None, retry: str = "never") -> tuple[Any, dict[str, np.ndarray]]:
@@ -584,6 +624,7 @@ class RemoteCameras(_RpcClient):
         return [str(n) for n in self._rpc("camera_names", retry="disconnect")[0]]
 
     def shoot(self, name: str, depth: bool = False, res: tuple[int, int] | None = None, *, flush: bool = True, enforce_max_open: bool = True) -> dict[str, Any]:
+        """timestamp는 Jetson 시계다. 노트북 시각과 견주지 않는다."""
         meta, blobs = self._rpc("shoot", {"name": name, "depth": bool(depth), "res": list(res) if res is not None else None, "flush": bool(flush), "enforce_max_open": bool(enforce_max_open)}, retry="disconnect")
         if "rgb" not in blobs or (depth and "depth" not in blobs):
             raise LinkProtocolError("원격 촬영 응답에 영상 배열이 빠져 있습니다.")
@@ -619,6 +660,25 @@ class RemoteMotion(_RpcClient):
                          err_cls=MotionError, timeout_cls=MotionTimeoutError, heartbeat_interval_s=heartbeat_interval_s,
                          enable_heartbeat=enable_heartbeat, **kw)
         self._fw_cache: FirmwareInfo | None = None
+        self._belt_on = self._belt_lost = False
+
+    def _on_lost(self) -> None:
+        self._belt_lost, self._belt_on = self._belt_lost or self._belt_on, False
+
+    def _raise_if_belt_lost(self) -> None:
+        if self._belt_lost:
+            self._belt_lost = False
+            raise MotionStoppedError("벨트가 도는 중 Jetson과 연결이 끊겨 벨트가 먼저 섰습니다. 이동한 거리를 알 수 없으니 다시 보고 판단하세요.")
+
+    def close(self) -> None:
+        """로컬 close와 같이 세우고 닫는다. 답이 없어도 Jetson이 연결 끊김을 보고 세운다."""
+        if self._sock is not None:
+            try:
+                self._rpc("stop_all", timeout_s=1.0)
+            except (LinkError, MotionError):
+                pass
+        self._belt_on = self._belt_lost = False
+        super().close()
 
     def __enter__(self) -> "RemoteMotion":
         self.connect()
@@ -638,12 +698,30 @@ class RemoteMotion(_RpcClient):
         return self._fw_cache
 
     def status(self) -> MotionStatus: return MotionStatus(**self._rpc("status", retry="disconnect")[0])
-    def belt_run(self, direction: int, speed_cmd: int | None = None) -> int: return int(self._rpc("belt_run", {"direction": direction, "speed_cmd": speed_cmd}, retry="never")[0])
-    def belt_stop(self) -> None: self._rpc("belt_stop", retry="stop")
-    def stop_all(self) -> None: self._rpc("stop_all", retry="stop")
+
+    def belt_run(self, direction: int, speed_cmd: int | None = None) -> int:
+        self._raise_if_belt_lost()
+        self._belt_on = True  # 답을 받은 직후에 끊겨도 놓치지 않게 먼저 적는다
+        try:
+            return int(self._rpc("belt_run", {"direction": direction, "speed_cmd": speed_cmd}, retry="never")[0])
+        except Exception:
+            self._belt_on = self._belt_lost = False  # 켜지 못했음을 이 예외로 알린다
+            raise
+
+    def belt_stop(self) -> None:
+        """세운 뒤, 도는 중에 연결이 끊긴 적이 있으면 MotionStoppedError로 알린다."""
+        self._rpc("belt_stop", retry="stop")
+        self._belt_on = False
+        self._raise_if_belt_lost()
+
+    def stop_all(self) -> None:
+        self._rpc("stop_all", retry="stop")
+        self._belt_on = self._belt_lost = False
+
     def turning(self) -> bool: return bool(self._rpc("turning", retry="disconnect")[0])
 
     def belt_move(self, mm: float, *, speed_cmd: int | None = None) -> BeltMoveEstimate:
+        self._raise_if_belt_lost()
         if not math.isfinite(mm):
             raise ValueError("이동 거리(mm)는 유한한 숫자여야 합니다.")
         lim = (self._fw_cache.belt_max_run_ms / 1000.0) if self._fw_cache else 12.0
@@ -673,6 +751,16 @@ def load_link_config(path: str | Path) -> dict[str, Any]:
     if not isinstance(raw, dict):
         raise ValueError(f"연결 설정 파일이 매핑 형식이 아닙니다: {p}")
     return raw
+
+
+def open_remote(path: str | Path) -> tuple[RemoteCameras, RemoteMotion]:
+    """노트북 프로그램이 link.yaml 하나로 카메라와 모션을 여는 길. 연결은 처음 쓸 때 맺는다."""
+    cfg = load_link_config(path)
+    where = dict(host=cfg.get("host") or "127.0.0.1", port=int(cfg.get("port", DEFAULT_PORT)), token_file=cfg.get("token_file"))
+    return (RemoteCameras(**where, timeout_s=float(cfg.get("camera_timeout_s", DEFAULT_CAMERA_TIMEOUT_S)),
+                          max_payload_bytes=int(float(cfg.get("max_payload_mb", 64)) * 1024 * 1024)),
+            RemoteMotion(**where, timeout_s=float(cfg.get("motion_timeout_s", DEFAULT_MOTION_TIMEOUT_S)),
+                         heartbeat_interval_s=float(cfg.get("heartbeat_interval_s", DEFAULT_HEARTBEAT_S))))
 
 
 def run_check(host: str, port: int, *, token: str | None = None, count: int = 10, cameras: list[str] | None = None,
@@ -766,7 +854,6 @@ def run_cli(argv: list[str] | None = None, *, stdout: TextIO | None = None, came
     port = int(args.port if args.port is not None else cfg.get("port", DEFAULT_PORT))
     tok_path = args.token_file or cfg.get("token_file")
     token = load_token(tok_path) if tok_path else None
-    max_pay = int(float(cfg.get("max_payload_mb", 64)) * 1024 * 1024)
     if args.command == "check":
         rep = run_check(host, port, token=token, count=args.count, cameras=args.cameras, depth_cameras=set(args.depth_cameras),
                         camera_timeout_s=float(cfg.get("camera_timeout_s", DEFAULT_CAMERA_TIMEOUT_S)),
@@ -774,11 +861,12 @@ def run_cli(argv: list[str] | None = None, *, stdout: TextIO | None = None, came
         out_io.write(format_check_report(rep) + "\n")
         return 0 if (not rep["cameras_error"] and not any(c["error"] for c in rep["cameras"]) and rep["motion"]["ok"]) else 1
 
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s", datefmt="%H:%M:%S")
     lease_s = float(args.lease if args.lease is not None else cfg.get("motion_lease_s", DEFAULT_MOTION_LEASE_S))
     with ExitStack() as stack:
         cam_mgr = cameras or (stack.enter_context(CameraManager(args.cameras_config or cfg["cameras_config"])) if (args.cameras_config or cfg.get("cameras_config")) else None)
         mot_ctrl = motion or (stack.enter_context(MotionController(MotionConfig.from_yaml(args.motion_config or cfg["motion_config"]))) if (args.motion_config or cfg.get("motion_config")) else None)
-        server = stack.enter_context(JetsonLinkServer(host=host, port=port, cameras=cam_mgr, motion=mot_ctrl, token=token, motion_lease_s=lease_s, max_payload_bytes=max_pay))
+        server = stack.enter_context(JetsonLinkServer(host=host, port=port, cameras=cam_mgr, motion=mot_ctrl, token=token, motion_lease_s=lease_s))
         bh, bp = server.address
         out_io.write(f"[시작] Jetson 서버 대기 중: {bh}:{bp} (인증={'토큰' if token else '로컬 전용'}, 감시={lease_s:.2f}초)\n")
         if cam_mgr is not None:

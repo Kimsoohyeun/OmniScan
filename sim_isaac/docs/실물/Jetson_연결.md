@@ -80,7 +80,7 @@ Jetson Orin Nano에 카메라 5대와 벨트·턴테이블(아두이노)을 꽂�
    ```bash
    cp real/link.example.yaml real/link.yaml
    ```
-   `real/link.yaml`에서 두 줄을 고칩니다(`real/link.yaml`과 `real/link.token`은 깃에 올리지 않습니다):
+   `real/link.yaml`에서 두 줄을 고칩니다(`real/link.yaml`과 `real/link.token`은 깃 제외 목록에 있어 레포에 올라가지 않습니다):
    ```yaml
    host: "192.168.50.2"
    port: 18700
@@ -108,6 +108,7 @@ python -m real.link serve --config real/link.yaml
   벨트·턴테이블: 벨트=0%/0%, 턴테이블=IDLE(0스텝, 홈=아니오)
 ```
 
+- 노트북이 붙거나 떨어질 때, 신호가 끊겨 벨트를 세울 때 시각과 까닭이 한 줄씩 더 나옵니다.
 - 서버를 끌 때는 `Ctrl+C`를 누릅니다. 서버가 끝나거나 예외가 나면 벨트와 턴테이블을 세우고 종료합니다.
 
 ---
@@ -138,6 +139,7 @@ wrist      ...          아니오   10/10       ...       ...       ...       ..
   턴테이블: 상태=IDLE 결과=OK 위치=0스텝(0.0도) 홈=아니오 센서=열림
 ```
 
+- 5백만 화소 한 장은 압축하지 않아 약 15MB입니다. 기가비트 랜선이면 0.1초대, 100Mbit로 붙으면 1초 넘게 걸립니다(계산값, 실물 확인 필요). `평균`이 1초를 넘으면 랜선과 포트가 기가비트로 붙었는지 `ethtool <포트이름>`의 `Speed`를 봅니다.
 - 모든 카메라의 `성공` 칸이 `10/10`이고 아래에 `오류:` 줄이 없어야 합니다.
 - 모션 상태에 `OMNISCAN_MOTION`, `목표=0% 현재=0%`, `워치독=정상`이 나오면 정상입니다.
 
@@ -150,6 +152,8 @@ wrist      ...          아니오   10/10       ...       ...       ...       ..
 - 카메라와 모션은 **연결을 따로** 쓰므로, 느린 5MP 촬영 중에도 `belt_stop`이 바로 전달됩니다.
 - 노트북이 모션을 연결한 동안 짧은 간격(기본 `0.25초`)으로 생존 신호를 보냅니다. Jetson이 감시 시간(기본 `1.0초`, `motion_lease_s`) 안에 신호를 받지 못하면 벨트와 턴테이블을 즉시 세우고 조종권을 해제합니다.
   - 아두이노에도 자체 감시 시간(1초)이 있지만 그것은 **Jetson 프로그램이 죽었을 때**를 막기 위한 것이고, `motion_lease_s`는 **노트북이 죽거나 랜선이 빠졌을 때**를 막기 위한 것입니다.
+
+- 벨트가 도는 중에 끊기면 노트북의 다음 `belt_stop()`이 `MotionStoppedError`를 냅니다. 벨트가 언제 섰는지 알 수 없어 이동 거리를 믿을 수 없다는 뜻이므로 다시 보고 판단합니다.
 
 ### 시험 순서
 
@@ -169,6 +173,22 @@ wrist      ...          아니오   10/10       ...       ...       ...       ..
 4. 벨트가 도는 것을 보고 **랜선을 뽑습니다.**
 5. **약 1초 안에 벨트가 스스로 서는지** 눈으로 확인합니다.
 6. 노트북의 파이썬 명령을 `Ctrl+C`로 끝내고, 랜선을 다시 꽂은 뒤 `python -m real.link check --config real/link.yaml`을 실행해 벨트가 `0%`이고 다시 정상 연결되는지 확인합니다.
+
+---
+
+### 노트북 프로그램에서 쓰기
+
+```python
+from real.link import open_remote
+
+cameras, motion = open_remote("real/link.yaml")
+with cameras, motion:
+    shot = cameras.shoot("top", depth=True)   # CameraManager와 같은 함수
+    motion.belt_run(1)                        # MotionController와 같은 함수
+    motion.belt_stop()
+```
+
+사진의 `timestamp`는 Jetson 시계로 적힌 시각입니다. 두 컴퓨터의 시계는 다를 수 있으니 노트북 시각과 견주지 않습니다.
 
 ---
 

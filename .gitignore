@@ -35,6 +35,11 @@ sim/out/
 CLAUDE.local.md
 .claude/settings.local.json
 
+# 실물 연결의 비밀 토큰과 각자 컴퓨터에만 두는 설정(주소, 장치 번호)
+sim_isaac/real/*.token
+sim_isaac/real/*.yaml
+!sim_isaac/real/*.example.yaml
+
 # Isaac Sim이 실행한 폴더에 만드는 파일
 ucode.elf
 
