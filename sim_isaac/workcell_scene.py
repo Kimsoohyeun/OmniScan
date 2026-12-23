@@ -45,15 +45,13 @@ from isaacsim.core.experimental.prims import RigidPrim
 from PIL import Image
 from pxr import Gf, PhysxSchema, Sdf, UsdGeom, UsdLux, UsdPhysics, UsdShade
 
-HERE = Path(__file__).resolve().parent
-sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 from arms import add_arm, ensure_usd
-from config import load_config
+from config import HERE, OUT, box_size, load_config, product_size
 from incline import belt_center, desk_z, geometry
 from box_model import Content, box_mass_properties, box_mesh, content_inertia, make_atlas, sample_content
 from so101 import GRIP_DEPTH, So101, collision_boxes, finger_spec, wrist_camera_mount
 
-OUT = HERE / "out"
 PHYSICS_HZ = 480  # 240보다 박스 안에서 속 물건이 떨리는 폭이 대체로 작았다
 SETTLE_STEPS = 120
 COLLIDER_GRID = (8, 4)  # 박스 충돌 모양을 길이, 폭 방향으로 나누는 칸 수 (80mm 박스 기준. 길이가 다르면 칸이 약 10mm가 되게 나눈다)
@@ -336,19 +334,6 @@ class Scene:
 def surface_area(size) -> float:
     x, y, z = size
     return 2 * (x * y + x * z + y * z)
-
-
-def box_size(cfg: dict, entry: dict) -> list[float]:
-    """더미 항목의 박스 크기. type이 있으면 box_types에서, 없으면 box.size."""
-    return list(cfg["box_types"][entry["type"]]) if entry.get("type") else list(cfg["box"]["size"])
-
-
-def product_size(cfg: dict, product: int) -> list[float]:
-    """상품의 박스 크기 (상품마다 하나). products 표가 있으면 거기서, 없으면 더미에 나온 크기, 그것도 없으면 box.size."""
-    table = cfg.get("products") or {}
-    if product in table:
-        return list(cfg["box_types"][table[product]["type"]])
-    return next((box_size(cfg, b) for b in cfg.get("pile", []) if b["product"] == product), list(cfg["box"]["size"]))
 
 
 def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[str]]:

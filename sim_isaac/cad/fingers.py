@@ -15,6 +15,7 @@ ORIGINALS = {
 FINGER_TRIM = 18
 FIXED_INNER_X = -7.9
 FIXED_THICKNESS = 5
+FIXED_TOP_Z = 1  # 변경하지 않는 공식 고정 손가락의 설치 좌표 상단
 
 
 def source_mesh(key, directory):
@@ -112,8 +113,10 @@ def inspect_candidate(key, path):
 
     result = audit(FINGER_PARTS[key], path)
     if key == "fixed":
+        # X축 180°와 Z0 정렬을 적용한 기준 단면이다.
         result["finger_tip_wall"] = audit_walls(load_stl(path), [
-            Wall("고정 손가락", (-12.9, -0.218214, -75), (-7.9, -0.218214, -75), 5),
+            Wall("고정 손가락", (-12.9, 0.218214, FIXED_TOP_Z + 75),
+                 (-7.9, 0.218214, FIXED_TOP_Z + 75), 5),
         ])
         if not all(section["pass"] for section in result["finger_tip_wall"]):
             result["failures"].append("고정 손가락 5 mm 기준 단면")

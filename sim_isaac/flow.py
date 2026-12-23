@@ -28,20 +28,23 @@ import tempfile
 import time
 from pathlib import Path
 
-if "--headless" not in sys.argv:
-    sys.argv.append("--headless")  # workcell_scene을 불러오는 순간 Isaac Sim이 켜진다
-import workcell_scene as ws
+_HERE = str(Path(__file__).resolve().parent)
+if _HERE not in sys.path:
+    sys.path.append(_HERE)
+
+if __name__ == "__main__":
+    # 명령줄에서는 영상·수치 모듈보다 먼저 SimulationApp을 시작한다.
+    from isaac_cell import Cell as _CliCell
+
 import cv2
 import numpy as np
-import omni.replicator.core as rep
-from arms import ArmDriver, Unreachable
-from box_model import ean13, sample_content, wxyz_to_matrix
+from arm_motion import Unreachable
+from box_model import ean13
 from cell_logic import WALL_MARGIN, Box, Gallery, Tray, _blocked, decide, face_frame, grasps, grip_depth, judge, project, rect, show_pose
-from config import load_config
-from isaacsim.core.experimental.prims import RigidPrim
-from pxr import Gf, PhysxSchema, UsdPhysics
-from scan_test import flatten_top
+from cell_port import ArmPort, CellPort
+from config import HERE, KNOWN, OUT as OUT_ROOT, known_products, load_config
 from place_path import CLEAR_ABOVE, arc_points, high_place_candidates, release_offset
+from scan_geometry import flatten_top
 from so101 import FIXED_GAP, GRIP_DEPTH, OPEN_GAP, collision_boxes, end_open_gap, finger_spec, grip_offset, jaw_angle, pusher_tcp, rot_z
 
 parser = argparse.ArgumentParser()
@@ -50,21 +53,31 @@ parser.add_argument("--record-picks", action="store_true", help="집기 관절�
 parser.add_argument("--no-record", action="store_true", help="집기 기록을 끄는 예전 옵션 (기본값이라 필요 없음)")
 parser.add_argument("--config", default="workcell.yaml", help="작업 셀 설정. 일렬 배치는 flow_line.py로 실행한다")
 parser.add_argument("--out", default="", help="결과 폴더 (비우면 설정 이름으로 정한다)")
-args, _ = parser.parse_known_args()
 
-OUT = Path(args.out).resolve() if args.out else ws.OUT / ("flow" if args.config == "workcell.yaml" else "flow_" + Path(args.config).stem.removeprefix("workcell_"))
-KNOWN = (0, 1, 2)  # DB에 등록된 상품 (설정에 products 표가 없을 때)
+
+def _result_dir(args: argparse.Namespace) -> Path:
+    return Path(args.out).resolve() if args.out else OUT_ROOT / ("flow" if args.config == "workcell.yaml" else "flow_" + Path(args.config).stem.removeprefix("workcell_"))
+
+
+args = parser.parse_args([])
+OUT = _result_dir(args)
+
+
+def configure_cli(argv: list[str]) -> None:
+    global args, OUT
+    args, _ = parser.parse_known_args(argv)
+    OUT = _result_dir(args)
+
+
+if __name__ == "__main__":
+    configure_cli(sys.argv[1:])
+
+
 CLOSED = math.radians(-10)  # 그리퍼를 끝까지 닫는 목표. 토크 제한에 걸려 박스를 쥔 채 멈춘다
 SHOW_HUB_XY = (-80.0, 40.0)  # Stage 2를 시작하고 마치는 자리 (트레이 위, 운반 높이). 검사 카메라 쪽 자세와 가깝다
 LIFT_OK = 15.0  # 30mm 들었을 때 박스가 이만큼 따라 올라오면 집은 것으로 본다
 MATCH_THRESHOLD = 0.7  # 외관 유사도가 이 값 이상이면 같은 상품으로 본다. 임시값: 같은 상품 0.86, 다른 상품 0.52 이하의 가운데쯤
 RECORD_HZ = 5
-
-
-def known_products(cfg: dict) -> tuple[int, ...]:
-    """처음부터 DB에 있는 상품. 설정의 products 표에서 db가 참인 것, 표가 없으면 KNOWN."""
-    table = cfg.get("products")
-    return tuple(p for p, v in table.items() if v.get("db")) if table else KNOWN
 TRAYS = {"new_product": "new_product", "barcode_damage": "barcode_damage", "item_damage": "item_damage", "hold": "new_product"}
 
 
@@ -94,168 +107,22 @@ def _jsonable(v):
     return str(v)
 
 
-log = Log()
+_logger: Log | None = None
 
 
-class Cell:
-    """장면, 팔 두 대, 카메라, 벨트, 턴테이블."""
+def open_log() -> Log:
+    global _logger
+    if _logger is None:
+        _logger = Log()
+    return _logger
 
-    def __init__(self, cfg: dict) -> None:
-        self.cfg = cfg
-        self.z0 = cfg["plane_height"]
-        self.size = tuple(cfg["box"]["size"])
-        cfg = dict(cfg, slot_box=None, table_box=None)
-        self.scene, self.cams, paths = ws.build_workcell(cfg)
-        self.meta = {p.split("/")[-1]: dict(product=b["product"], barcode=b["barcode"], size=tuple(ws.box_size(cfg, b)),
-                                            damage=b.get("damage"), damage_face=b.get("damage_face"))
-                     for p, b in zip(paths, cfg["pile"])}
-        for b in cfg["pile"]:
-            if tuple(ws.box_size(cfg, b)) != tuple(ws.product_size(cfg, b["product"])):
-                raise ValueError(f"상품 {b['product']}의 박스 크기가 products 표와 다르다: {b}")
-        known = known_products(cfg)
-        new = sorted({b["product"] for b in cfg["pile"]} - set(known))
-        rng = np.random.default_rng(99)
-        # 흐름에 쓰는 추가 박스는 책상 구석에 둔다: DB 정상 사진용(폭과 높이가 다른 상품은 옆면에 바코드가 있는 것도), 바코드를 가린 재투입용
-        extras = self.extra_boxes(cfg, known, new)
-        self.hidden_names = [name for name, _, barcode in extras if barcode == "none"]
-        for k, (name, product, barcode) in enumerate(extras):
-            size = tuple(ws.product_size(cfg, product))
-            path = self.scene.box(f"/World/Boxes/{name}", product, self.parking(k), self.parking_yaw, barcode,
-                                  sample_content(rng, dict(cfg["box"], size=list(size)), cfg["content"]), size=size)
-            paths.append(path)
-            self.meta[name] = dict(product=product, barcode=barcode, size=size)
-        self.park_slot = {name: k for k, (name, *_rest) in enumerate(extras)}
-        if cfg.get("turntable"):
-            self._turntable()
-        self.belt = PhysxSchema.PhysxSurfaceVelocityAPI(self.scene.stage.GetPrimAtPath("/World/Belt"))
-        ws.app_utils.play()
-        ws.step(2)
-        self.recorder = None
-        self.arms = {n: ArmDriver(n, self.cfg, f"/World/{n}", self.tick) for n in ("arm1", "arm2")}
-        self.bodies = {p.split("/")[-1]: RigidPrim(p) for p in paths}
-        if cfg.get("turntable"):
-            self.turn_joint = UsdPhysics.DriveAPI(self.scene.stage.GetPrimAtPath("/World/TurntableJoint"), "angular")
-        self.turn_angle = 0.0
-        self.done_count = 0
-        self.wait(1.0)
 
-    parking_yaw = 0.0  # 책상 구석에 둘 때 박스 길이 방향 (도)
+def log(kind: str, text: str, **data) -> None:
+    open_log()(kind, text, **data)
 
-    def extra_boxes(self, cfg: dict, known, new) -> list[tuple[str, int, str]]:
-        extras = [(f"ref{p}", p, "top") for p in known]
-        extras += [(f"ref{p}s", p, "side") for p in known if ws.product_size(cfg, p)[1] != ws.product_size(cfg, p)[2]]
-        extras += [(f"hidden{p}", p, "none") for p in [*new, 0]]
-        return extras
 
-    def parking(self, k: int) -> tuple[float, float, float]:
-        return (300 + 70 * (k % 6), -330 + 75 * (k // 6), self.size[2] / 2 + 1)  # 책상 끝(x 720) 안에 여섯 개씩
-
-    def _turntable(self) -> None:
-        """턴테이블을 바닥에 관절로 묶고 각도 목표로 돌린다. 위에 놓인 박스는 마찰로 함께 돈다."""
-        stage = self.scene.stage
-        prim = stage.GetPrimAtPath("/World/Turntable")
-        UsdPhysics.RigidBodyAPI.Apply(prim)
-        UsdPhysics.MassAPI.Apply(prim).CreateMassAttr(0.5)
-        tx, ty = self.cfg["turntable"]["center_xy"]
-        joint = UsdPhysics.RevoluteJoint.Define(stage, "/World/TurntableJoint")
-        joint.CreateBody1Rel().SetTargets([prim.GetPath()])
-        joint.CreateAxisAttr("Z")
-        joint.CreateLocalPos0Attr(Gf.Vec3f(tx / 1000, ty / 1000, (self.z0 - self.cfg["turntable"]["height"] / 2) / 1000))
-        joint.CreateLocalPos1Attr(Gf.Vec3f(0, 0, 0))
-        drive = UsdPhysics.DriveAPI.Apply(joint.GetPrim(), "angular")
-        drive.CreateStiffnessAttr(50.0)
-        drive.CreateDampingAttr(5.0)
-        drive.CreateTargetPositionAttr(0.0)
-        UsdPhysics.FilteredPairsAPI.Apply(prim).CreateFilteredPairsRel().AddTarget("/World/TurntableStand")
-
-    # ---- 시간 ----
-    def tick(self) -> None:
-        ws.step(1)
-        if self.recorder is not None:
-            self.recorder.on_tick()
-
-    def wait(self, seconds: float) -> None:
-        for _ in range(round(seconds * 60)):
-            self.tick()
-
-    # ---- 박스 ----
-    def box(self, name: str) -> Box:
-        p, q = (np.asarray(a.numpy(), float).reshape(-1) for a in self.bodies[name].get_world_poses())
-        m = self.meta[name]
-        return Box(name, m["product"], p * 1000, wxyz_to_matrix(q), m["size"], m["barcode"])
-
-    def pile(self) -> list[Box]:
-        half = self.cfg["tray"]["size"][0] / 2
-        out = []
-        for name in self.meta:
-            b = self.box(name)
-            if abs(b.center[0]) < half + 10 and abs(b.center[1]) < half + 10 and b.center[2] < self.z0 + 200:
-                out.append(b)
-        return out
-
-    def teleport(self, name: str, xyz, yaw: float = 0.0, roll: float = 0.0) -> None:
-        """yaw: 수직축 둘레 회전. roll: 그 전에 박스 x축 둘레로 돌리는 각 (90도면 옆면 side가 위로 온다)."""
-        cy, sy, cr, sr = math.cos(yaw / 2), math.sin(yaw / 2), math.cos(roll / 2), math.sin(roll / 2)
-        q = [cy * cr, cy * sr, sy * sr, sy * cr]  # Rz(yaw) Rx(roll)
-        self.bodies[name].set_world_poses(positions=[list(np.asarray(xyz, float) / 1000)], orientations=[q])
-        self.bodies[name].set_velocities(np.zeros((1, 3)), np.zeros((1, 3)))
-
-    def put_away(self, name: str) -> None:
-        """처리가 끝난 박스를 책상 구석으로 치운다 (벨트 끝에서 사람이 가져간 것에 해당)."""
-        self.teleport(name, (300 + 70 * self.done_count, 330, self.size[2] / 2 + 1))
-        self.done_count += 1
-
-    # ---- 카메라 ----
-    def shoot(self, cam: str, depth: bool = False, segment: bool = False, subframes: int = 16, res=None) -> dict:
-        """카메라 영상을 찍는다. 렌더 제품은 카메라와 해상도마다 한 번만 만들고 찍을 때만 켠다.
-        찍을 때마다 만들고 지우면 영상(GIF)처럼 수천 장을 찍을 때 GPU 메모리가 새어 렌더가 멈춘다."""
-        path, full = self.cams[cam]
-        res = tuple(res or full)
-        products = self.__dict__.setdefault("_products", {})
-        if (cam, res) not in products:
-            rp = rep.create.render_product(path, res)
-            rp.hydra_texture.set_updates_enabled(False)
-            products[(cam, res)] = (rp, {})
-        rp, attached = products[(cam, res)]
-        kinds = ["rgb"] + (["depth"] if depth else []) + (["seg"] if segment else [])
-        for kind in kinds:
-            if kind not in attached:
-                a = (rep.AnnotatorRegistry.get_annotator("rgb") if kind == "rgb" else
-                     rep.AnnotatorRegistry.get_annotator("distance_to_image_plane") if kind == "depth" else
-                     rep.AnnotatorRegistry.get_annotator("instance_id_segmentation", init_params={"colorize": False}))
-                a.attach(rp)
-                attached[kind] = a
-        rp.hydra_texture.set_updates_enabled(True)
-        rep.orchestrator.step(rt_subframes=subframes, delta_time=0.0, pause_timeline=False)
-        out = {}
-        for kind in kinds:
-            data = attached[kind].get_data()
-            if kind == "rgb":
-                out["rgb"] = np.asarray(data)[..., :3].copy()
-            elif kind == "depth":
-                out["depth"] = np.asarray(data, np.float32).copy()
-            else:
-                ids, labels = np.asarray(data["data"]).copy(), data["info"]["idToLabels"]
-                out["seg"] = (ids, {int(k): v for k, v in labels.items()})
-        rp.hydra_texture.set_updates_enabled(False)
-        return out
-
-    def camera_model(self, cam: str) -> dict:
-        """카메라의 위치, 보는 방향, 화각. workcell_scene.build_workcell과 같은 식."""
-        c = self.cfg["cameras"][cam]
-        box_h = self.size[2]
-        if cam == "inspect":
-            tx, ty = self.cfg["turntable"]["center_xy"]
-            target = np.array([tx, ty, self.z0 + box_h / 2])
-            e = math.radians(c["elevation"])
-            eye = target + c["distance"] * np.array([-math.cos(e), 0, math.sin(e)])
-            up = (0, 0, 1.0)
-        elif cam == "top":
-            target, eye, up = np.array([0, 0, self.z0]), np.array([0, 0, self.z0 + c["distance"]]), (0, 1.0, 0)
-        else:
-            raise ValueError(cam)
-        look = (target - eye) / np.linalg.norm(target - eye)
-        return {"eye": eye, "look": look, "up": np.asarray(up), "hfov": c["hfov"], "res": c["resolution"]}
+if __name__ == "__main__":
+    open_log()
 
 
 # ---- 바코드와 외관 ----
@@ -351,12 +218,12 @@ def save(name: str, rgb: np.ndarray) -> str:
     path = OUT / name
     path.parent.mkdir(parents=True, exist_ok=True)
     cv2.imwrite(str(path), cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR))
-    return str(path.relative_to(ws.HERE) if path.is_relative_to(ws.HERE) else path)
+    return str(path.relative_to(HERE) if path.is_relative_to(HERE) else path)
 
 
 # ---- 학습 데이터 (계획서 6.2: 손목·상부 카메라, 관절값, 집을 박스를 색으로 표시한 상부 영상) ----
 class Recorder:
-    def __init__(self, cell: Cell, arm: ArmDriver, box: str, index: int) -> None:
+    def __init__(self, cell: CellPort, arm: ArmPort, box: str, index: int) -> None:
         self.cell, self.arm, self.box, self.index = cell, arm, box, index
         self.ticks, self.q, self.target, self.frames, self.frame_ticks = 0, [], [], [], []
 
@@ -390,11 +257,16 @@ class Recorder:
 
 # ---- 동작 ----
 class Flow:
-    cell_class = Cell
+    @staticmethod
+    def _make_cell(cfg: dict) -> CellPort:
+        from isaac_cell import Cell
 
-    def __init__(self, cfg: dict) -> None:
+        return Cell(cfg)
+
+    def __init__(self, cfg: dict, cell: CellPort | None = None) -> None:
+        open_log()
         self.cfg = cfg
-        self.cell = self.cell_class(cfg)
+        self.cell = self._make_cell(cfg) if cell is None else cell
         self.z0 = cfg["plane_height"]
         self.size = tuple(cfg["box"]["size"])
         g = cfg["grasp"]
@@ -419,7 +291,7 @@ class Flow:
         self.gallery = Gallery()
         self.show_cache: dict = {}
         self.episodes = 0
-        self.attached: dict[str, str] = {}
+        self.attached: set[str] = set()
         self.stats = {"picks": 0, "pick_retries": 0, "pushes": 0, "attached": 0, "dropped": 0, "failed": 0}
         self.outcomes: list[dict] = []
         self.no_show: set[str] = set()
@@ -466,7 +338,7 @@ class Flow:
         """들림 높이 또는 이미 운반을 중단한 경우 None."""
         return self.lift_rise(name, z_before)
 
-    def grasp_box(self, arm: ArmDriver, name: str, options, record: bool, refresh=None, *, attempts: int = 4) -> np.ndarray | None:
+    def grasp_box(self, arm: ArmPort, name: str, options, record: bool, refresh=None, *, attempts: int = 4) -> np.ndarray | None:
         """박스를 집어 30mm 든다. 성공하면 잡는 점 좌표계에서 본 박스 자세 (4, 4). 네 번까지 해 본다.
 
         refresh: 실패한 뒤 박스 자세를 다시 보고 집기 후보를 새로 내는 함수. 내려가다 막히면 닫지 않고 다음 후보로 간다.
@@ -554,13 +426,13 @@ class Flow:
                 options = refresh()
         return None
 
-    def measure_grip(self, arm: ArmDriver, name: str) -> np.ndarray:
+    def measure_grip(self, arm: ArmPort, name: str) -> np.ndarray:
         """손 안의 박스 자세를 정답값으로 잰다 (잡는 점 좌표계, 4x4). 실물에서는 손목 카메라로 재는 단계에 해당."""
         b = self.cell.box(name)
         t_box = np.block([[b.rot, b.center[:, None]], [np.zeros((1, 3)), np.ones((1, 1))]])
         return np.linalg.inv(arm.kin.grip(arm.joints()[:-1], self.tcp_of(name))) @ t_box
 
-    def check_hold(self, arm: ArmDriver, name: str, box_in_grip: np.ndarray, phase: str) -> float:
+    def check_hold(self, arm: ArmPort, name: str, box_in_grip: np.ndarray, phase: str) -> float:
         """박스가 손 안에서 얼마나 밀렸는지 (정답 자세와 팔 관절값으로 계산한 자세의 차이). 위치 차이(mm)를 돌려준다."""
         t = arm.kin.grip(arm.joints()[:-1], self.tcp_of(name)) @ box_in_grip
         b = self.cell.box(name)
@@ -575,29 +447,17 @@ class Flow:
                 + (" (떨어뜨림)" if dp > 40 else ""), box=name, phase=phase, mm=dp, deg=dr, axis=axis)
         return dp
 
-    def attach(self, arm: ArmDriver, name: str) -> None:
+    def attach(self, arm: ArmPort, name: str) -> None:
         """집기가 계속 미끄러질 때 쓰는 임시 방편: 박스를 그리퍼에 관절로 붙인다. 반드시 기록에 남긴다."""
-        stage = self.cell.scene.stage
-        gripper = next(str(p.GetPath()) for p in stage.Traverse()
-                       if str(p.GetPath()).startswith(f"/World/{arm.name}/") and p.GetName() == "gripper_link")
-        joint = UsdPhysics.FixedJoint.Define(stage, f"/World/Attach_{name}")
-        joint.CreateBody0Rel().SetTargets([gripper])
-        joint.CreateBody1Rel().SetTargets([f"/World/Boxes/{name}"])
-        t_g = arm.kin.links(arm.joints()[:-1])["gripper_link"]
-        b = self.cell.box(name)
-        rel = np.linalg.inv(t_g) @ np.block([[b.rot, b.center[:, None]], [np.zeros((1, 3)), np.ones((1, 1))]])
-        joint.CreateLocalPos0Attr(Gf.Vec3f(*(rel[:3, 3] / 1000)))
-        from box_model import matrix_to_wxyz
-
-        w, x, y, z = matrix_to_wxyz(rel[:3, :3])
-        joint.CreateLocalRot0Attr(Gf.Quatf(float(w), float(x), float(y), float(z)))
-        self.attached[name] = str(joint.GetPath())
+        self.cell.attach(arm, name)
+        self.attached.add(name)
         self.stats["attached"] += 1
         log("임시 고정", f"{name}이 계속 미끄러져 {arm.name} 그리퍼에 관절로 붙였다. 이 집기는 성공으로 세지 않는다", box=name)
 
     def release_attach(self, name: str) -> None:
         if name in self.attached:
-            self.cell.scene.stage.RemovePrim(self.attached.pop(name))
+            self.attached.remove(name)
+            self.cell.release(name)
 
     def carry_height(self, keep_above: float, exclude: str = "") -> float:
         """들고 지나갈 잡는 점의 높이: 트레이 벽과 트레이에 남은 박스보다 CLEAR_ABOVE 위.
@@ -605,12 +465,12 @@ class Flow:
         pile = [b.top for b in self.cell.pile() if b.id != exclude]
         return max([keep_above, self.tray.wall_top, *pile]) + CLEAR_ABOVE + (self.held_dims(exclude)[1] if exclude else self.grip_h)
 
-    def release_tcp(self, arm: ArmDriver, point, finger_yaw: float, width: float) -> np.ndarray | None:
+    def release_tcp(self, arm: ArmPort, point, finger_yaw: float, width: float) -> np.ndarray | None:
         """놓은 뒤 손을 뺄 때의 잡는 점. 고정 손가락을 박스 면에서 FIXED_GAP만큼 떼고 위로 25mm 뺀다.
         쥔 채로는 닿아도 그만큼 떼면 닿지 않는 자리가 있어 (일렬 배치의 바코드 훼손 트레이, 손가락 -90도) 닿을 때까지 덜 뗀다. 끝내 안 되면 None."""
         return release_offset(arm.kin, self.grip_offset, np.asarray(point, float), finger_yaw, width)
 
-    def place(self, arm: ArmDriver, name: str, box_in_grip: np.ndarray, center_xy, yaw: float, surface: float,
+    def place(self, arm: ArmPort, name: str, box_in_grip: np.ndarray, center_xy, yaw: float, surface: float,
               turns=None, prefer_high: bool = False, release_gap: float = OPEN_GAP) -> None:
         """든 박스를 center_xy에 길이 방향 yaw로 내려놓고 팔을 뺀다. turns: 받아들이는 추가 회전 (기본은 180도, 끝면으로 선 박스는 90도마다).
         prefer_high: True면 호 경로 전체가 풀리며 운반 높이가 가장 높은 손가락 방향을 먼저 고른다 (Stage 1 벨트 위 2층 더미 넘기기)."""
@@ -679,7 +539,7 @@ class Flow:
             return
         raise Unreachable(f"{arm.name}가 {name}을 {np.round(center_xy).tolist()}에 놓을 자세가 없다")
 
-    def lift_to_carry(self, arm: ArmDriver, keep_above: float, exclude: str, box_in_grip: np.ndarray | None = None) -> None:
+    def lift_to_carry(self, arm: ArmPort, keep_above: float, exclude: str, box_in_grip: np.ndarray | None = None) -> None:
         tcp = self.tcp_of(exclude)
         now = arm.kin.grip(arm.target[:-1], tcp)
         yaw = math.atan2(now[1, 0], now[0, 0])
@@ -732,7 +592,7 @@ class Flow:
         start, end = np.array([*p.start, low]), np.array([*p.end, low])
         solve = lambda q: arm.kin.solve_down(q, yaw, tcp)  # noqa: E731
         before = self.cell.box(p.box_id).center
-        stack_push = p.fork_gap is None and self.cfg.get("stack_recovery") and p.height > self.z0 + 10.5 and "pile_side" in self.cell.cams
+        stack_push = p.fork_gap is None and self.cfg.get("stack_recovery") and p.height > self.z0 + 10.5 and self.cell.has_camera("pile_side")
         if stack_push:
             save("stack_push_before.png", self.cell.shoot("pile_side")["rgb"])
 
@@ -894,10 +754,10 @@ class Flow:
 
     def discharge(self, name: str) -> None:
         """벨트를 움직여 박스를 내보낸다."""
-        self.cell.belt.GetSurfaceVelocityEnabledAttr().Set(True)
+        self.cell.belt_run(1)
         x0 = self.cell.box(name).center[0]
         self.cell.wait(3.0)
-        self.cell.belt.GetSurfaceVelocityEnabledAttr().Set(False)
+        self.cell.belt_stop()
         moved = self.cell.box(name).center[0] - x0
         log("벨트", f"{name}을 벨트로 내보냄 ({moved:.0f}mm 이동)", box=name, moved=moved)
         self.cell.put_away(name)
@@ -917,7 +777,7 @@ class Flow:
     def rotate_turntable(self, degrees: float) -> None:
         start, n = self.cell.turn_angle, 60
         for i in range(1, n + 1):
-            self.cell.turn_joint.GetTargetPositionAttr().Set(start + degrees * (i / n) ** 2 * (3 - 2 * i / n))
+            self.cell.turn_to(start + degrees * (i / n) ** 2 * (3 - 2 * i / n))
             self.cell.tick()
         self.cell.turn_angle = start + degrees
         self.cell.wait(0.5)
@@ -1114,7 +974,7 @@ class Flow:
         summary = {"stats": self.stats, "outcomes": self.outcomes, "holds": self.holds}
         (OUT / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1, default=_jsonable), encoding="utf-8")
 
-    def to_slot(self, arm: ArmDriver, name: str, box_in_grip: np.ndarray) -> bool:
+    def to_slot(self, arm: ArmPort, name: str, box_in_grip: np.ndarray) -> bool:
         """든 박스를 스캔 슬롯에 바코드 막대가 스캔 카메라 쪽으로 뻗게(길이 방향 ±90도) 놓는다. 놓쳤으면 False."""
         sx, sy = self.cfg["scan_slot_xy"]
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
@@ -1218,4 +1078,4 @@ if __name__ == "__main__":
         exit_code = 1
         raise
     finally:
-        ws.simulation_app.close(exit_code=exit_code)
+        _CliCell.close(exit_code=exit_code)
