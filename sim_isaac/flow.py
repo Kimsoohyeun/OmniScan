@@ -2,7 +2,7 @@
 
 실행: python sim_isaac/flow.py            (트레이 배치, 약 15~30분. 일렬 배치는 flow_line.py)
       python sim_isaac/flow.py --boxes 1  (위에 얹힌 박스 하나만 처리하고 끝내기)
-결과: sim_isaac/out/flow/ 에 사건 기록(log.jsonl), 카메라 영상, 자동 라벨, 학습 데이터(dataset/)
+결과: sim_isaac/out/flow/ 에 사건 기록(log.jsonl), 카메라 영상, 자동 라벨 (집기 기록 dataset/은 --record-picks일 때만)
 
 순서 (계획서 3장)
   Stage 1  트레이를 보고 집을 수 있는 박스가 있으면 Arm 2가 집고, 없으면 Arm 1이 밀고 다시 본다
@@ -46,7 +46,8 @@ from so101 import FIXED_GAP, GRIP_DEPTH, OPEN_GAP, collision_boxes, end_open_gap
 
 parser = argparse.ArgumentParser()
 parser.add_argument("--boxes", type=int, default=99, help="이 개수만큼 집으면 멈춘다")
-parser.add_argument("--no-record", action="store_true", help="학습 데이터를 저장하지 않는다")
+parser.add_argument("--record-picks", action="store_true", help="집기 관절값과 상부 영상을 dataset/에 저장한다")
+parser.add_argument("--no-record", action="store_true", help="집기 기록을 끄는 예전 옵션 (기본값이라 필요 없음)")
 parser.add_argument("--config", default="workcell.yaml", help="작업 셀 설정. 일렬 배치는 flow_line.py로 실행한다")
 parser.add_argument("--out", default="", help="결과 폴더 (비우면 설정 이름으로 정한다)")
 args, _ = parser.parse_known_args()
@@ -491,7 +492,7 @@ class Flow:
             f = np.array([math.cos(g.finger_yaw), math.sin(g.finger_yaw), 0])
             above, at = g.point + [0, 0, 60], g.point.copy()
             recorder = None
-            if record and not args.no_record:
+            if record and args.record_picks:
                 recorder = Recorder(self.cell, arm, name, self.episodes)
                 save(f"dataset/episode_{self.episodes:03d}_target.png", recorder.marked_top())
                 self.cell.recorder = recorder
