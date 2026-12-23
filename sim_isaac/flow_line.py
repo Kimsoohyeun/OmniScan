@@ -1464,7 +1464,8 @@ class LineFlow(Stage1Planning, flow.Flow):
         r1 = self.ref_flats.get((product_id, view, shape, True), [])
         return r0 + r1 if (r0 and r1) else []
 
-    def check_flats_damage(self, name: str, product_id: int, flats: list, save_imgs: bool = True) -> tuple[float, list[str], str | None, bool]:
+    def check_flats_damage(self, name: str, product_id: int, flats: list, save_imgs: bool = True, *,
+                           unreadable: bool = False) -> tuple[float, list[str], str | None, bool]:
         """본 면(flats)을 상품 product_id의 같은 크기·방향·바코드 유무 등록 사진과 비교해
         (대표 면의 바뀐 자리 비율, 면별 기록, 대표 면, 파손 여부)를 돌려준다.
         흑백 면(0.5%)과 컬러 면(1%)이 섞일 수 있으므로 면마다 자기 기준으로 파손 여부를 정하고,
@@ -1473,11 +1474,14 @@ class LineFlow(Stage1Planning, flow.Flow):
         scored: list[tuple[str, float, np.ndarray]] = []
         barcode_faces = {f for f, _, _, hb in flats if hb}
         for face, view, flat, _ in flats:
-            want_bar = (face in barcode_faces) if barcode_faces else None
+            # 끝까지 못 읽었으면 바코드가 있는 등록 사진에서 라벨 자리를 찾아 제외한다.
+            want_bar = True if unreadable else ((face in barcode_faces) if barcode_faces else None)
             refs = self._refs_for(product_id, view, flat.shape[:2], want_bar)
             if not refs:
                 continue
-            score, dmask = damage_score(flat, refs, EDGE_PX_SIDE if view == "side" else EDGE_PX)
+            score, dmask = damage_score(flat, refs, EDGE_PX_SIDE if view == "side" else EDGE_PX, unreadable=unreadable)
+            if dmask is None:
+                continue
             limit = area_limit(flat)
             faces_checked.append(f"{face}/{view} {score:.1%}")
             if save_imgs and score > limit / 4:
@@ -1983,6 +1987,18 @@ class LineFlow(Stage1Planning, flow.Flow):
             box=name, seconds=job.seconds, waited=job.waited / 60, ious=ious, ious_depth=depth_ious, codes=[v["code"] for v in views],
             picks=self.stats["picks"] - job.picks0, scanned=self.stats["scanned"] - job.scanned0)
         self.stats["table_wait_s"] += job.waited / 60
+        product = verdict.get("product")
+        if verdict["result"] == "barcode_damage" and not inspect_blocked and not read and product is not None:
+            dmg, checked, dface, damaged = self.check_flats_damage(name, product, job.flats, unreadable=True)
+            if checked:
+                self.stats["damage_checked"] += 1
+                self.stats["damage_faces"] += len(checked)
+                log("판정", f"{name}: 턴테이블에서 바코드를 못 읽음. 라벨 밖 파손 검사 "
+                            f"({', '.join(checked)}) → {'item_damage' if damaged else 'barcode_damage'}",
+                    box=name, damage=dmg, damage_face=dface, faces_checked=checked)
+            if damaged:
+                verdict = verdict | {"result": "item_damage"}
+                reason = f"바코드 미판독, 라벨 밖 파손 확인({dface} {dmg:.1%}). "
         label = {"box": name, "result": verdict["result"], "product": verdict.get("product"), "code": verdict.get("code"),
                  "views": [{k: v for k, v in view.items() if k not in ("rgb", "mask")} for view in views],
                  "labeler": "턴테이블 고정 RGB 카메라, 같은 각도의 빈 턴테이블과의 색 차이 (Grounding DINO, SAM 2 아님)"}
@@ -2032,14 +2048,14 @@ class LineFlow(Stage1Planning, flow.Flow):
             dmg, checked, dface, damaged = self.check_flats_damage(name, self.db[known[0]], job.flats)
             if damaged:
                 log("판정", f"{name}: 턴테이블에서 바코드 {known[0]}를 읽었으나 앞서 본 면에서 파손 확인 "
-                           f"({dface} {dmg:.1%}, {', '.join(checked)}) → item_damage", box=name, code=known[0], damage=dmg, damage_face=dface)
+                           f"({dface} {dmg:.1%}, {', '.join(checked)}) → item_damage", box=name, code=known[0], damage=dmg, damage_face=dface, faces_checked=checked)
                 self.isolate(name, "item_damage")
                 self.outcome(name, "item_damage", f"{reason}턴테이블 바코드 정정 후 파손 확인({dface} {dmg:.1%}), item_damage 트레이로 격리")
                 return
             # 집게나 끝면 때문에 못 읽었던 바코드를 턴테이블에서 읽었고 외관과도 맞는다: 그 바코드를 붙여 둔 채 다시 줄에 넣는다
             self.tracked[name] = known[0]
             log("판정", f"{name}: 턴테이블에서 바코드 {known[0]}를 읽음. 외관과 같은 상품 {self.db[known[0]]}이라 "
-                       f"{verdict['result']} → 정정. 바코드를 붙여 두고 벨트에 다시 올린다", box=name, code=known[0])
+                       f"{verdict['result']} → 정정. 바코드를 붙여 두고 벨트에 다시 올린다", box=name, code=known[0], faces_checked=checked)
             self.outcome(name, "corrected", f"{reason}{verdict['result']}에서 턴테이블 바코드로 정정")
             self.reinduct(name, "바코드를 정정한 박스")
             return

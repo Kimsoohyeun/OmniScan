@@ -9,14 +9,14 @@
 더미 만들기
   - 박스 4~6개. 상품은 products 표에서 고르고 (DB 상품이 많게, 신상품은 실행마다 0~2개), 상품마다 박스 크기는 정해져 있다
   - 바코드 면은 윗면, 바닥면, 긴 옆면 둘, 끝면 둘 중에서 고르고 (끝면은 드물게), 8%는 바코드를 가린다 (none)
-  - DB 상품의 20%는 겉면 파손(찢김, 눌림, 얼룩)이 있다. 70%는 바코드 면에, 30%는 다른 면에 둔다
+  - 바코드가 있는 DB 상품의 20%는 겉면 파손(찢김, 눌림, 얼룩)이 있다. 70%는 바코드 면에, 30%는 다른 면에 둔다
   - 1층은 Arm 1 앞 더미 자리(벨트 시작 쪽)에 겹치지 않게 흩고, 1~2개를 그 위에 얹는다 (2층)
   - --density low|mid|high를 주면 밀집도 3단계(낮음 3개 >30mm 떨어짐 / 중간 5개 1층 0~3mm 밀착 / 높음 1층 5개 밀착 + 2층 2개)로 만든다
 
 정답 (기대하는 마지막 처리)
-  DB 상품, 파손 없음 → normal (벨트 끝으로)      바코드를 가린 DB 상품 → barcode_damage 트레이
+  DB 상품, 파손 없음 → normal (벨트 끝으로)      바코드를 가린 정상 DB 상품 → barcode_damage 트레이
   DB 상품, 파손 있음 → item_damage 트레이        바코드를 가린 신상품 → hold (판단 보류 트레이)
-    (단, 바코드 면의 wet 얼룩으로 바코드가 안 읽히면 barcode_damage 트레이)
+    (바코드가 없거나 젖어서 끝까지 안 읽힌 경우에도 파손 있음은 item_damage)
   신상품 → 등록한 뒤 다시 올려 normal            끝면 바코드 → 검사 카메라에서 읽으면 normal
   긴 박스(150mm)가 예외면 → 사람 호출 (턴테이블에 들어가지 않는다)
 """
@@ -24,7 +24,6 @@
 from __future__ import annotations
 
 import argparse
-import functools
 import json
 import math
 import os
@@ -33,13 +32,12 @@ import sys
 import time
 from pathlib import Path
 
-import cv2
 import numpy as np
 import yaml
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
-from box_model import FACES, MODULE_MM, _draw_face, barcode_scale, ean13, face_size_mm  # noqa: E402
+from box_model import FACES, barcode_scale, face_size_mm  # noqa: E402
 from config import load_config  # noqa: E402
 import trial_batch as batch  # noqa: E402
 
@@ -47,8 +45,6 @@ OUT = HERE / "out" / "trials"
 KPI_OUT = HERE / "out" / "kpi"
 FACE_WEIGHTS = {"top": 0.3, "bottom": 0.16, "side": 0.2, "side2": 0.2, "front": 0.07, "back": 0.07}
 DAMAGES = ("torn", "crushed", "wet")
-WRIST_PX_PER_BAR = 4.7  # 손목 카메라(140mm, hfov 66도, 가로 2592px)의 막대당 픽셀 수 (0.33mm 기준)
-_DETECTOR = cv2.barcode.BarcodeDetector()
 DENSITY_SEED_OFFSET = {"low": 10000, "mid": 20000, "high": 30000}
 DENSITY_COUNTS = {"low": (3, 0), "mid": (5, 0), "high": (5, 2)}  # (1층 박스 수, 2층 박스 수)
 LOW_MIN_GAP_MM = 30.0
@@ -604,48 +600,13 @@ def selftest_density() -> None:
     print(f"통과: 모든 밀집도·seed에서 박스 수, 1층 틈, 층 수 확인 ({arm_note})")
 
 
-def _valid_ean13(text: str) -> bool:
-    return len(text) == 13 and text.isdigit() and \
-        (10 - sum(int(c) * (3 if i % 2 else 1) for i, c in enumerate(text[:12])) % 10) % 10 == int(text[12])
-
-
-def _decode_barcode(images: list[np.ndarray]) -> str | None:
-    """flow.decode와 같은 EAN-13 디코더. flow.py를 불러오면 Isaac Sim이 뜨므로 같은 로직만 둔다."""
-    for im in images:
-        for scale in (1, 2, 0.5):
-            x = im if scale == 1 else cv2.resize(im, None, fx=scale, fy=scale,
-                                                 interpolation=cv2.INTER_CUBIC if scale > 1 else cv2.INTER_AREA)
-            _, texts, kinds, _ = _DETECTOR.detectAndDecodeWithType(cv2.cvtColor(x, cv2.COLOR_RGB2BGR))
-            for text, kind in zip(texts or (), kinds or ()):
-                if kind == "EAN_13" and _valid_ean13(text):
-                    return text
-    return None
-
-
-@functools.lru_cache(maxsize=None)
-def wet_barcode_readable(product: int, size_mm: tuple[float, float, float], face: str) -> bool:
-    """바코드 면에 wet 얼룩이 있을 때 손목 카메라 해상도(막대당 약 4.7px)에서 원래 EAN-13을 읽을 수 있는지 본다."""
-    w_mm, h_mm = face_size_mm(face, list(size_mm))
-    img = np.asarray(_draw_face(product, w_mm, h_mm, True, "wet", product * 7 + len(face)))
-    px_per_mm = WRIST_PX_PER_BAR / MODULE_MM
-    w, h = round(w_mm * px_per_mm), round(h_mm * px_per_mm)
-    interp = cv2.INTER_CUBIC if w > img.shape[1] else cv2.INTER_AREA
-    resized = cv2.resize(img, (w, h), interpolation=interp)
-    return _decode_barcode([resized]) == ean13(product)[0]
-
-
-def expected(entry: dict, known: set, box_types: dict | None = None, *, inspect: bool = True) -> str:
+def expected(entry: dict, known: set, *, inspect: bool = True) -> str:
     """기대하는 마지막 처리."""
     is_known = entry["product"] in known
-    if entry["barcode"] == "none":
+    if is_known and entry.get("damage"):
+        final = "item_damage"
+    elif entry["barcode"] == "none":
         final = "barcode_damage" if is_known else "hold"
-    elif entry.get("damage") and is_known:
-        if entry["damage"] == "wet" and entry.get("damage_face") == entry["barcode"]:
-            types = box_types if box_types is not None else load_config("workcell_line.yaml")["box_types"]
-            readable = wet_barcode_readable(entry["product"], tuple(types[entry["type"]]), entry["barcode"])
-            final = "item_damage" if readable else "barcode_damage"
-        else:
-            final = "item_damage"
     else:
         final = "normal"  # 신상품은 등록한 뒤, 끝면 바코드는 정정한 뒤 다시 올려 normal
     # 검사 카메라가 있으면 정상 긴 박스의 끝면도 턴테이블 없이 읽을 수 있다.
@@ -722,14 +683,15 @@ def report(seeds: list[int], perception: str = "gt", density: str | None = None,
             minutes.append(events[-1]["wall_s"] / 60)
         last: dict[str, dict] = {}
         first_verdict: dict[str, str] = {}
-        first_checked: dict[str, set] = {}  # 첫 판정에서 파손 검사로 본 면
+        checked_faces: dict[str, set] = {}  # 파손 검사에 쓴 면
         for o in data["outcomes"]:
             last[o["box"]] = o
         for ev in events:
             box = ev.get("box")
             if ev.get("kind") == "판정" and box and "verdict" in ev and box not in first_verdict:
                 first_verdict[box] = ev["verdict"]["result"]
-                first_checked[box] = {f.split("/")[0] for f in ev.get("faces_checked", [])}
+            if box and ev.get("faces_checked"):
+                checked_faces.setdefault(box, set()).update(f.split("/")[0] for f in ev["faces_checked"])
             if ev.get("kind") == "판정" and box and "damage" in ev and box.startswith("pile"):
                 i = int(box[4:])
                 checked = {f.split("/")[0] for f in ev.get("faces_checked", [])}
@@ -831,7 +793,7 @@ def report(seeds: list[int], perception: str = "gt", density: str | None = None,
         boxes = []
         for i, e in enumerate(pile):
             name = f"pile{i}"
-            want = expected(e, known, trial_cfg["box_types"], inspect="inspect" in trial_cfg["cameras"])
+            want = expected(e, known, inspect="inspect" in trial_cfg["cameras"])
             got = last.get(name, {}).get("result", "처리 안 됨")
             if not (st.get("stage1_only") or st.get("baseline")) and got in ("처리 안 됨", "registered", "corrected"):
                 totals["unprocessed"] += 1
@@ -846,19 +808,19 @@ def report(seeds: list[int], perception: str = "gt", density: str | None = None,
             by_type.setdefault(e["type"], [0, 0])
             by_type[e["type"]][0] += ok
             by_type[e["type"]][1] += 1
-            wet_unreadable = (e.get("damage") == "wet" and e.get("damage_face") == e["barcode"]
-                              and not wet_barcode_readable(e["product"], tuple(trial_cfg["box_types"][e["type"]]), e["barcode"]))
-            if e.get("damage") and e["product"] in known and not wet_unreadable:
+            if e.get("damage") and e["product"] in known:
                 key = "barcode_face" if e["damage_face"] == e["barcode"] else "other_face"
-                damage_seen[key][0] += first_verdict.get(name) == "item_damage"
+                damage_seen[key][0] += got == "item_damage"
                 damage_seen[key][1] += 1
-                if e["damage_face"] in first_checked.get(name, ()):
-                    damage_seen["seen_face"][0] += first_verdict.get(name) == "item_damage"
+                if e["damage_face"] in checked_faces.get(name, ()):
+                    damage_seen["seen_face"][0] += got == "item_damage"
                     damage_seen["seen_face"][1] += 1
             fv = first_verdict.get(name)
             want_first = "new_product" if e["product"] not in known and e["barcode"] != "none" else want
-            if e["barcode"] in ("front", "back"):
-                want_first = None  # 턴테이블에서 정정하거나 스캔 지점에서 끝면을 읽어 첫 판정이 갈린다. 마지막 처리로만 본다
+            if e["barcode"] == "none" and want == "item_damage":
+                want_first = "barcode_damage"  # 파손 여부는 턴테이블을 거친 뒤 확정한다
+            if e["barcode"] in ("front", "back") or (e.get("damage") == "wet" and e.get("damage_face") == e["barcode"]):
+                want_first = None  # 첫 판정은 바코드를 읽었는지에 따라 갈린다. 마지막 처리로 평가한다
             if not (st.get("stage1_only") or st.get("baseline")) and want_first in (
                     "normal", "item_damage", "barcode_damage", "hold", "new_product"):
                 verdict_hits.setdefault(want_first, [0, 0])
@@ -1039,10 +1001,10 @@ def report(seeds: list[int], perception: str = "gt", density: str | None = None,
         lines += [f"| {k} | {pct(*v)} |" for k, v in sorted(by_kind.items())]
         lines += ["", "## 박스 크기별", "", "| 크기 | 기대한 곳으로 감 |", "|---|---|"]
         lines += [f"| {k} {cfg['box_types'][k]} | {pct(*v)} |" for k, v in sorted(by_type.items())]
-        lines += ["", "## 첫 판정 정답률", "", "첫 판정이 빠진 박스도 분모에 넣고, 끝면 바코드는 최종 처리로만 평가한다.", "", "| 기대한 첫 판정 | 맞음 |", "|---|---|"]
+        lines += ["", "## 첫 판정 정답률", "", "첫 판정이 빠진 박스도 분모에 넣는다. 끝면 바코드와 바코드 면이 젖은 박스는 최종 처리로 평가한다.", "", "| 기대한 첫 판정 | 맞음 |", "|---|---|"]
         lines += [f"| {k} | {pct(*v)} |" for k, v in sorted(verdict_hits.items())]
         lines += ["", "## 파손 찾기", "",
-                  f"- 바코드 면의 파손: {pct(*damage_seen['barcode_face'])}을 첫 판정에서 item_damage로 찾음",
+                  f"- 바코드 면의 파손: {pct(*damage_seen['barcode_face'])}을 최종 처리에서 item_damage로 찾음",
                   f"- 다른 면의 파손: {pct(*damage_seen['other_face'])}",
                   f"- 파손된 면을 카메라로 본 경우: {pct(*damage_seen['seen_face'])}"]
         if damage_scores["normal"]:
