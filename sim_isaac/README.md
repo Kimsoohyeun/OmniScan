@@ -5,6 +5,7 @@
 [![위에서 본 셀 배치. 누르면 설명 페이지가 열립니다](images/cell_layout_top.png)](https://claude.ai/artifact/KXmLYEG24hu8Ev1rx63WtP)
 
 - **셀이 어떻게 움직이는지:** [웹 페이지](https://claude.ai/artifact/KXmLYEG24hu8Ev1rx63WtP) 또는 [스캔 셀 구조](docs/셀_구조.md)
+- **더미가 들어와서 나갈 때까지 (처음 보는 사람용):** [전체 과정](docs/전체_과정.md)
 - **어디까지 했는지:** [진행 상황](docs/README.md)
 - **왜 이렇게 정했는지:** [결정 기록](docs/결정_기록.md)
 - **배치 치수, 카메라 계산, 부품별 시험 결과:** [셀 상세 기록](docs/셀_상세_기록.md)

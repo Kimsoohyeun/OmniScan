@@ -4,6 +4,18 @@
 
 | 파일 | 설명 | 출처 | 커밋 | 날짜 | 크기 |
 | --- | --- | --- | --- | --- | --- |
+| [process_flow.png](process_flow.png) | 전체 흐름도: Stage 1 줄 세우기, Stage 2 판독과 판정, Stage 3 예외 처리, 재투입 | `run_line` 순서를 그린 개념도 | 이 변경 | 2026-12-23 | 313 KB |
+| [process_cell_parts.jpg](process_cell_parts.jpg) | 스캔 셀의 팔·카메라·받침·트레이에 번호와 이름을 붙인 화면 (시뮬레이션) | 전체 공정 실행 night-2026-12-23 / flow-grd-305 | 이 변경 | 2026-12-23 | 100 KB |
+| [process_pile_found.jpg](process_pile_found.jpg) | 위 카메라 원본과 박스 다섯 개를 찾아낸 결과 비교 (시뮬레이션) | 전체 공정 실행 night-2026-12-23 / flow-grd-305 | 이 변경 | 2026-12-23 | 98 KB |
+| [process_lined_up_rule.png](process_lined_up_rule.png) | "줄 섰다"로 치는 기준 다섯 가지를 위에서 본 그림 | `lined_up` 기준을 그린 개념도 | 이 변경 | 2026-12-23 | 71 KB |
+| [process_stage1_order.png](process_stage1_order.png) | Arm 1이 다음 동작을 고르는 순서: 집기, 밀기, 준비 밀기, 벨트로 떼어 내기, 기운 박스 집기 (시뮬레이션) | `stage1_step` 순서와 기존 GIF 장면 | 이 변경 | 2026-12-23 | 442 KB |
+| [process_stage1_run.jpg](process_stage1_run.jpg) | 붙어 있는 다섯 박스를 한 줄로 만드는 아홉 장면 (시뮬레이션) | 전체 공정 실행 night-2026-12-23 / flow-grd-305 | 이 변경 | 2026-12-23 | 264 KB |
+| [process_stage2_order.png](process_stage2_order.png) | Arm 2가 바코드를 찾는 순서: 윗면, 먼 쪽 옆면, 180° 돌리기, 굴리기, 검사 카메라 | `run_find_barcode` 순서를 그린 개념도 | 이 변경 | 2026-12-23 | 207 KB |
+| [process_barcode_side.jpg](process_barcode_side.jpg) | 옆면의 바코드를 찾아 굴리고 여섯 면을 확인해 정상 판정한 과정 (시뮬레이션) | 전체 공정 실행 night-2026-12-23 / flow-grd-305 | 이 변경 | 2026-12-23 | 165 KB |
+| [process_barcode_bottom.jpg](process_barcode_bottom.jpg) | 바닥에 깔린 바코드를 두 번 굴려 위로 올린 과정 (시뮬레이션) | 전체 공정 실행 night-2026-12-23 / flow-grd-305 | 이 변경 | 2026-12-23 | 164 KB |
+| [process_damage_check.jpg](process_damage_check.jpg) | 눌린 자국을 정상 사진과 겹쳐 찾은 과정. 빨간 곳이 달라진 자리 7.5% (시뮬레이션) | 전체 공정 실행 night-2026-12-23 / flow-grd-305 | 이 변경 | 2026-12-23 | 123 KB |
+| [process_turntable_views.jpg](process_turntable_views.jpg) | 처음 보는 상품을 30°씩 돌려 찍은 12장 (시뮬레이션) | 전체 공정 실행 night-2026-12-23 / flow-grd-305 | 이 변경 | 2026-12-23 | 182 KB |
+| [process_end.jpg](process_end.jpg) | 실행이 끝난 뒤 다섯 박스가 간 곳 (시뮬레이션) | 전체 공정 실행 night-2026-12-23 / flow-grd-305 | 이 변경 | 2026-12-23 | 102 KB |
 | [cad_layout_clearance.png](cad_layout_clearance.png) | 발주 v2→v3의 전체 평면과 05·16 모서리 및 12a 카메라 높이 변경 | CAD 명목 배치 | 이 변경 | 2026-12-23 | 184KB |
 | [flip_inside.png](flip_inside.png) | 박스를 앞뒤로 넘길 때 속 물건(공과 네모)이 쏠리는 모습 | box_motion_test.py --flip | 1fd12bf | 2026-12-11 | 464KB |
 | [line_flow.png](line_flow.png) | 일렬 배치 흐름: 더미 도착, Arm 1 줄 세우기, 손목 카메라 바코드 탐색, 굴려 뒤집기, 신상품 턴테이블 촬영, 끝 | flow_line.py | 1b3a976 | 2026-12-14 | 764KB |
