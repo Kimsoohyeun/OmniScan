@@ -139,7 +139,7 @@ def top_plane(pts: np.ndarray, rng: np.random.Generator, iters: int = 80, *,
         return None
     q = pts[best[1]]
     c = q.mean(0)
-    n = np.linalg.svd(q - c)[2][2]
+    n = np.linalg.svd(q - c, full_matrices=False)[2][2]
     n = n if n[2] >= 0 else -n
     return n, c, np.abs((pts - c) @ n) < PLANE_TOL
 
@@ -317,6 +317,139 @@ def upper_mask(cam, depth, merged_mask, top_z):
     return (labels == label) if counts[label] >= 20 else None
 
 
+def split_stacked_masks(cam: dict, depth: np.ndarray, masks: list[np.ndarray],
+                        z0: float) -> tuple[list[np.ndarray], list[int]]:
+    """합쳐진 모델 마스크를 나누고, 각 결과의 원래 모델 마스크 번호를 돌려준다."""
+    split = list(masks)
+    sources = list(range(len(masks)))
+    valid_depth = np.isfinite(depth) & (depth > 0)
+    for i, merged in enumerate(masks):
+        levels = mask_top_levels(cam, depth, merged, z0)
+        if not levels or round(levels[1] - levels[0], 1) <= 15:
+            continue
+        lower_z, upper_z = (z0 + level for level in levels)
+        upper = upper_mask(cam, depth, merged, upper_z)
+        if upper is None:
+            continue
+        valid = merged & valid_depth
+        points = to_world(cam, depth, valid)
+        lower_band = np.zeros_like(merged)
+        lower_band[valid] = np.abs(points[:, 2] - lower_z) <= 6
+        # 깊이 띠에 끝만 걸친 옆면은 가늘다. 발자국을 맞추기 전에 이 띠를 침식한다.
+        interior = cv2.erode(lower_band.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
+        lower_top = to_world(cam, depth, interior)[:, :2].astype(np.float32)
+        upper_points = to_world(cam, depth, upper)
+        upper_top = upper_points[np.abs(upper_points[:, 2] - upper_z) <= 6, :2].astype(np.float32)
+        if min(len(lower_top), len(upper_top)) < SLOT_DEPTH_MIN_PTS:
+            continue
+
+        # 아래 윗면의 바깥 윤곽은 가운데가 가려져도 남는다. 위 윗면의 80% 이상이
+        # 이 발자국 안에 있어야 나란히 붙은 상자와 가장자리만 겹치는 상자를 제외한다.
+        footprint = cv2.boxPoints(cv2.minAreaRect(lower_top))
+        outline = cv2.convexHull(upper_top)
+        area = cv2.contourArea(outline)
+        overlap, _ = cv2.intersectConvexConvex(footprint, outline)
+        if area <= 0 or overlap < 0.8 * area:
+            continue
+        upper_area = np.count_nonzero(upper)
+        # 모델에서 윗상자의 일부만 덮었으면 같은 깊이로 이어진 나머지 윗면도 쓴다.
+        if np.count_nonzero(upper & merged) < SLOT_DEPTH_MIN_PTS:
+            continue
+
+        lower = merged & ~upper
+        # 위 상자의 옆면이 남아 있으면 measure가 아래 윗면의 높이를 높게 잰다.
+        lower[valid] &= points[:, 2] <= lower_z + 6
+        split[i] = lower
+        for j, other in enumerate(split):
+            if j != i and np.count_nonzero(upper & other) > 0.5 * max(upper_area, np.count_nonzero(other)):
+                break
+        else:
+            split.append(upper)
+            sources.append(i)
+    return split, sources
+
+
+def recover_unmasked_tops(cfg: dict, cam: dict, depth: np.ndarray,
+                          masks: list[np.ndarray]) -> list[np.ndarray]:
+    """분할이 빠뜨린 벨트 위 박스의 윗면을 깊이에서 보완한다."""
+    z0 = cfg["plane_height"]
+    belt = input_area(cfg)
+    valid = np.isfinite(depth) & (depth > 0)
+    points = to_world(cam, depth, valid)
+    x, y, z = points.T
+    high = ((z > z0 + 2 * SLOT_DEPTH_HEIGHT)
+            & (np.abs(x - belt["center_x"]) <= belt["length"] / 2)
+            & (np.abs(y) <= belt["width"] / 2))
+    if plate := cfg.get("flip_plate"):
+        px, py = plate["center_xy"]
+        plate_l, plate_w = plate["size"]
+        high &= (np.abs(x - px) > plate_l / 2) | (np.abs(y - py) > plate_w / 2)
+    covered_pixels = np.zeros(depth.shape, bool)
+    for mask in masks:
+        covered_pixels |= mask
+    residual = np.zeros(depth.shape, bool)
+    residual[valid] = high
+    residual &= ~covered_pixels
+    kernel = np.ones((3, 3), np.uint8)
+    seeds = cv2.morphologyEx(residual.astype(np.uint8), cv2.MORPH_OPEN, kernel)
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(seeds)
+
+    faces = []
+    rng = np.random.default_rng(0)
+    for label in range(1, n):
+        if stats[label, cv2.CC_STAT_AREA] < SLOT_DEPTH_MIN_PTS:
+            continue
+        component = labels == label
+        pts = to_world(cam, depth, component)
+        plane = top_plane(pts, rng)
+        if plane is None:
+            continue
+        normal, center, on_plane = plane
+        if normal[2] < math.cos(math.radians(50)) or on_plane.sum() < SLOT_DEPTH_MIN_PTS:
+            continue
+        # 세로 면은 제외하고, 마스크가 살짝 작게 나와 같은 면이 이어진 경우도 제외한다.
+        edge = cv2.dilate(component.astype(np.uint8), kernel).astype(bool) & covered_pixels
+        edge_pts = to_world(cam, depth, edge)
+        if np.count_nonzero(np.abs((edge_pts - center) @ normal) < PLANE_TOL) >= 20:
+            continue
+        face = np.zeros(depth.shape, bool)
+        face[component] = np.abs((pts - center) @ normal) <= 2 * PLANE_TOL
+        measured = measure(cam, depth, face, z0)
+        if measured is None:
+            continue
+        faces.append((face, measured))
+    if not faces:
+        return []
+
+    observed = perceive_belt(cfg, depth, masks)
+    candidates = [f for _, f in faces]
+    classify(observed + candidates, cfg)
+    recovered = []
+    for face, f in faces:
+        # 기존 분류가 고른 자세에서 예상하는 면 크기와 실제 깊이 면적이 모두 맞아야 한다.
+        box = perceived_box(f, "", cfg, z0)
+        length, width = box.dims[:2]
+        if not np.allclose(f["top"], (length, width), atol=3, rtol=0.05):
+            continue
+        expected_top = project(cam, _box_top_corners(box)).astype(np.float32)
+        # 점 몇 개만 사각형 끝까지 남는 띠나 로봇 부품은 윗면 면적을 채우지 못한다.
+        if face.sum() < 0.75 * cv2.contourArea(expected_top):
+            continue
+        support = [z0]
+        footprint = cv2.convexHull(box.footprint().astype(np.float32))
+        footprint_area = cv2.contourArea(footprint)
+        for lower in observed:
+            if lower["top_h"] >= f["top_h"] - 2 * SLOT_DEPTH_HEIGHT:
+                continue
+            rect = (tuple(lower["xy"]), lower["top"], math.degrees(lower["yaw"]))
+            overlap, _ = cv2.intersectConvexConvex(cv2.boxPoints(rect), footprint)
+            if overlap >= 0.5 * footprint_area:
+                support.append(z0 + lower["top_h"])
+        if any(abs(box.bottom - h) <= 2 * PLANE_TOL for h in support):
+            recovered.append(face)
+    return recovered
+
+
 def side_support(cfg, depth, boxes):
     """측면에서 윗물체와 받침의 점 수를 센다. 본 적 없는 상자의 자세를 만들지 않는다."""
     cam = camera(cfg, "support")
@@ -490,6 +623,8 @@ def draw_overlay(rgb: np.ndarray, cam: dict, found: list[dict], masks: list[np.n
         cv2.polylines(out, [pts], True, col, 2, cv2.LINE_AA)
         c_px = np.round(project(cam, np.array([[*f["xy"], z0 + f["top_h"]]]))[0]).astype(int)
         tag = f"{f['type']} L{f['layer']}" if name != "ghost" else f"ghost:{f['type']}"
+        if f.get("source") == "depth":
+            tag = f"D {tag}"
         tx, ty = int(np.clip(c_px[0] - 32, 4, out.shape[1] - 90)), int(np.clip(c_px[1] - 4, 14, out.shape[0] - 6))
         cv2.putText(out, tag, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.42, (0, 0, 0), 3, cv2.LINE_AA)
         cv2.putText(out, tag, (tx, ty), cv2.FONT_HERSHEY_SIMPLEX, 0.42, col, 1, cv2.LINE_AA)
