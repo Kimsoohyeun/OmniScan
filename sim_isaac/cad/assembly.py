@@ -6,7 +6,7 @@ from math import hypot, sqrt
 from build123d import Axis
 
 from . import arms, cameras, conveyor, specs, turntable
-from .geometry import axial_cylinder, box, cylinder, double_d, hex_prism, prism
+from .geometry import axial_cylinder, box, cylinder, double_d, hex_prism, prism, slot
 
 
 def verify_assembly():
@@ -26,13 +26,38 @@ def verify_assembly():
     upper_ring = ring.translate((0, 0, specs.BEARING_CENTERS[1] - pilot_offset))
     lower_ring = ring.rotate(Axis.X, 180).translate((0, 0, specs.BEARING_CENTERS[0] + pilot_offset))
     platter = turntable.platter(0).shape.translate((0, 0, specs.TABLE_BOTTOM))
-    # 사진 기준에서 잠정 채택한 모터 몸통·축 명목 치수.
+    # 28BYJ-48 공개 도면 기준 명목 치수(몸통 Ø28×19, 귀 42×7×1, 배선 커버 17×17.5×19, 보스 Ø9×1.5, 축 Ø5×8.5).
     motor_body = cylinder(28, 19, y=-specs.MOTOR_OFFSET, z=specs.MOTOR_FACE-19)
+    motor_ears = slot(7, 42, 0, -specs.MOTOR_OFFSET, specs.MOTOR_FACE - 1, 1)
+    motor_cover = box(17, 17.5, 19, y=-specs.MOTOR_OFFSET - 17.5 / 2, z=specs.MOTOR_FACE - 19)
     motor_boss = cylinder(9, 1.5, z=specs.MOTOR_FACE)
     shaft = double_d(3.0, 10 - 1.5, z=specs.MOTOR_FACE+1.5, diameter=5.0)
     clearance("28BYJ-48 몸통과 하우징", housing, motor_body)
+    clearance("28BYJ-48 고정 귀와 하우징", housing, motor_ears)
+    clearance("28BYJ-48 배선 커버와 하우징", housing, motor_cover)
     clearance("28BYJ-48 편심 돌출부와 하우징", housing, motor_boss)
     clearance("28BYJ-48 출력축과 하우징", housing, shaft)
+    # 아래에서 곧게(+Z) 넣는 연속 삽입 경로 및 귀·커버·몸통 각 1 mm 여유 포락체.
+    motor_insert_path = (cylinder(28, specs.MOTOR_FACE, y=-specs.MOTOR_OFFSET, z=0)
+                         + slot(7, 42, 0, -specs.MOTOR_OFFSET, 0, specs.MOTOR_FACE)
+                         + box(17, 17.5, specs.MOTOR_FACE, y=-specs.MOTOR_OFFSET - 17.5 / 2, z=0)
+                         + cylinder(9, specs.MOTOR_FACE + 1.5, z=0)
+                         + double_d(3.0, specs.MOTOR_FACE + 10, z=0, diameter=5.0))
+    clearance("28BYJ-48 아래 삽입 경로와 하우징", housing, motor_insert_path)
+    motor_margin_path = (cylinder(30, specs.MOTOR_FACE, y=-specs.MOTOR_OFFSET, z=0)
+                         + slot(9, 44, 0, -specs.MOTOR_OFFSET, 0, specs.MOTOR_FACE)
+                         + box(19, 18.5, specs.MOTOR_FACE, y=-specs.MOTOR_OFFSET - 18.5 / 2, z=0))
+    clearance("28BYJ-48 아래 삽입 1 mm 여유 포락체와 하우징", housing, motor_margin_path)
+    wire_exit = box(15, 27, 5, y=-specs.MOTOR_OFFSET - 17.5 - 27 / 2, z=0)
+    clearance("28BYJ-48 전선 배출 홈과 하우징", housing, wire_exit)
+    for x in (-specs.MOTOR_EAR_PITCH / 2, specs.MOTOR_EAR_PITCH / 2):
+        tool = cylinder(12, specs.MOTOR_FACE, x=x, y=-specs.MOTOR_OFFSET, z=0)
+        clearance(f"28BYJ-48 M4 볼트 공구 경로와 하우징 (x={x:+.1f})", housing, tool)
+        bolt = cylinder(4, 10, x=x, y=-specs.MOTOR_OFFSET, z=specs.MOTOR_FACE - 1)
+        clearance(f"28BYJ-48 M4 고정 볼트와 하우징 (x={x:+.1f})", housing, bolt)
+        nut = (hex_prism(7, 3.2, specs.MOTOR_FACE + 4.5) - cylinder(4, 3.4, z=specs.MOTOR_FACE + 4.4))
+        nut = nut.translate((x, -specs.MOTOR_OFFSET, 0))
+        clearance(f"28BYJ-48 M4 너트와 하우징 (x={x:+.1f})", housing, nut)
     clearance("회전 상판과 하우징", platter, housing)
     clearance("위 링의 파일럿과 하우징", upper_ring, housing)
     clearance("아래 링의 파일럿과 하우징", lower_ring, housing)
@@ -54,7 +79,13 @@ def verify_assembly():
                                        not stand.is_inside((x, y, specs.ARM_Z + 0.01)))})
     height("뒤집기 받침 끝", conveyor.flip(0).shape.bounding_box().max.Z, specs.FLIP_FAR_Z)
     acrylic = box(70, 70, 3, z=specs.ACRYLIC_Z-3)
-    clearance("아크릴 판과 검사 카메라 하우징", acrylic, cameras.inspection(0).shape)
+    inspect_housing = cameras.inspection(0).shape
+    clearance("아크릴 판과 검사 카메라 하우징", acrylic, inspect_housing)
+    inspect_board = box(*specs.OV5640, z=specs.LENS_Z - specs.OV5640[2])
+    clearance("검사 카메라 OV5640과 하우징", inspect_board, inspect_housing)
+    for x in (-36, 36):
+        usb_pass = box(9.2, 17.8, 14.8, x=x, z=15.1)
+        clearance(f"검사 카메라 좌우 USB 관통 홈 (x={x:+d})", usb_pass, inspect_housing)
     def minimum(name, actual, expected):
         results.append({"check": name, "actual_mm": actual, "minimum_mm": expected,
                         "passed": actual >= expected - 0.0001})
@@ -203,13 +234,31 @@ def _check_home_sensor(clearance, height, minimum, housing, platter):
     outer = specs.FLAG_RADIUS + specs.FLAG_THICKNESS / 2
     # 판과 함께 도는 감지편의 날, 두꺼운 체결부, 체결블록의 회전 포락체.
     blade_sweep = bore_sweep(inner, outer, flag_z, flag_z + 5)
-    shank_sweep = bore_sweep(flag_y - 4, hypot(flag_y, 10), flag_z + 5, specs.TABLE_BOTTOM)
+    shank_sweep = bore_sweep(flag_y - 4, hypot(flag_y, 10), flag_z + 5,
+                             specs.TABLE_BOTTOM + specs.FLAG_TOP_EXTEND)
     block_sweep = bore_sweep(flag_y, hypot(flag_y + specs.FLAG_MOUNT_DEPTH, 11),
                              block_z, specs.TABLE_BOTTOM)
     for label, swept in (("감지편 날", blade_sweep), ("감지편 체결부", shank_sweep),
                          ("감지편 블록", block_sweep)):
         for other_label, other_shape in fixed:
             clearance(f"{label} 한 바퀴와 {other_label}", swept, other_shape)
+    for offset in (-specs.FLAG_TRAVEL, specs.FLAG_TRAVEL):
+        shifted = flag.translate((0, 0, offset))
+        tag = f"감지편 ({offset:+.1f} mm)"
+        clearance(f"{tag}과 회전 상판", shifted, platter)
+        clearance(f"{tag}과 조절 M3 볼트", shifted, flag_bolt)
+        for other_label, other_shape in fixed:
+            clearance(f"{tag}과 {other_label}", shifted, other_shape)
+        shifted_blade = bore_sweep(inner, outer, flag_z + offset, flag_z + 5 + offset)
+        shifted_shank = bore_sweep(flag_y - 4, hypot(flag_y, 10), flag_z + 5 + offset,
+                                   specs.TABLE_BOTTOM + specs.FLAG_TOP_EXTEND + offset)
+        for label, swept in ((f"{tag} 날", shifted_blade), (f"{tag} 체결부", shifted_shank)):
+            for other_label, other_shape in fixed:
+                clearance(f"{label} 한 바퀴와 {other_label}", swept, other_shape)
+        shifted_inserted = slot & shifted
+        minimum(f"{tag} 광학 슬롯 삽입 깊이",
+                shifted_inserted.bounding_box().size.Z if shifted_inserted else 0, 1)
+        minimum(f"{tag} 광학 슬롯 바닥 여유", flag_z + offset - gate_base, 1)
 
     height("ONE022 슬롯과 감지편의 중심 반경", (inner + outer) / 2, sensor_y)
     minimum("감지편 좌우 중 작은 슬롯 여유",

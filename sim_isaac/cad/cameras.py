@@ -53,8 +53,6 @@ def inspection(_):
                     (11, -41, 52), (-11, -41, 52), (-31.8, -41, 31)],
                    11, (0, 1, 0))
     shape -= box(13, 11, 9, y=36, z=4)
-    for x in (-33.25, 33.25):
-        shape -= box(3.7, 18, 15, x=x, z=15)
     board_width, board_depth, board_height = OV5640
     deck = LENS_Z - board_height - 0.5
     for x in (-27, 27):
@@ -63,8 +61,12 @@ def inspection(_):
         for y in (-5, 5):
             shape -= box(4.2, 3, 8, x=x+0.5, y=y, z=deck - 8)
     shape += box(board_width - 6, board_depth + 2, 3, z=deck - 3)
+    # 짧은 끝 USB 커넥터와 케이블이 빠지도록 좌우 Z 15~30, Y ±9 홈을 바깥까지 관통한다.
+    for x in (-36, 36):
+        shape -= box(9.2, 18, 15, x=x, z=15)
     model = Model(shape)
     model.wall("아크릴 자리 옆벽", (width/2, 0, 63), (40.5, 0, 63))
+    model.wall("USB 홈 위 옆벽", (31.5, 0, 45), (40.5, 0, 45))
     model.wall("하우징 바닥", (0, -20, 0), (0, -20, 4))
     return model
 
