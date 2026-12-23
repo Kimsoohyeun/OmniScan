@@ -82,7 +82,7 @@ def generate(output, source, overview_path=None, renders=True):
                            encoding="utf-8")
     if renders:
         overview(rendered, overview_path or output / "real_workcell_stl_overview.png")
-    if all(result["passed"] for result in [*report[:len(PARTS)], *assembly]):
+    if all(result["passed"] for result in [*report[:len(PARTS)], *assembly] if result.get("required", True)):
         write_order(output, sorted(accepted, key=lambda part: part.number), finger_status)
     return all(result["passed"] for result in report)
 
