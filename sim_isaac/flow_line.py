@@ -470,7 +470,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.human_remove = bool(extra.human_remove)
         self.stage1_only = bool(extra.stage1_only)
         self.baseline = bool(extra.baseline)
-        self.input_boxes = [b.id for b in self.cell.pile()] if hasattr(self.cell, "pile") else []
+        self.input_boxes = list(self.cell.loaded_boxes())
         self.box_pick_fails: dict[str, int] = {}
         self.human_removed_boxes: list[str] = []
         self.stage1_lined: set[str] = set()
@@ -1984,7 +1984,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             img = save(f"stage3/{name}/view{k:02d}.jpg", small)
             cv2.imwrite(str(flow.OUT / f"stage3/{name}/view{k:02d}_mask.png"),
                         cv2.resize(empty_mask.astype(np.uint8) * 255, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_NEAREST))
-            return {"angle": 30 * k, "image": img, "bbox": None, "iou": 0.0, "iou_depth": 0.0,
+            iou = 0.0 if shot.get("seg") is not None else None
+            return {"angle": 30 * k, "image": img, "bbox": None, "iou": iou, "iou_depth": iou,
                     "code": None, "rgb": rgb, "mask": empty_mask, "unusable": True}
         roi = self.table_roi(cam, rgb.shape, height, radius)
         by_color = self.solid((np.abs(rgb.astype(int) - bg["rgb"].astype(int)).sum(axis=2) > 45) & ~self.shadow(rgb, bg["rgb"]) & roi)

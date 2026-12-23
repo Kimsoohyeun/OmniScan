@@ -916,12 +916,11 @@ class Flow:
             if not usable:
                 mask = np.zeros(rgb.shape[:2], dtype=bool)
                 by_color = mask
-                ids, labels = shot["seg"]
-                truth = np.isin(ids, [i for i, v in labels.items() if f"/Boxes/{name}/" in v])
+                iou = 0.0 if shot.get("seg") is not None else None
                 img = save(f"stage3/{name}/view{k:02d}.png", rgb)
                 cv2.imwrite(str(OUT / f"stage3/{name}/view{k:02d}_mask.png"), mask.astype(np.uint8) * 255)
-                views.append({"angle": 30 * k, "image": img, "bbox": None, "iou": 0.0,
-                              "iou_color": 0.0, "code": None, "rgb": rgb, "mask": mask, "unusable": True})
+                views.append({"angle": 30 * k, "image": img, "bbox": None, "iou": iou,
+                              "iou_color": iou, "code": None, "rgb": rgb, "mask": mask, "unusable": True})
                 continue
             with np.errstate(invalid="ignore"):  # 둘 다 무한대(배경 없음)인 곳은 nan이 되고 False로 친다
                 closer = (bg["depth"] - shot["depth"]) > 0.003  # 배경보다 3mm 이상 가까운 곳

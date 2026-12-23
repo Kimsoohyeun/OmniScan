@@ -114,6 +114,10 @@ class CellPort(Protocol):
         """입력 구역 위 박스들의 현재 상태를 읽는다. Isaac은 물리 정답을 쓴다."""
         ...
 
+    def loaded_boxes(self) -> list[str]:
+        """처음 올려 둔 박스 이름. 시뮬레이션은 벨트 밖으로 떨어진 것도 알고, 실물은 처음 본 것만 안다."""
+        ...
+
     def confirm(self, ask: Ask, name: str, *, arm: ArmPort | None = None) -> Verdict:
         """움직인 뒤 새로 본 것으로 결과를 답한다. box()의 자세는 계획용이라 근거로 쓰지 않는다."""
         ...

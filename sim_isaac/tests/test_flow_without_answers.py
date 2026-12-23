@@ -18,6 +18,7 @@ import yaml
 from sim_isaac import flow, flow_line
 from sim_isaac.cell_logic import Box, Gallery
 from sim_isaac.cell_port import Ask, Check, Verdict
+from sim_isaac.ground_truth_cell import GroundTruthConfirmation
 from sim_isaac.mock_cell import MockCell, main as mock_main
 from test_mock_cell import ColorFeatures, easy_config
 
@@ -164,7 +165,7 @@ class AnswerRemovalUnitTests(unittest.TestCase):
         line = flow_line.LineFlow.__new__(flow_line.LineFlow)
         size = (60, 40, 30)
         box = Box("box-a", -1, np.array([200.0, 0.0, 15.0]), np.eye(3), size, "")
-        rgb = np.full((32, 32, 3), 120, dtype=np.uint8)
+        rgb = np.random.default_rng(0).integers(60, 180, (32, 32, 3), dtype=np.uint8)
         depth = np.full((32, 32), 0.5, dtype=np.float32)
         line.cell = SimpleNamespace(
             meta={},
@@ -196,6 +197,11 @@ class AnswerRemovalUnitTests(unittest.TestCase):
             view = line.table_shot("box-a", 0, 40.0, 50.0)
             self.assertIsNone(view["iou"])
             self.assertIsNone(view["iou_depth"])
+            self.assertNotIn("unusable", view)
+            line.cell.shoot = lambda cam, **kw: {"rgb": np.zeros_like(rgb), "depth": depth}
+            blank = line.table_shot("box-a", 1, 40.0, 50.0)
+            self.assertTrue(blank["unusable"])
+            self.assertIsNone(blank["iou"])
             job = SimpleNamespace(
                 name="box-a", verdict={"result": "new_product", "product": None, "code": "2000000000091"},
                 views=[view], movie=None, seconds=1.0, waited=0, picks0=0, scanned0=0,
@@ -211,7 +217,7 @@ class AnswerRemovalUnitTests(unittest.TestCase):
 
     def test_flow_capture_views_without_seg_skips_iou(self):
         f = flow.Flow.__new__(flow.Flow)
-        rgb = np.full((16, 16, 3), 120, dtype=np.uint8)
+        rgb = np.random.default_rng(0).integers(60, 180, (16, 16, 3), dtype=np.uint8)
         depth = np.full((16, 16), 0.5, dtype=np.float32)
         f.table_cam = "inspect"
         f.z0 = 0.0
@@ -227,7 +233,7 @@ class AnswerRemovalUnitTests(unittest.TestCase):
         with TemporaryDirectory() as tmp, patch.object(flow, "OUT", Path(tmp)), patch.object(flow, "log") as mock_log:
             views = f.capture_views("box-a")
         self.assertEqual(len(views), 12)
-        self.assertTrue(all(v["iou"] is None and v["iou_color"] is None for v in views))
+        self.assertTrue(all(v["iou"] is None and v["iou_color"] is None and "unusable" not in v for v in views))
         self.assertNotIn("IoU", mock_log.call_args.args[1])
 
     def test_marked_top_without_seg_returns_rgb_copy(self):
@@ -237,6 +243,12 @@ class AnswerRemovalUnitTests(unittest.TestCase):
         marked = rec.marked_top()
         np.testing.assert_array_equal(marked, rgb)
         self.assertIsNot(marked, rgb)
+
+    def test_loaded_boxes_include_one_that_left_the_belt_before_the_first_look(self):
+        cell = GroundTruthConfirmation()
+        cell.meta = {"box-a": {}, "box-b": {}, "ref0": {}, "hidden0": {}}
+        cell.park_slot = {"ref0": 0, "hidden0": 1}
+        self.assertEqual(cell.loaded_boxes(), ["box-a", "box-b"])
 
     def test_dynamic_input_boxes_and_check_lost_without_pile_prefix(self):
         line = flow_line.LineFlow.__new__(flow_line.LineFlow)
