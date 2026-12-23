@@ -111,7 +111,7 @@ class InspectViewFlowTests(unittest.TestCase):
         line.stats = dict.fromkeys(("inspect_checks", "inspect_blocked", "inspect_cleared", "inspect_check_s",
                                     "inspect_shots", "inspect_boxes", "inspect_s", "one_grip_to_tray", "dropped"), 0)
         line.db, line.registered_inspect = {self.code: 3}, {}
-        line.finished, line._inspect_attempted = set(), set()
+        line.finished, line._inspect_attempted, line.tray_box = set(), set(), {}
         line.box_pick_fails, line.human_removed_boxes, line.human_remove = {}, [], False
         line.seen_flats = None
         line.wrist_color_mode, line.depth = "mono", 20

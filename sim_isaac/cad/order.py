@@ -32,6 +32,7 @@ def order_table(parts, finger_status):
     rows.extend(("", "## 주문 제외 및 검토", ""))
     rows.extend(f"- {number}번 {reason}" for number, reason in OMITTED.items())
     rows.extend((f"- 03번 {finger_status}", ""))
+    rows.extend(("- 16번 탈착 립 3종은 요청 수량으로 출력한다. 명목 배치에서 벨트를 4.5 mm 침범하므로 장착을 보류한다.", ""))
     return "\n".join(rows)
 
 

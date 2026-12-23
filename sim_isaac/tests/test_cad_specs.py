@@ -1,6 +1,7 @@
 """CAD 없이도 카탈로그와 설치 기준을 확인한다."""
 
 import importlib.util
+from math import hypot, radians, tan
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -41,6 +42,30 @@ class CadSpecsTests(unittest.TestCase):
         self.assertEqual(specs.MOTOR_EAR_PITCH, 35)
         self.assertEqual(specs.MOTOR_D_DEPTH, 7)
         self.assertLessEqual(next(part for part in specs.PARTS if part.key == "cradle").bounds[1], 25)
+
+    def test_layout_clearance_datums(self):
+        self.assertAlmostEqual(specs.ARM2_STAND_Y, 167.5353, places=4)
+        self.assertEqual(specs.FLIP_ORIGIN, (125, -75))
+        table_side = specs.ARM_AXES_Y + specs.ARM1_NOTCH[1]
+        ramp_side = specs.FLIP_ORIGIN[1] - specs.FLIP_NOTCH[1]
+        for side in (table_side, -ramp_side):
+            self.assertGreater(side - 3, 63)
+        self.assertGreater(specs.FLIP_NOTCH[2], 52 + 3)
+        self.assertEqual(specs.TRAY_CENTERS[2][1] - specs.TRAY_CENTERS[1][1], 76)
+        self.assertGreater(-227 - (specs.TRAY_CENTERS[0][0] + 54) - 6, 0)
+        self.assertGreater(specs.TRAY_CENTERS[1][0] - 54 - 213 - 6, 0)
+
+    def test_table_camera_focus_and_sampling(self):
+        self.assertLessEqual(next(part for part in specs.PARTS if part.key == "mast").bounds[2], 250)
+        for spacer in specs.MAST_SPACER_HEIGHTS:
+            _, lens_y, lens_z = specs.table_camera_position(spacer)
+            back, height = lens_y - 170, lens_z - 95
+            self.assertAlmostEqual(height / back, tan(radians(57)))
+            nearest_corner = hypot(back - hypot(40, 20), height - 40)
+            self.assertGreaterEqual(nearest_corner, 150)
+            self.assertGreaterEqual(2592 * 0.33 / (2 * hypot(back, height) * tan(radians(38))), 2.3)
+            belt_plane_projection = back - (back + hypot(40, 20)) * (height + 20) / (height - 40)
+            self.assertGreater(belt_plane_projection, -120)
 
     def test_inner_race_spacer_order(self):
         spacers = [part for part in specs.PARTS if part.key == "spacer"]
@@ -104,8 +129,8 @@ class CadGeometryTests(unittest.TestCase):
         names = {check["check"] for check in checks}
         self.assertTrue({
             "Astra S 본체와 직각 어댑터",
-            "기둥과 힌지 받침 (0°)", "기둥과 힌지 받침 (33°)",
-            "힌지 받침과 OV5640 (0°)", "힌지 받침과 OV5640 (33°)",
+            "기둥과 힌지 받침 (하향 45°)", "기둥과 힌지 받침 (하향 65°)",
+            "힌지 받침과 OV5640 (하향 45°)", "힌지 받침과 OV5640 (하향 65°)",
             "보조 카메라 PCB와 브래킷",
             "커플러 상단부터 상판까지 누적 높이",
             "감지편 날 한 바퀴와 ONE022 센서 다리",
@@ -117,7 +142,11 @@ class CadGeometryTests(unittest.TestCase):
             "17 mm 크래들과 측면 나사 머리", "40 mm 크래들과 측면 나사 머리",
             "낮은 쪽 크래들과 아래 날개",
         }.issubset(names))
-        self.assertEqual([check for check in checks if not check["passed"]], [])
+        self.assertEqual([check for check in checks if not check["passed"] and check.get("required", True)], [])
+        blocked_lips = {check["check"] for check in checks if not check["passed"] and not check.get("required", True)}
+        for upstream in specs.CRADLE_LIFT:
+            for rise in specs.LIPS:
+                self.assertIn(f"배치 상류 {upstream} mm 선택 립 {rise:+} mm × 벨트", blocked_lips)
 
     def test_guide_ramps_tape_recess_and_chamfer(self):
         from sim_isaac.cad.conveyor import guide
