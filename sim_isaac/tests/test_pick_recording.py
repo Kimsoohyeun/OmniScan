@@ -5,67 +5,20 @@ import sys
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import cv2
 import numpy as np
 
 
-def _stub_modules(sim_dir: Path, out_dir: Path) -> dict[str, ModuleType]:
-    ws = ModuleType("workcell_scene")
-    ws.OUT = out_dir
-    ws.HERE = sim_dir
-    ws.step = lambda n=1: None
-
-    omni = ModuleType("omni")
-    omni_rep = ModuleType("omni.replicator")
-    omni_rep_core = ModuleType("omni.replicator.core")
-    omni.replicator = omni_rep
-    omni_rep.core = omni_rep_core
-
-    arms = ModuleType("arms")
-    arms.ArmDriver = object
-    arms.Unreachable = RuntimeError
-
-    isaacsim = ModuleType("isaacsim")
-    isaacsim_core = ModuleType("isaacsim.core")
-    isaacsim_exp = ModuleType("isaacsim.core.experimental")
-    isaacsim_prims = ModuleType("isaacsim.core.experimental.prims")
-    isaacsim_prims.RigidPrim = object
-    isaacsim.core = isaacsim_core
-    isaacsim_core.experimental = isaacsim_exp
-    isaacsim_exp.prims = isaacsim_prims
-
-    pxr = ModuleType("pxr")
-    pxr.Gf = pxr.PhysxSchema = pxr.UsdPhysics = object
-
-    scan_test = ModuleType("scan_test")
-    scan_test.flatten_top = lambda *args, **kwargs: None
-
-    return {
-        "workcell_scene": ws,
-        "omni": omni,
-        "omni.replicator": omni_rep,
-        "omni.replicator.core": omni_rep_core,
-        "arms": arms,
-        "isaacsim": isaacsim,
-        "isaacsim.core": isaacsim_core,
-        "isaacsim.core.experimental": isaacsim_exp,
-        "isaacsim.core.experimental.prims": isaacsim_prims,
-        "pxr": pxr,
-        "scan_test": scan_test,
-    }
-
-
 def load_flow(cli_args: list[str], out_dir: Path):
     sim_dir = Path(__file__).resolve().parents[1]
     spec = importlib.util.spec_from_file_location("_test_pick_recording_flow", sim_dir / "flow.py")
     module = importlib.util.module_from_spec(spec)
-    argv = ["flow.py", "--out", str(out_dir), *cli_args]
-    with patch.dict(sys.modules, _stub_modules(sim_dir, out_dir)), patch.object(sys, "argv", argv):
-        with patch.object(sys, "path", [str(sim_dir), *sys.path]):
-            spec.loader.exec_module(module)
+    with patch.object(sys, "path", [str(sim_dir), *sys.path]):
+        spec.loader.exec_module(module)
+    module.configure_cli(["--out", str(out_dir), *cli_args])
     return module
 
 
@@ -112,7 +65,7 @@ class _FakeArm:
 
 
 def _run_pick(module, *, record: bool):
-    class FakeCell(module.Cell):
+    class FakeCell:
         def __init__(self) -> None:
             self.recorder = None
             self.box_z = 15.0
@@ -128,6 +81,10 @@ def _run_pick(module, *, record: bool):
                 return {"rgb": rgb}
             ids = np.ones((8, 8), np.int32)
             return {"rgb": rgb, "seg": (ids, {1: "/World/Boxes/pile0/Mesh"})}
+
+        def tick(self) -> None:
+            if self.recorder is not None:
+                self.recorder.on_tick()
 
         def wait(self, seconds: float) -> None:
             for _ in range(2):
@@ -154,7 +111,7 @@ class PickRecordingTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         out_dir = Path(tmp.name) / "out"
         module = load_flow(cli_args, out_dir)
-        self.addCleanup(module.log.file.close)
+        self.addCleanup(module.open_log().file.close)
         return module, out_dir
 
     def test_default_does_not_record_picks(self):

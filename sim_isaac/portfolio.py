@@ -39,7 +39,7 @@ IMAGE_EXTS = {".png", ".jpg", ".jpeg"}
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]*$")
 LINK_RE = re.compile(r"^\[([^\]]+)\]\(([^)]+)\)$")
 
-# flow_line.py의 GIF_STYLE을 그대로 복사 (flow_line을 import하면 Isaac Sim이 뜨므로 직접 둔다)
+# flow_line.py의 GIF_STYLE과 같은 값
 GIF_STYLE = {  # 이름 앞부분 -> (가로 픽셀, 한 장 시간 ms, 최대 장 수, 장을 건너뛰면 그만큼 길게 보여 실제 속도를 지킬지)
     "overview": (480, 80, 160, False),
     "line": (480, 100, 120, False),

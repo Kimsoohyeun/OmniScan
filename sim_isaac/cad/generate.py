@@ -6,15 +6,20 @@ from pathlib import Path
 from shutil import copyfile
 
 from .order import write_order
-from .specs import PARTS
+from .specs import PARTS, PRINT_ANGLES
 
 
 def export(part, model, directory):
-    from build123d import export_step, export_stl
+    from build123d import Axis, export_step, export_stl
     from .verify_parts import STL_ANGULAR_TOLERANCE, STL_LINEAR_TOLERANCE
 
     stl, step = (directory / name for name in part.files)
-    export_stl(model.shape, stl, tolerance=STL_LINEAR_TOLERANCE,
+    angle = PRINT_ANGLES[part.orientation]
+    placed = model.shape.rotate(Axis.X, angle) if angle else model.shape
+    bed_z = placed.bounding_box().min.Z
+    if abs(bed_z) > 1e-10:
+        placed = placed.translate((0, 0, -bed_z))
+    export_stl(placed, stl, tolerance=STL_LINEAR_TOLERANCE,
                angular_tolerance=STL_ANGULAR_TOLERANCE)
     export_step(model.shape, step)
     return stl, step
@@ -25,7 +30,7 @@ def generate(output, source, overview_path=None, renders=True):
     from .fingers import FINGER_PARTS, inspect_candidate, modify
     from .models import build
     from .render import finger_sections, overview, part_sheet
-    from .verify_parts import audit, load_stl
+    from .verify_parts import audit, load_stl, print_transform
 
     output.mkdir(parents=True, exist_ok=False)
     review = output / "review"
@@ -54,17 +59,19 @@ def generate(output, source, overview_path=None, renders=True):
                 raise FileNotFoundError("공식 STL 미지정")
             original, mesh, comparison = modify(key, source)
             filename = review / part.files[0]
-            mesh.export(filename)
+            transform = print_transform(mesh.bounds, part)
+            placed = mesh.copy().apply_transform(transform)
+            placed.export(filename)
             result = inspect_candidate(key, filename)
             result.update(comparison)
             if renders:
-                part_sheet(part, mesh, render_dir / f"{part.stem}.png", original=original)
+                part_sheet(part, placed, render_dir / f"{part.stem}.png",
+                           original=original.copy().apply_transform(transform))
                 finger_sections(key, original, mesh, render_dir / f"{part.stem}_단면.png")
         except (OSError, ValueError, RuntimeError) as error:
             result = {"part": part.stem, "passed": False, "failures": [str(error)]}
         report.append(result)
         finger_results.append(result)
-        print(f"{part.stem} {'통과' if result['passed'] else result['failures']}", flush=True)
     if all(result["passed"] for result in finger_results):
         for part in FINGER_PARTS.values():
             copyfile(review / part.files[0], output / part.files[0])
@@ -74,6 +81,9 @@ def generate(output, source, overview_path=None, renders=True):
         failed = [result["part"] + " · " + ", ".join(result["failures"]) for result in finger_results
                   if not result["passed"]]
         finger_status = "세트 발주 보류. 기존 공식 손가락과 20° 패드를 사용. " + " / ".join(failed)
+        for result in finger_results:
+            result["required"] = False
+        print(f"경고 · 03번 {finger_status}", flush=True)
 
     assembly = verify_assembly()
     report.extend(assembly)
@@ -82,9 +92,10 @@ def generate(output, source, overview_path=None, renders=True):
                            encoding="utf-8")
     if renders:
         overview(rendered, overview_path or output / "real_workcell_stl_overview.png")
-    if all(result["passed"] for result in [*report[:len(PARTS)], *assembly] if result.get("required", True)):
+    passed = all(result["passed"] for result in report if result.get("required", True))
+    if passed:
         write_order(output, sorted(accepted, key=lambda part: part.number), finger_status)
-    return all(result["passed"] for result in report)
+    return passed
 
 
 def main():

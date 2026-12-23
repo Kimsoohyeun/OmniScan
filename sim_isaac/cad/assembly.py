@@ -9,7 +9,7 @@ from . import arms, cameras, conveyor, specs, turntable
 from .geometry import axial_cylinder, box, cylinder, double_d, hex_prism, prism, slot
 
 
-def verify_assembly():
+def verify_assembly(*, arm_stands=None):
     results = []
 
     def clearance(name, first, second):
@@ -69,14 +69,18 @@ def verify_assembly():
     height("턴테이블 상판", platter.bounding_box().max.Z, specs.TABLE_Z)
     height("하우징과 상판 사이 틈 확보", min(specs.TABLE_HOUSING_LIMIT, housing.bounding_box().max.Z),
            housing.bounding_box().max.Z)
-    for label, white, x in zip(("Arm 1", "Arm 2"), (True, False), specs.ARM_AXES_X):
-        y = (specs.ARM_AXES_Y if white else specs.ARM2_STAND_Y) - specs.TABLE_CENTER_Y
-        stand = arms.arm(white).shape.translate((x, y, 0))
+    if arm_stands is None:
+        arm_stands = (arms.arm(True).shape, arms.arm(False).shape)
+    for label, stand, x, center_y in zip(("Arm 1", "Arm 2"), arm_stands, specs.ARM_AXES_X,
+                                         (specs.ARM_AXES_Y, specs.ARM2_STAND_Y), strict=True):
+        y = center_y - specs.TABLE_CENTER_Y
+        stand = stand.translate((x, y, 0))
         clearance(f"{label} 받침과 턴테이블 하우징", stand, housing)
         clearance(f"{label} 받침과 턴테이블 회전판", stand, platter)
         results.append({"check": f"{label} 착좌면", "expected_mm": specs.ARM_Z,
                         "passed": bool(stand.is_inside((x, y, specs.ARM_Z - 0.01)) and
                                        not stand.is_inside((x, y, specs.ARM_Z + 0.01)))})
+    results.extend(verify_arm_mounts(*arm_stands))
     height("뒤집기 받침 끝", conveyor.flip(0).shape.bounding_box().max.Z, specs.FLIP_FAR_Z)
     acrylic = box(70, 70, 3, z=specs.ACRYLIC_Z-3)
     inspect_housing = cameras.inspection(0).shape
@@ -107,6 +111,69 @@ def _overlap_volume(first, second):
         return 0.0
     overlap = first & second
     return 0.0 if not overlap else overlap.volume
+
+
+def verify_arm_mounts(white_stand, black_stand):
+    """실물 베이스와 체결 공구의 포락체를 설치 및 받침 좌표에서 확인한다."""
+    results = []
+
+    def clear(name, first, second):
+        volume = _overlap_volume(first, second)
+        results.append({"check": name, "intersection_mm3": volume, "passed": volume < 0.02})
+
+    def supported(name, contact, stand):
+        missing = abs(contact.volume - _overlap_volume(contact, stand))
+        results.append({"check": name, "missing_mm3": missing, "passed": missing < 0.02})
+
+    radius = hypot(80 / 2, 40 / 2) + 5
+    sweep = cylinder(2 * radius, 40, y=specs.TABLE_CENTER_Y, z=specs.TABLE_Z)
+    white_origin = (specs.ARM_AXES_X[0], specs.ARM_AXES_Y, 0)
+    black_origin = (specs.ARM_AXES_X[1], specs.ARM2_STAND_Y, 0)
+    clear("회전 상자와 Arm 1 받침", sweep, white_stand.translate(white_origin))
+    clear("회전 상자와 Arm 2 받침", sweep, black_stand.translate(black_origin))
+    ear_w = specs.ARM1_EAR_WIDTH
+    ear_h = specs.ARM1_EAR_THICKNESS
+    cap_center = specs.ARM1_EAR_TIP_RADIUS - ear_w / 2
+    ear = (box(cap_center, ear_w, ear_h, x=cap_center / 2, z=specs.ARM_Z)
+           + cylinder(ear_w, ear_h, x=cap_center, z=specs.ARM_Z))
+    white_base = cylinder(100, ear_h, z=specs.ARM_Z)
+    for angle in (0, 90, 180, 270):
+        white_base += ear.rotate(Axis.Z, angle)
+    travel = specs.ARM1_ARC_TRAVEL
+    for angle in (45 - travel, 45, 45 + travel):
+        base = white_base.rotate(Axis.Z, angle).translate(white_origin)
+        clear(f"회전 상자와 Arm 1 베이스 ({angle}°)", sweep, base)
+    (x_min, y_min), (x_max, y_max) = specs.ARM2_BASE_BOUNDS
+    black_base = box(x_max - x_min, y_max - y_min, specs.ARM2_BASE_HEIGHT,
+                     (x_min + x_max) / 2, (y_min + y_max) / 2, specs.ARM_Z)
+    clear("회전 상자와 Arm 2 베이스", sweep, black_base.translate(black_origin))
+    clear("Arm 2 베이스와 위치결정 턱", black_base, black_stand)
+
+    bottom = specs.ARM_TOP_BOTTOM
+    top = specs.ARM_Z
+    thickness = specs.ARM_TOP_THICKNESS
+    for angles in arms.ear_slot_angles():
+        label = f"Arm 1 {angles[0]}–{angles[1]}°"
+        clear(f"{label} M4 장공 정렬",
+              arms.ear_slot(angles, specs.CLEARANCE["M4"], bottom, thickness), white_stand)
+        clear(f"{label} Ø14 소켓 통로",
+              arms.ear_slot(angles, specs.ARM_SOCKET_D, 0, bottom), white_stand)
+        for z, face in ((bottom, "아래"), (top - 0.1, "위")):
+            bearing = (arms.ear_slot(angles, specs.ARM_WASHER_D, z, 0.1)
+                       - arms.ear_slot(angles, specs.CLEARANCE["M4"], z, 0.1))
+            supported(f"{label} Ø12 와셔 {face} 착좌면", bearing, white_stand)
+    for x, y in specs.ARM2_MOUNT_HOLES:
+        label = f"Arm 2 ({x:g}, {y:g})"
+        bore = cylinder(specs.ARM2_MOUNT_HOLE_D, thickness, x, y, bottom)
+        clear(f"{label} M4 관통 홀 정렬", bore, black_stand)
+        clear(f"{label} Ø14 소켓 통로", cylinder(specs.ARM_SOCKET_D, bottom, x, y), black_stand)
+        bearing = cylinder(specs.ARM_WASHER_D, 0.1, x, y, bottom) - bore
+        supported(f"{label} Ø12 와셔 아래 착좌면", bearing, black_stand)
+
+    axis_y = black_origin[1] + specs.ARM2_BASE_Y_OFFSET - specs.ARM2_BASE_AXIS_X
+    results.append({"check": "Arm 2 회전축 Y", "actual_mm": axis_y, "expected_mm": specs.ARM_AXES_Y,
+                    "passed": abs(axis_y - specs.ARM_AXES_Y) < 0.001})
+    return results
 
 
 def _check_cameras(clearance, minimum):
@@ -356,12 +423,13 @@ def _check_cradles(clearance, height, minimum):
             specs.CRADLE_INNER_WIDTH / 2 - edge - specs.FRAME_FLANGE_REACH, 1)
 
 
-def layout_parts(upstream_lift, *, arm1=None, flip=None, spacer=30):
+def layout_parts(upstream_lift, *, arm1=None, flip=None, plate_count=3):
     """설치품을 책상 원점에 놓는다. 교체품과 게이지는 설치품에 포함하지 않는다."""
     half = specs.FRAME_LENGTH / 2
     arm1 = arms.arm(True).shape if arm1 is None else arm1
     flip = conveyor.flip(0).shape if flip is None else flip
-    mast_y, _, _ = specs.table_camera_position(spacer)
+    stack_height = plate_count * specs.MAST_PLATE_THICKNESS
+    mast_y, _, _ = specs.table_camera_position(stack_height)
     table_y = specs.TABLE_CENTER_Y
     guide, tape, rail, flange, _ = guide_mount_components()
 
@@ -381,7 +449,7 @@ def layout_parts(upstream_lift, *, arm1=None, flip=None, spacer=30):
         "홈 센서 감지편": turntable.flag(0).shape.translate(
             (0, table_y + specs.FLAG_MOUNT_Y - specs.FLAG_MOUNT_DEPTH / 2,
              specs.TABLE_BOTTOM - specs.FLAG_HEIGHT)),
-        "카메라 기둥": cameras.mast(0).shape.translate((0, mast_y, spacer)),
+        "카메라 기둥": cameras.mast(0).shape.translate((0, mast_y, stack_height)),
         "보조 카메라 브래킷": cameras.assist(0).shape.translate((-125, -330, 335)),
         "Astra S 어댑터": cameras.astra(0).shape.translate((0, 60, 650)),
     }
@@ -400,10 +468,12 @@ def layout_parts(upstream_lift, *, arm1=None, flip=None, spacer=30):
         parts[name] = shape.translate((0, table_y, z))
     for name, shape in (("카메라 힌지 받침", cameras.camera_tray(0).shape),
                         ("OV5640", box(*specs.OV5640, y=specs.TRAY_BOARD_Y, z=3))):
-        parts[name] = cameras.on_table_hinge(shape, specs.TABLE_CAMERA_TILT).translate((0, mast_y, spacer))
-    for x, y in product((-18, 18), (-17, 17)):
-        parts[f"기둥 스페이서 {x},{y}"] = cylinder(10, spacer, x, mast_y + y)
-    parts["카메라 하향 배선"] = cylinder(8, specs.MAST_HINGE_Z - 4, y=mast_y + 17, z=spacer + 7)
+        parts[name] = cameras.on_table_hinge(shape, specs.TABLE_CAMERA_TILT).translate((0, mast_y, stack_height))
+    plate = cameras.mast_plate(0).shape
+    for index in range(plate_count):
+        parts[f"기둥 높이판 {index + 1}"] = plate.translate((0, mast_y, index * specs.MAST_PLATE_THICKNESS))
+    parts["카메라 하향 배선"] = cylinder(8, specs.MAST_HINGE_Z - 4, y=mast_y + 17,
+                                       z=stack_height + specs.MAST_FLANGE)
 
     for name, xy in zip(("신상품", "파손", "바코드"), specs.TRAY_CENTERS):
         parts[f"{name} 트레이"] = conveyor.tray(0).shape.translate((*xy, 0))
@@ -437,20 +507,17 @@ _LAYOUT_CONTACTS = {
 
 
 def verify_layout(*, arm1=None, flip=None):
-    """모든 설치품 쌍과 선택 립, 크래들 양방향과 팔 받침·뒤집기 받침 위치 오차."""
+    """크래들 양방향과 높이판 2/3/4장의 모든 설치품 쌍 및 받침 위치 오차."""
     results = []
 
-    def check(label, first, second, parts, *, required=True):
+    def check(label, first, second, parts):
         volume = _overlap_volume(parts[first], parts[second])
-        result = {"check": f"{label} {first} × {second}",
-                  "intersection_mm3": volume, "passed": volume < 0.02}
-        if not required:
-            result["required"] = False
-        results.append(result)
+        results.append({"check": f"{label} {first} × {second}",
+                        "intersection_mm3": volume, "passed": volume < 0.02})
 
-    for upstream in specs.CRADLE_LIFT:
-        parts = layout_parts(upstream, arm1=arm1, flip=flip)
-        label = f"배치 상류 {upstream} mm"
+    for upstream, count in product(specs.CRADLE_LIFT, specs.MAST_PLATE_COUNTS):
+        parts = layout_parts(upstream, arm1=arm1, flip=flip, plate_count=count)
+        label = f"배치 상류 {upstream} mm 높이판 {count}장"
         for first, second in combinations(parts, 2):
             if frozenset((first, second)) not in _LAYOUT_CONTACTS:
                 check(label, first, second, parts)
@@ -459,22 +526,6 @@ def verify_layout(*, arm1=None, flip=None):
                 shifted = {**parts, name: parts[name].translate((dx, dy, 0))}
                 for other in ("상류 크래들", "하류 크래들"):
                     check(f"{label} ({dx:+}, {dy:+} mm)", name, other, shifted)
-        if upstream == specs.CRADLE_LIFT[0]:
-            for spacer in specs.MAST_SPACER_HEIGHTS:
-                if spacer == 30:
-                    continue
-                raised = layout_parts(upstream, spacer=spacer)
-                moved = {name for name in raised if name.startswith(("기둥", "카메라", "OV5640"))}
-                for first, second in combinations(raised, 2):
-                    if first in moved or second in moved:
-                        check(f"{label} 스페이서 {spacer} mm", first, second, raised)
-        for rise in specs.LIPS:
-            name = f"선택 립 {rise:+} mm"
-            shape = conveyor.lip(rise).shape.translate((0, -31, 63)).rotate(Axis.Z, 180)
-            with_lip = {**parts, name: shape.translate((*specs.FLIP_ORIGIN, 0))}
-            for other in parts:
-                # 선택 립의 기존 형상은 검증 수치와 함께 발주표에 설치 보류 사유를 남긴다.
-                check(label, name, other, with_lip, required=False)
     return results
 
 

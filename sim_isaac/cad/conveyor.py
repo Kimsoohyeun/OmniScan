@@ -36,18 +36,6 @@ def flip(_):
     return model
 
 
-def lip(rise):
-    # 뒷면을 경사판의 앞 수직면에 대면 전면 단차가 지정 높이가 된다.
-    shape = box(176, 5, 10, y=3.5)
-    shape += prism([(-88, -6, 8), (-88, 6, 8), (-88, 6, 12),
-                    (-88, -6, 12+rise)], 176, (1, 0, 0))
-    model = Model(shape)
-    for x in (-71, 71):
-        model.bore("M3", (x, 1, 4), "y", 5)
-    model.wall("교환용 립", (0, 3, 0), (0, 3, 12 + rise / 4))
-    return model
-
-
 def tray(_):
     model = Model(box(108, 68, 20) - box(100, 60, 17.1, z=3))
     model.wall("트레이 바닥", (0, 0, 0), (0, 0, 3))

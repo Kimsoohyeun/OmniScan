@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import math
+import time
+from contextlib import contextmanager
 from dataclasses import replace
 
 import cv2
@@ -9,7 +11,7 @@ import numpy as np
 
 import perception as perc
 from belt_split import split_options
-from cell_logic import (FINGER_SPAN, FIXED_CLEAR, MAX_TILT, MOVING_CLEAR, PUSH_GAP, Box, Push, Tray,
+from cell_logic import (FINGER_SPAN, FIXED_CLEAR, MAX_TILT, MOVING_CLEAR, PUSH_GAP, Box, GraspGeometryCache, Push, Tray,
                         _blocked, _sep_axis_overlap, covered, grasps, grip_depth, moved, pushes, rect)
 from hand_clear import LIFT, NEIGHBOR_TOL, TARGET_TOL, overlap, place_hand, worst_overlap
 from place_path import BELT_CLEAR, CLEAR_ABOVE, high_place_candidates, release_offset
@@ -54,11 +56,36 @@ def stall_action(ready_left: int, human_remove: bool, retry_after_ready: bool, *
     return "human" if human_remove else "give_up"
 
 
+class PlanBudget:
+    def __init__(self, seconds: float):
+        self.deadline = time.monotonic() + seconds
+
+    def expired(self) -> bool:
+        return time.monotonic() >= self.deadline
+
+    @contextmanager
+    def pause(self):
+        """선택한 동작을 실행하는 시간은 계획 시간에서 뺀다."""
+        paused = time.monotonic()
+        try:
+            yield
+        finally:
+            self.deadline += time.monotonic() - paused
+
+
 class Stage1Planning:
     grasp_clear = None  # (고정 손가락 쪽, 움직이는 손가락 쪽) 비어 있어야 할 폭 mm. None이면 cell_logic 기본값 (--grasp-clear)
     push_lookahead = DEFAULT_PUSH_LOOKAHEAD
     _prep_pushes = 0  # 이번 실행에서 한 준비 밀기 수
     push_scorer = None  # 밀기 후보 점수 모델 (push_scorer.PushScorer, --push-model). None이면 규칙 순서
+
+    def plan_budget(self) -> PlanBudget | None:
+        seconds = self.cfg.get("stage1", {}).get("plan_time_limit_s")
+        if seconds is None:
+            return None
+        if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds < 0:
+            raise ValueError("stage1.plan_time_limit_s는 0 이상의 초 또는 null이어야 합니다.")
+        return PlanBudget(seconds)
 
     def is_layer0(self, b: Box) -> bool:
         """1층(벨트 바닥) 박스인가. 인지 모드에서는 깊이 잡음의 영향이 적은 perceive 분류 층을 쓴다."""
@@ -126,7 +153,7 @@ class Stage1Planning:
         """반 길이가 half인 박스를 놓을 수 있는 가장 상류 자리. 긴 박스는 벨트 시작 밖으로 나가지 않게 더 하류에 놓는다."""
         return max(SLOT_MIN_X, self.belt_start + half + BELT_END_CLEAR)
 
-    def free_slot(self, boxes: list[Box], moving: str, max_x: float | None = None, check_depth: bool = False, *, off_belt: Box | None = None, available=None) -> float | None:
+    def free_slot(self, boxes: list[Box], moving: str, max_x: float | None = None, check_depth: bool = False, *, off_belt: Box | None = None, available=None, budget=None) -> float | None:
         """moving을 놓을 빈자리. 다른 박스와 벨트 방향 구간이 LINE_GAP 이상 떨어진 곳 중 가장 하류. 없으면 간격을 좁혀 다시 찾는다.
         check_depth가 참(인지 모드)이면 같은 인지 호출의 잡음 깊이로 발자국 안에 미검출 박스가 없는지 한 번 더 확인한다."""
         spans = [x_span(o) for o in boxes if o.id != moving]
@@ -143,6 +170,8 @@ class Stage1Planning:
         depth_skipped: set[float] = set()
         for gap in (LINE_GAP, LINE_GAP_TIGHT):
             for x in sorted(self.slot_xs, reverse=True):
+                if budget is not None and budget.expired():
+                    return None
                 if (max_x is None or x <= max_x) and x >= self.slot_min(half) \
                         and all(h + gap <= x - half or x + half + gap <= l for l, h in spans):
                     if use_depth:
@@ -166,11 +195,14 @@ class Stage1Planning:
         return None
 
     def grasp_geometry(self, b, boxes, depth, max_tilt=MAX_TILT):
-        settings = self.cfg.get("stage1", {})
         return grasps(b, boxes, self.tray, depth, GRIP_DEPTH, max_tilt, self.grasp_clear,
-                      end_max=settings.get("end_grasp_max_mm", 0.0),
-                      end_clear=settings.get("end_grasp_clear_mm", 20.0),
-                      finger_span=settings.get("finger_span_mm", FINGER_SPAN), guide=self.belt_guide())
+                      **self._grasp_settings())
+
+    def _grasp_settings(self):
+        settings = self.cfg.get("stage1", {})
+        return dict(end_max=settings.get("end_grasp_max_mm", 0.0),
+                    end_clear=settings.get("end_grasp_clear_mm", 20.0),
+                    finger_span=settings.get("finger_span_mm", FINGER_SPAN), guide=self.belt_guide())
 
     def belt_guide(self) -> tuple[float, float] | None:
         """벨트 옆 가이드의 (안쪽 면 |y|, 손끝이 지나야 할 높이 z). 설정에 없으면 None."""
@@ -396,7 +428,7 @@ class Stage1Planning:
         return None if turned is None else replace(p, turned=turned)
 
     def push_options(self, boxes: list[Box], todo: list[Box], allow_hit_ready: bool = True, *, correcting=False,
-                     keep_zero: bool | None = None) -> list:
+                     keep_zero: bool | None = None, budget=None) -> list:
         """밀기 후보 (줄 서지 않은 박스만). 민 뒤에도 벨트 폭 안(트레이 벽처럼 가장자리에서 3mm), Arm 1이 놓을 수 있는 구간 안에 있어야 한다.
         푸셔 뒤쪽 손가락·턱이 이웃을 건드리지 않는 후보를 우선 고르되, 그런 후보가 전혀 없으면(seed 5, 8) 남은 후보를 쓴다.
         단, 이미 줄 선 박스(ready)를 뒤쪽 손가락·턱으로 치는 후보는 하류(+x)나 벨트 옆으로 밀어 Arm 1 범위 밖으로 보내므로(seed 16),
@@ -407,28 +439,15 @@ class Stage1Planning:
         blade = (OPEN_GAP, fork[0]) if fork else self.blade[:2]
         fork_args = {"fork_thickness": fork[1]} if fork else {}
         height = self.z0 + (FORK_HEIGHT if fork else 10.0)
-        margin = self.cfg.get("stage1", {}).get("push_edge_margin_mm", 3.0)
+        settings = self.cfg.get("stage1", {})
+        margin = settings.get("push_edge_margin_mm", 3.0)
         half_w = self.cfg["belt"]["width"] / 2 - margin
         bounds = (self.belt_start - self.cfg.get("feed_stage_mm", 0) + margin,
                   max(self.slot_xs) + 40, -half_w, half_w)
         # 밀어서 늘어나는지는 푸셔 판 자리까지 빈 집기로 센다. 집기 후보는 있는데 판 자리가 막힌 박스(seed 17)를 그냥 두면
         # 밀기 후보가 없어 멈췄다 (팔이 닿는지는 계산이 무거워 여기서는 보지 않는다)
-        free = lambda b, layout: any(self.plate_free(g, b, layout) for d in self._grasp_depths(b)  # noqa: E731
-                                     for g in self.grasp_geometry(b, layout, d))
         # 벨트는 폭이 150mm라 나란히 누운 두 박스를 3cm 넘게 밀면 벨트 밖으로 나간다. 1~2cm만 밀어 틈을 벌리는 후보도 둔다
         push_tray = Tray(1e4, self.z0 + 15.0, self.z0) if self.perception != "gt" else self.tray
-        if correcting:
-            # 집기 여유가 있어도 관절이 닿지 않는 경우 중앙으로 밀어 정렬한다.
-            def centered(b, layout):
-                return abs(b.center[1]) <= self.center_limit(b)
-            out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, blade,
-                         height, bounds, centered, (25, 35, 45), **fork_args)
-        else:
-            scored = self.push_scorer is not None if keep_zero is None else keep_zero
-            lookahead = self.push_lookahead if self._prep_pushes < PREP_PUSH_MAX and not scored else 0
-            more = {"keep_zero": True} if scored and self._prep_pushes < PREP_PUSH_MAX else {}
-            out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, blade,
-                         height, bounds, free, LINE_PUSH_DISTANCES, lookahead, **fork_args, **more)
         todo_ids = {b.id for b in todo}
         ids = {b.id for b in todo if self.is_layer0(b)} if self.perception != "gt" else todo_ids
         by_id = {b.id: b for b in boxes}
@@ -437,40 +456,82 @@ class Stage1Planning:
         arm = self.kinematics["arm1"]
 
         def reachable_placements(layout):
-            return sum(b.id in todo_ids and bool(gs := self.arm1_grasps(b, layout))
-                       and self.choose_slot(layout, [(b, gs)]) is not None for b in layout)
+            count = 0
+            for b in layout:
+                if budget is not None and budget.expired():
+                    return None
+                if b.id in todo_ids and (gs := self.arm1_grasps(b, layout)):
+                    count += self.choose_slot(layout, [(b, gs)], budget=budget) is not None
+            return None if budget is not None and budget.expired() else count
 
         before = None
-        ok = []
-        for p in out:
+
+        def validate(p):
+            nonlocal before
             if p.box_id not in ids:
-                continue
+                return None
             if p.fork_gap is None:
                 yaw, tcp = self.push_pose(p)
                 if not all(arm.solve_down([*q, height + dz], yaw, tcp) is not None for q in (p.start, p.end, p.end - p.direction * 8) for dz in (0, 70)):
-                    continue
+                    return None
             else:
                 p = self.fork_push(p, boxes)
                 if p is None:
-                    continue
+                    return None
                 if not correcting and p.gain >= 1:
                     if before is None:
                         before = reachable_placements(boxes)
+                    if before is None:
+                        return None
                     layout = [moved(b, p.direction * p.distance) if b.id == p.box_id else b for b in boxes]
-                    if reachable_placements(layout) <= before:
-                        continue
+                    after = reachable_placements(layout)
+                    if after is None or after <= before:
+                        return None
             hit_ready = [r for r in ready if not self.push_finger_free(p, [r]) or not self.push_root_free(p, [r])]
             if correcting and (not self.push_finger_free(p, boxes) or not self.push_root_free(p, boxes)):
-                continue
+                return None
             if hit_ready:
                 target_x = float(by_id[p.box_id].center[0])
                 if not allow_hit_ready or p.direction[0] <= 0.3 or any(r.center[0] >= target_x - 10.0 or r.center[0] > safe_ready_x for r in hit_ready):
-                    continue
-            ok.append((p, bool(hit_ready)))
-        if not ok and not correcting and self.perception == "model" and self.cfg.get("equipment_profile") == "basic":
-            return self.push_options(boxes, todo, allow_hit_ready=False, correcting=True)
+                    return None
+            return p, bool(hit_ready)
+
+        checked = {}
+
+        def check_now(candidate):
+            if not budget.expired():
+                checked[id(candidate)] = validate(candidate)
+
+        limits = {} if budget is None else {"expired": budget.expired, "on_candidate": check_now}
+        if correcting:
+            # 집기 여유가 있어도 관절이 닿지 않는 경우 중앙으로 밀어 정렬한다.
+            def centered(b, layout):
+                return abs(b.center[1]) <= self.center_limit(b)
+            out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, blade,
+                         height, bounds, centered, (25, 35, 45), **fork_args, **limits)
+        else:
+            search = GraspGeometryCache(self.tray, GRIP_DEPTH, self.grasp_clear, **self._grasp_settings())
+
+            def free(b, layout):
+                return any(self.plate_free(g, b, layout) for d in self._grasp_depths(b)
+                           for g in search.grasps(b, layout, d))
+
+            scored = self.push_scorer is not None if keep_zero is None else keep_zero
+            lookahead = self.push_lookahead if self._prep_pushes < PREP_PUSH_MAX and not scored else 0
+            more = {"keep_zero": True} if scored and self._prep_pushes < PREP_PUSH_MAX else {}
+            out = pushes(boxes, push_tray, self.depth, GRIP_DEPTH, blade,
+                         height, bounds, free, LINE_PUSH_DISTANCES, lookahead, **fork_args, **more, **limits)
+        # 시간 제한이 켜져 있으면 탐색 중 검증을 마친 후보만 원래의 순위로 모은다.
+        results = (validate(p) for p in out) if budget is None else (checked.get(id(p)) for p in out)
+        ok = [item for item in results if item is not None]
+        timed_out = budget is not None and budget.expired()
+        if timed_out and self.push_scorer is not None:
+            self.last_push_scores = []
+        if (not ok and not correcting and not timed_out and self.perception == "model"
+                and self.cfg.get("equipment_profile") == "basic"):
+            return self.push_options(boxes, todo, allow_hit_ready=False, correcting=True, budget=budget)
         ok.sort(key=lambda item: (item[1], not self.push_finger_free(item[0], boxes), not self.push_root_free(item[0], boxes)))
-        if self.push_scorer is not None and keep_zero is None and not correcting and ok:
+        if self.push_scorer is not None and keep_zero is None and not correcting and ok and not timed_out:
             # 학습한 점수로 순위를 다시 매긴다. 후보는 위 규칙 검사를 모두 통과한 것뿐이라 모델이 틀려도 위험한 밀기는 고르지 않는다
             safe = [p for p, hit in ok if not hit and self.push_finger_free(p, boxes) and self.push_root_free(p, boxes)] or [p for p, _ in ok]
             scores = self.push_scorer.score(self, boxes, todo, safe)
@@ -479,7 +540,7 @@ class Stage1Planning:
             return [safe[i] for i in order]
         return [p for p, _ in ok]
 
-    def belt_split_options(self, boxes, todo):
+    def belt_split_options(self, boxes, todo, *, budget=None):
         fork = self.cfg["arm1"].get("fork")
         blocked = getattr(self, "side_blocked", set())
         if not self.cfg.get("stage1", {}).get("belt_split") or not fork or self.blade is not None or blocked:
@@ -508,13 +569,14 @@ class Stage1Planning:
 
         def pickable(layout):
             return {b.id for b in layout if b.id in eligible
-                    and (gs := self.arm1_grasps(b, layout)) and self.choose_slot(layout, [(b, gs)]) is not None}
+                    and (gs := self.arm1_grasps(b, layout)) and self.choose_slot(layout, [(b, gs)], budget=budget) is not None}
 
         belt = self.cfg["belt"]
         options = split_options(boxes, bounds=(self.belt_start, self.belt_start + belt["length"], belt["width"] / 2),
                                 floor=self.z0, gate_size=(fork[0], rod[1] - rod[0]), eligible=eligible,
                                 layer0=self.is_layer0, reaches_gate=reaches_gate, reaches_box=self._arm1_reaches_alone,
-                                pickable=pickable, side_ledge=belt.get("side_ledge_mm", 0.0), hand_turn=hand_turn)
+                                pickable=pickable, side_ledge=belt.get("side_ledge_mm", 0.0), hand_turn=hand_turn,
+                                expired=None if budget is None else budget.expired)
         # 정렬된 미판정 상자가 스캔 지점을 지나면 정방향 이송으로 다시 맞출 수 없다.
         done = getattr(self, "done", set())
         ready = [b for b in boxes if b.id not in eligible and b.id not in done]
@@ -526,12 +588,14 @@ class Stage1Planning:
         count, at = self.pick_fails.get(b.id, (0, b.center))
         return count if np.linalg.norm(b.center - at) < 5 else 0
 
-    def placement_grasps(self, b, options, boxes, slot):
+    def placement_grasps(self, b, options, boxes, slot, *, budget=None):
         """집은 점을 박스와 함께 돌려 놓기·손 빼기 경로가 풀리는 후보를 남긴다."""
         kin = self.kinematics["arm1"]
         turns = tuple(k * math.pi / 2 for k in range(4)) if b.dims[0] - b.dims[1] < 1 else (0.0, math.pi)
         valid = []
         for g in options:
+            if budget is not None and budget.expired():
+                break
             width = g.end_width or b.dims[1]
             if g.end_width is not None:
                 gap = self.cfg.get("stage1", {}).get("end_grasp_clear_mm", 20.0)
@@ -561,7 +625,7 @@ class Stage1Planning:
                 valid.append(g)
         return valid
 
-    def choose_slot(self, boxes, pickable, presorted=False):
+    def choose_slot(self, boxes, pickable, presorted=False, *, budget=None):
         if not presorted:
             pickable.sort(key=lambda x: (-round(x[0].top), abs(x[1][0].shift)))
         margin = self.cfg.get("recovery_slot_margin_mm", 0) if self.perception == "model" else 0
@@ -575,14 +639,15 @@ class Stage1Planning:
 
             def available(slot, _gap):
                 nonlocal options
-                options = self.placement_grasps(b, grasps_at_box, boxes, slot)
+                options = self.placement_grasps(b, grasps_at_box, boxes, slot, budget=budget)
                 return bool(options)
 
             if margin:
-                slot = self.free_slot(boxes, b.id, max_x=max(self.slot_xs) - margin, check_depth=True, available=available)
+                slot = self.free_slot(boxes, b.id, max_x=max(self.slot_xs) - margin, check_depth=True, available=available,
+                                      budget=budget)
                 if slot is not None:
                     return b, options, slot
-            slot = self.free_slot(boxes, b.id, check_depth=self.perception != "gt", available=available)
+            slot = self.free_slot(boxes, b.id, check_depth=self.perception != "gt", available=available, budget=budget)
             if slot is not None:
                 return b, options, slot
         return None
@@ -752,25 +817,49 @@ class Stage1Planning:
 
     def basic_choices(self, boxes, todo):
         """일반 집기 → 밀기 → 벨트 분리 → 기운 박스 집기 순서로 후보를 낸다."""
+        budget = self.plan_budget()
+        for decision, payload in self._basic_choices(boxes, todo, budget):
+            if budget is not None and budget.expired():
+                if decision["action"] == "no_room":
+                    decision = {"action": "stuck"}
+                decision["plan_timed_out"] = True
+                self.plan_log("Stage 1", "Arm 1 계획 시간 제한에 도달", plan_timed_out=True, action=decision["action"])
+            if budget is None:
+                yield decision, payload
+            else:
+                with budget.pause():
+                    yield decision, payload
+
+    def _basic_choices(self, boxes, todo, budget):
+        if budget is not None and budget.expired():
+            yield {"action": "stuck"}, None
+            return
         stack_push = self.downstream_stack_push(boxes, todo)
         blocked = getattr(self, "side_blocked", set())
         eligible = [b for b in todo if b.id not in blocked and self.fails(b) < 2 and self._stage1_picks.get(b.id, 0) < 3]
         needs_room = False
+        movable = [b for b in todo if b.id not in blocked]
         for tilt in (MAX_TILT, PILE_MAX_TILT):
+            if budget is not None and budget.expired() and stack_push is None:
+                break
             if tilt != MAX_TILT:
-                for p in self.push_options(boxes, [b for b in todo if b.id not in blocked])[:4]:
+                for p in self.push_options(boxes, movable, budget=budget)[:4]:
                     decision = {"action": "push", "track": p.box_id, "distance": float(p.distance),
                                 "start": p.start.round(2).tolist(), "direction": np.asarray(p.direction).tolist()}
                     if p.fork_gap is not None:
                         decision.update(fork_gap=p.fork_gap, turned=p.turned)
                     yield decision, p
-                for split in self.belt_split_options(boxes, [b for b in todo if b.id not in blocked]):
+                if budget is not None and budget.expired():
+                    break
+                for split in self.belt_split_options(boxes, movable, budget=budget):
                     yield {"action": "split", "track": split.box_id, "distance": split.distance,
                            "offsets": split.offsets, "turned": split.turned}, split
+                if budget is not None and budget.expired():
+                    break
                 eligible = [b for b in eligible if MAX_TILT < b.tilt <= tilt]
             picks = [(b, g) for b in eligible if (stack_push is None or self.is_layer0(b))
                      and (g := self.arm1_grasps(b, boxes, max_tilt=tilt))]
-            choice = self.choose_slot(boxes, picks) if picks else None
+            choice = self.choose_slot(boxes, picks, budget=budget) if picks else None
             if choice is None and stack_push is not None:
                 p = stack_push
                 yield {"action": "push", "track": p.box_id, "distance": p.distance, "height": round(p.height, 2),
@@ -788,7 +877,7 @@ class Stage1Planning:
                            "point": options[0].point.round(2).tolist(),
                            "finger_yaw": round(float(options[0].finger_yaw), 6), "shift": float(options[0].shift)}, (choice, tilt)
                 return
-        if needs_room:
+        if needs_room and (budget is None or not budget.expired()):
             yield self.room_advance(boxes, todo) or {"action": "no_room"}, None
         else:
             yield {"action": "stuck"}, None

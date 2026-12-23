@@ -6,7 +6,8 @@ from build123d import Axis
 
 from .geometry import Hole, Model, axial_cylinder, box, cylinder, prism
 from .specs import (ACRYLIC_RECESS, ACRYLIC_Z, ASSIST_ANGLE, ASSIST_SHIFT, ASTRA_M6_Y,
-                    LENS_Z, MAST_HINGE_Z, MAST_TOP_Z, OV5640, TRAY_BOARD_Y, TRAY_HINGE)
+                    LENS_Z, MAST_FLANGE, MAST_FOOTPRINT, MAST_HINGE_Z, MAST_M4_X, MAST_M4_Y,
+                    MAST_PLATE_THICKNESS, MAST_TOP_Z, OV5640, TRAY_BOARD_Y, TRAY_HINGE)
 
 
 def assist(_):
@@ -92,19 +93,30 @@ def astra(_):
 
 
 def mast(_):
-    shape = box(50, 48, 7) + box(22, 20, MAST_TOP_Z - 6, z=6)
+    shape = box(*MAST_FOOTPRINT, MAST_FLANGE) + box(22, 20, MAST_TOP_Z - 6, z=6)
     for x in (-9, 9):
         shape += axial_cylinder(18, 4, x-2, 0, MAST_HINGE_Z, "x")
         shape += box(4, 18, MAST_HINGE_Z - MAST_TOP_Z + 1, x=x, z=MAST_TOP_Z - 1)
     for x in (-9, 5):
         shape += prism([(x, -22, 6), (x, -9, 50), (x, -9, 6)], 4, (1, 0, 0))
     model = Model(shape)
-    for x in (-18, 18):
-        for y in (-17, 17):
-            model.bore("M4", (x, y, 0), "z", 7)
+    _bore_mast_base(model, MAST_FLANGE)
     for x in (-11, 7):
         model.bore("M4", (x, 0, MAST_HINGE_Z), "x", 4)
     model.wall("기둥 중앙", (-11, 0, 100), (11, 0, 100))
+    return model
+
+
+def _bore_mast_base(model, thickness):
+    for x in MAST_M4_X:
+        for y in MAST_M4_Y:
+            model.bore("M4", (x, y, 0), "z", thickness)
+
+
+def mast_plate(_):
+    model = Model(box(*MAST_FOOTPRINT, MAST_PLATE_THICKNESS))
+    _bore_mast_base(model, MAST_PLATE_THICKNESS)
+    model.wall("높이판 중앙", (0, 0, 0), (0, 0, MAST_PLATE_THICKNESS))
     return model
 
 

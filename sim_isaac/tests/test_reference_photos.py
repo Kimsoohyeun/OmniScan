@@ -16,22 +16,30 @@ import numpy as np
 @cache
 def load_flow_line():
     sim_dir = Path(__file__).resolve().parents[1]
-    flow = ModuleType("flow")
-    for name in ("CLEAR_ABOVE", "CLOSED", "FIXED_GAP", "MATCH_THRESHOLD", "OPEN_GAP", "decode", "flatten_face", "save"):
-        setattr(flow, name, None)
-    flow.Cell = flow.Flow = object
-    flow.MATCH_THRESHOLD = 0.7
-    flow.args = SimpleNamespace()
-    flow.log = lambda *args, **kwargs: None
-    arms = ModuleType("arms")
-    arms.Unreachable, arms.park_q = RuntimeError, None
-    arms.PARK_GRIPPER_DEG = -10
-    spec = importlib.util.spec_from_file_location("_reference_photo_flow_line", sim_dir / "flow_line.py")
+    spec = importlib.util.spec_from_file_location("sim_isaac._reference_photo_flow_line", sim_dir / "flow_line.py")
     module = importlib.util.module_from_spec(spec)
-    with patch.dict(sys.modules, {"flow": flow, "arms": arms}), patch.object(sys, "argv", ["test"]):
-        with patch.object(sys, "path", [str(sim_dir), *sys.path]):
-            spec.loader.exec_module(module)
+    spec.loader.exec_module(module)
+    module.log = lambda *args, **kwargs: None
     return module
+
+
+@cache
+def load_isaac_line_cell():
+    # 더미 복원은 Isaac 셀의 메서드다. 장면·물리 라이브러리는 불러오지 않는다.
+    sim_dir = Path(__file__).resolve().parents[1]
+    modules = {name: ModuleType(name) for name in (
+        "workcell_scene", "omni", "omni.replicator", "omni.replicator.core", "arms",
+        "isaacsim", "isaacsim.core", "isaacsim.core.experimental",
+        "isaacsim.core.experimental.prims", "pxr",
+    )}
+    modules["arms"].ArmDriver = object
+    modules["isaacsim.core.experimental.prims"].RigidPrim = object
+    modules["pxr"].Gf = modules["pxr"].PhysxSchema = modules["pxr"].UsdPhysics = object
+    spec = importlib.util.spec_from_file_location("_reference_photo_isaac_cell", sim_dir / "isaac_cell.py")
+    module = importlib.util.module_from_spec(spec)
+    with patch.dict(sys.modules, modules), patch.object(sys, "argv", ["test"]):
+        spec.loader.exec_module(module)
+    return module.LineCell
 
 
 class FakeBody:
@@ -105,7 +113,7 @@ class ReferencePhotoTests(unittest.TestCase):
     def test_cold_capture_restores_stacked_boxes_and_warm_cache_does_not_move_them(self):
         module = load_flow_line()
 
-        class FakeCell(module.LineCell):
+        class FakeCell(load_isaac_line_cell()):
             def box(self, name):
                 body = self.bodies[name]
                 return SimpleNamespace(center=body.center.copy(), rot=body.rot.copy())
@@ -120,7 +128,7 @@ class ReferencePhotoTests(unittest.TestCase):
                 events.append("wait")
 
         events = []
-        cell = FakeCell()
+        cell = FakeCell.__new__(FakeCell)
         cell.bodies = {
             "pile0": FakeBody([120.0, 1.0, 80.0], np.eye(3)),
             "pile1": FakeBody([120.0, 1.0, 120.0], [[0, -1, 0], [1, 0, 0], [0, 0, 1]]),

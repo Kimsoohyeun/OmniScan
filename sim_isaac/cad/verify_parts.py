@@ -19,27 +19,31 @@ def load_stl(path):
     return trimesh.load_mesh(path)
 
 
-def print_mesh(mesh, part):
+def print_transform(bounds, part):
     import numpy as np
     import trimesh
 
-    placed = mesh.copy()
     angle = np.deg2rad(PRINT_ANGLES[part.orientation])
-    placed.apply_transform(trimesh.transformations.rotation_matrix(angle, [1, 0, 0]))
-    placed.apply_translation([0, 0, -placed.bounds[0, 2]])
-    return placed
+    transform = trimesh.transformations.rotation_matrix(angle, [1, 0, 0]).round()
+    # 90° 단위 회전에서는 설치 좌표의 한 축이 출력 Z축에 대응한다.
+    transform[2, 3] = -(bounds @ transform[2, :3]).min()
+    return transform
+
+
+def bed_contact(mesh):
+    bottom = ((abs(mesh.triangles[:, :, 2]) < 0.025).all(axis=1)
+              & (mesh.face_normals[:, 2] < -0.99))
+    return bottom, float(mesh.area_faces[bottom].sum())
 
 
 def mesh_metrics(mesh, part):
     import numpy as np
 
-    placed = print_mesh(mesh, part)
-    bottom = ((abs(placed.triangles[:, :, 2]) < 0.025).all(axis=1)
-              & (placed.face_normals[:, 2] < -0.99))
-    overhang = (placed.face_normals[:, 2] < -np.sqrt(0.5) - 1e-6) & ~bottom
-    contact = float(placed.area_faces[bottom].sum())
+    bottom, contact = bed_contact(mesh)
+    overhang = (mesh.face_normals[:, 2] < -np.sqrt(0.5) - 1e-6) & ~bottom
     components = mesh.split(only_watertight=False)
-    dimensions = mesh.extents.tolist()
+    rotation = print_transform(mesh.bounds, part)[:3, :3]
+    dimensions = (abs(rotation.T) @ mesh.extents).tolist()
     return {
         "watertight": bool(mesh.is_watertight),
         "winding_consistent": bool(mesh.is_winding_consistent),
@@ -49,8 +53,9 @@ def mesh_metrics(mesh, part):
         "bounds_mm": dimensions,
         "max_dimension_error_mm": max(abs(actual - expected)
                                       for actual, expected in zip(dimensions, part.bounds)),
-        "print_bounds_mm": placed.extents.tolist(),
-        "overhang_45_area_fraction": float(placed.area_faces[overhang].sum() / placed.area),
+        "print_bounds_mm": mesh.extents.tolist(),
+        "print_min_z_mm": float(mesh.bounds[0, 2]),
+        "overhang_45_area_fraction": float(mesh.area_faces[overhang].sum() / mesh.area),
         "bed_contact_mm2": contact,
     }
 
@@ -122,6 +127,8 @@ def audit(part, stl, step=None, model=None):
         failures.append("단일 양의 부피 메시")
     if metrics["max_dimension_error_mm"] > DIMENSION_TOLERANCE:
         failures.append("STL 바운딩박스")
+    if abs(metrics["print_min_z_mm"]) > 1e-5:
+        failures.append("STL 출력 바닥 Z0")
     if any(size > limit + 0.001 for size, limit in zip(metrics["print_bounds_mm"], BUILD_VOLUME)):
         failures.append("출력 장비 크기")
     if metrics["bed_contact_mm2"] + 0.05 < 300 and not part.small:
@@ -135,7 +142,9 @@ def audit(part, stl, step=None, model=None):
         exact_size = tuple(solid.bounding_box().size)
         vertices, triangles = solid.tessellate(STL_LINEAR_TOLERANCE, STL_ANGULAR_TOLERANCE)
         step_mesh = trimesh.Trimesh(np.asarray([tuple(vertex) for vertex in vertices]), triangles)
-        step_metrics = mesh_metrics(step_mesh, part)
+        transform = print_transform(step_mesh.bounds, part)
+        step_metrics = mesh_metrics(step_mesh.copy().apply_transform(transform), part)
+        installed_stl = mesh.copy().apply_transform(np.linalg.inv(transform))
         ratio = abs(solid.volume - mesh.volume) / solid.volume if solid.volume > 0 else float("inf")
         metrics.update(step_volume_mm3=solid.volume, volume_difference_fraction=ratio,
                        step_bounds_mm=exact_size, step_mesh=step_metrics)
@@ -147,7 +156,7 @@ def audit(part, stl, step=None, model=None):
             failures.append("STEP 바운딩박스")
         if ratio > VOLUME_FRACTION_LIMIT:
             failures.append("STL·STEP 부피 차이")
-        for label, derived_mesh in (("stl", mesh), ("step", step_mesh)):
+        for label, derived_mesh in (("stl", installed_stl), ("step", step_mesh)):
             metrics[f"{label}_holes"] = audit_holes(derived_mesh, model.holes)
             metrics[f"{label}_walls"] = audit_walls(derived_mesh, model.walls)
             if not all(check["pass"] for check in metrics[f"{label}_holes"]):
@@ -158,6 +167,8 @@ def audit(part, stl, step=None, model=None):
 
 
 def main():
+    from build123d import import_step
+
     from .assembly import verify_assembly
     from .fingers import FINGER_PARTS, inspect_candidate, modify
     from .models import build
@@ -167,30 +178,38 @@ def main():
     parser.add_argument("--source", type=Path, help="원본 대비 손가락의 불리언 검증 재실행")
     parser.add_argument("--report", type=Path, help="검증 리포트 경로")
     args = parser.parse_args()
-    report = []
+    report, arm_stands = [], {}
     for part in PARTS:
         stl, step = (args.directory / name for name in part.files)
         report.append(audit(part, stl, step, build(part)))
+        if part.key in ("arm1", "arm2"):
+            arm_stands[part.key] = import_step(step)
+    fingers_ordered = any((args.directory / part.files[0]).exists() for part in FINGER_PARTS.values())
     for key, part in FINGER_PARTS.items():
-        candidate = args.directory / "review" / part.files[0]
+        source_dir = args.directory if fingers_ordered else args.directory / "review"
+        candidate = source_dir / part.files[0]
         if candidate.exists():
             result = inspect_candidate(key, candidate)
             if args.source is not None:
                 try:
                     _, expected, comparison = modify(key, args.source)
+                    expected.apply_transform(print_transform(expected.bounds, part))
                     if candidate.read_bytes() != expected.export(file_type="stl"):
                         raise ValueError("손가락 후보가 재생성한 STL과 일치하지 않음")
                     result.update(comparison)
                 except (OSError, ValueError, RuntimeError) as error:
                     result["passed"] = False
                     result["failures"].append(str(error))
-            report.append(result)
         else:
-            report.append({"part": part.stem, "passed": False, "failures": ["공식 STL 후보 파일 없음"]})
-    report.extend(verify_assembly())
+            result = {"part": part.stem, "passed": False, "failures": ["공식 STL 후보 파일 없음"]}
+        result["required"] = fingers_ordered
+        if not result["passed"] and not fingers_ordered:
+            print(f"경고 · {part.stem} 발주 보류 · {', '.join(result['failures'])}", flush=True)
+        report.append(result)
+    report.extend(verify_assembly(arm_stands=(arm_stands["arm1"], arm_stands["arm2"])))
     (args.report or args.directory / "verification_report.json").write_text(
         json.dumps(report, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
-    return int(not all(item["passed"] for item in report))
+    return int(not all(item["passed"] for item in report if item.get("required", True)))
 
 
 if __name__ == "__main__":
