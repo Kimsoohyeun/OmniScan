@@ -1879,9 +1879,9 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.cell.put_away(name)
         self.finished.add(name)
 
-    def finish_exit(self, name: str) -> None:
+    def confirm_exit(self, name: str) -> None:
+        """벨트가 멈춘 뒤 나간 것을 확인해야 정상 완료로 적는다."""
         self.confirmed_pose(Ask.EXITED, name)
-        self.finish(name)
         pending = self._pending_exits.pop(name, None)
         if pending is not None:
             self.outcomes[pending]["result"] = "normal"
@@ -2293,7 +2293,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         direction = -1 if distance_mm is not None and distance_mm < 0 else 1
         if distance_mm is not None:
             max_ticks = min(max_ticks, math.floor(abs(distance_mm) * 60 / speed))
-        rejected_exits = []
+        passed = []  # 벨트가 도는 동안에는 예상 자세만 안다. 나갔는지는 멈춘 뒤에 확인한다
         try:
             self.cell.belt_run(direction)
             for _ in range(max_ticks):
@@ -2305,21 +2305,20 @@ class LineFlow(Stage1Planning, flow.Flow):
                 ticks += 1
                 for o in sorted(self.done - self.finished):
                     if self.cell.box(o).center[0] > EXIT_X:
-                        try:
-                            self.finish_exit(o)
-                        except Unconfirmed as error:
-                            rejected_exits.append(error)
-                            self.done.remove(o)  # 벨트가 멈춘 뒤 사람에게 넘긴다.
-                        else:
-                            log("벨트", f"{o}이 벨트 끝으로 나감 (다음 공정으로 넘어간 것으로 처리)", box=o)
+                        self.finish(o)
+                        passed.append(o)
                 if stop():
                     break
         finally:
             self.cell.belt_stop()
         self.cell.wait(0.4)
-        for error in rejected_exits:
-            self.done.add(error.name)
-            self.fail(error.name, error)
+        for o in passed:
+            try:
+                self.confirm_exit(o)
+            except Unconfirmed as error:
+                self.fail(o, error)
+            else:
+                log("벨트", f"{o}이 벨트 끝으로 나감 (다음 공정으로 넘어간 것으로 처리)", box=o)
         # 멈춘 뒤 관측 자세로 이동량을 잰다. 배출됐거나 자세가 없으면 벨트의 명령 이동량을 기록한다.
         pose = self.confirmed_pose(Ask.ARRIVED, ref) if ref and ref not in self.finished and ref not in self.done else None
         moved = pose.center[0] - x0 if pose is not None else direction * ticks * speed / 60
@@ -2367,7 +2366,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         for b in done:
             try:
                 self.recenter(b.id, "판정이 끝나 벨트 끝으로 옮기려고", to=(EXIT_X + 10.0, self.scan_xy[1]))
-                self.finish_exit(b.id)
+                self.confirm_exit(b.id)
             except Unconfirmed as error:
                 self.fail(b.id, error)
                 continue
@@ -2375,6 +2374,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                 log("벨트", f"{b.id}을 Arm 2가 벨트 끝으로 옮기지 못했다: {error}", box=b.id)
                 return False
             self.stats["handed_off"] += 1
+            self.finish(b.id)
             log("벨트", f"더미가 스캔 지점 가까이 있어 벨트를 돌리지 않고 Arm 2가 {b.id}을 벨트 끝으로 옮김 (다음 공정으로 넘어간 것으로 처리)", box=b.id)
         return True
 
@@ -2598,6 +2598,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             if np.linalg.norm(actual - at) > 4:
                 log("Stage 1", "막대가 목표에 닿지 않아 벨트 분리를 취소함", box=split.box_id)
                 return 0.0
+            self.cell.touched((split.box_id,))
             return self.run_belt(lambda: False, f"{split.box_id} 옆에 닫은 손끝을 세우고 벨트 분리",
                                  distance_mm=split.distance)
         finally:
@@ -3590,19 +3591,13 @@ class LineFlow(Stage1Planning, flow.Flow):
         belt_end = float(self.cfg["belt"]["center_x"]) + float(self.cfg["belt"]["length"]) / 2
         self.cell.belt_run(1)
         frame_i = 0
-        rejected_exits = {}
         for tick_i in range(1, round(15.0 * 60) + 1):
             self.cell.tick()
-            for b in self.belt_boxes():
-                if b.id in rejected_exits:
-                    continue
+            for b in list(self.belt_boxes()):
                 lo, _ = x_span(b)
                 if lo > belt_end or b.center[0] > belt_end + 10.0 or (b.bottom < self.z0 - 10.0 and b.center[0] > EXIT_X):
-                    try:
-                        self.finish_exit(b.id)
-                    except Unconfirmed as error:
-                        rejected_exits[b.id] = error
-            active = [b for b in self.belt_boxes() if b.id not in rejected_exits]
+                    self.finish(b.id)
+            active = self.belt_boxes()
             if not active:
                 break
             if tick_i % step_ticks != 0:
@@ -3634,8 +3629,6 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.cell.belt_stop()
         self.cell.wait(0.3)
 
-        for name, error in rejected_exits.items():
-            self.fail(name, error)
         n_read = sum(1 for d in self.baseline_details.values() if d["decoded"])
         n_up = sum(1 for d in self.baseline_details.values() if d["up_uncovered"])
         self.stats |= {
@@ -3647,8 +3640,6 @@ class LineFlow(Stage1Planning, flow.Flow):
             "first_pass_reads": n_read,
         }
         for name in self.input_boxes:
-            if name in rejected_exits:
-                continue
             d = self.baseline_details.get(name, {})
             self.outcome(name, "decoded" if d.get("decoded") else "missed",
                          f"기준선({'읽음' if d.get('decoded') else '못 읽음'}, 위+비가림={d.get('up_uncovered')}, 각도={d.get('barcode_angle_deg')})")

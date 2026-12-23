@@ -70,18 +70,37 @@ class FlowConfirmationTests(unittest.TestCase):
                 self.answer(check)
                 self.line._place_held_at_scan("pile0", None, 0, (0,))
 
+    def test_exit_is_asked_after_belt_stops(self):
+        line, events = self.line, []
+        cell = line.cell
+        cell.box = lambda name: SimpleNamespace(center=[flow_line.EXIT_X + 1, 0, 0])
+        cell.belt_run = lambda direction: events.append("벨트 켬")
+        cell.belt_stop = lambda: events.append("벨트 멈춤")
+        cell.tick = cell.wait = lambda *args: None
+        line.cfg, line.stats = {"belt": {"speed": 60}}, {"belt_moves": 0}
+        line.fail = Mock()
+        for check in Check:
+            with self.subTest(check=check), patch.object(flow_line, "log"):
+                events.clear()
+                line.fail.reset_mock()
+                line.done, line.finished = {"pile0"}, set()
+                line._pending_exits, line.outcomes = {"pile0": 0}, [{"result": "배출 대기"}]
+                line.finish = line.finished.add
+                cell.confirm = lambda ask, name, *, arm=None: events.append(ask) or Verdict(check, "시험 응답")
+                line.run_belt(lambda: line.done <= line.finished, "내보냄")
+                self.assertEqual(events, ["벨트 켬", "벨트 멈춤", Ask.EXITED])
+                self.assertEqual(line.fail.called, check is not Check.YES)
+                self.assertEqual(line.outcomes[0]["result"], "normal" if check is Check.YES else "배출 대기")
+
     def test_exit_is_not_normal_until_confirmed(self):
         line = self.line
-        line.finish = Mock()
         line._pending_exits = {"pile0": 0}
         line.outcomes = [{"result": "배출 대기"}]
         for check in (Check.NO, Check.UNKNOWN):
             with self.subTest(check=check), self.assertRaises(Unconfirmed):
                 self.answer(check)
-                line.finish_exit("pile0")
-        line.finish.assert_not_called()
+                line.confirm_exit("pile0")
         self.assertEqual(line.outcomes[0]["result"], "배출 대기")
         self.answer(Check.YES)
-        line.finish_exit("pile0")
-        line.finish.assert_called_once_with("pile0")
+        line.confirm_exit("pile0")
         self.assertEqual(line.outcomes[0]["result"], "normal")

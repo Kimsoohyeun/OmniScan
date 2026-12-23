@@ -29,4 +29,4 @@ class GroundTruthConfirmation:
         """시뮬레이션은 접촉을 자체적으로 처리한다."""
 
     def look(self) -> None:
-        """틀을 진행하지 않고 현재 자세를 읽을 수 있다."""
+        """항상 현재 자세를 읽을 수 있어 새로 볼 필요가 없다."""
