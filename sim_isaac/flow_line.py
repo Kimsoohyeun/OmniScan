@@ -3,7 +3,7 @@
 실행: python sim_isaac/flow_line.py              (영상을 찍으면 약 30분, --no-movie면 약 20분)
       python sim_isaac/flow_line.py --boxes 1    (스캔 지점에서 하나만 판정하고 끝내기)
       python sim_isaac/flow_line.py --only pile2 (Stage 1 없이 그 박스를 스캔 지점에 놓고 Arm 2 동작만 보기)
-결과: sim_isaac/out/flow_line/ 에 사건 기록(log.jsonl), 카메라 영상, 자동 라벨, 학습 데이터(dataset/), 영상(gif/)
+결과: sim_isaac/out/flow_line/ 에 사건 기록(log.jsonl), 카메라 영상, 자동 라벨, 영상(gif/) (집기 기록 dataset/은 --record-picks일 때만)
 
 순서
   Stage 1  쌓인 더미가 벨트에 실려 와 멈춘 상태에서 시작한다. Arm 1이 밀고 집어 한 층, 한 줄로 늘어놓는다:
