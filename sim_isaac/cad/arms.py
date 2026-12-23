@@ -4,7 +4,8 @@ from build123d import Axis
 from math import atan2, degrees
 
 from .geometry import Hole, Model, box, cylinder, double_d, prism, slot
-from .specs import ARM_TOWER_INBOARD, ARM_Z, TABLE_Z, BEARING_RING_IDS, CLEARANCE, FINGER_GAUGE, MOTOR_FLATS
+from .specs import (ARM1_MOVED_M5, ARM1_NOTCH, ARM_TOWER_INBOARD, ARM_Z, TABLE_Z,
+                    BEARING_RING_IDS, CLEARANCE, FINGER_GAUGE, MOTOR_FLATS)
 
 
 def finger_gauge(_):
@@ -101,10 +102,14 @@ def arm(white):
     well_y = 0 if white else -6.5
     flange = box(flange_w, flange_d, 15) - box(width - 10, well_depth, 15.2, y=well_y, z=-0.1)
     flange = (flange - trim) + box(5, depth, 15, x=inward * (limit - 2.5))
+    if white:
+        edge_x, edge_y = ARM1_NOTCH
+        flange -= box(100, 100, 15.2, x=edge_x - 50, y=edge_y - 50, z=-0.1)
     model = Model(flange + shell + top)
     for x in (-inward * (flange_w / 2 - 10), inward * (limit - 10)):
         for y in (-flange_d / 2 + 10, flange_d / 2 - 10):
-            model.bore("M5", (x, y, 0), "z", 15)
+            hole_x, hole_y = ARM1_MOVED_M5 if white and x < 0 and y < 0 else (x, y)
+            model.bore("M5", (hole_x, hole_y, 0), "z", 15)
     if white:
         for index in range(4):
             angle = index * 90

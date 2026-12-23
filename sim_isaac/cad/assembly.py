@@ -1,6 +1,6 @@
 """명목 치수의 고정 간섭과 축 방향 누적 치수 확인."""
 
-from itertools import combinations
+from itertools import combinations, product
 from math import hypot, sqrt
 
 from build123d import Axis
@@ -13,8 +13,7 @@ def verify_assembly():
     results = []
 
     def clearance(name, first, second):
-        overlap = first & second
-        volume = 0 if not overlap else overlap.volume
+        volume = _overlap_volume(first, second)
         results.append({"check": name, "intersection_mm3": volume, "passed": volume < 0.02})
 
     def height(name, actual, expected):
@@ -46,7 +45,7 @@ def verify_assembly():
     height("하우징과 상판 사이 틈 확보", min(specs.TABLE_HOUSING_LIMIT, housing.bounding_box().max.Z),
            housing.bounding_box().max.Z)
     for label, white, x in zip(("Arm 1", "Arm 2"), (True, False), specs.ARM_AXES_X):
-        y = specs.ARM_AXES_Y - specs.TABLE_CENTER_Y
+        y = (specs.ARM_AXES_Y if white else specs.ARM2_STAND_Y) - specs.TABLE_CENTER_Y
         stand = arms.arm(white).shape.translate((x, y, 0))
         clearance(f"{label} 받침과 턴테이블 하우징", stand, housing)
         clearance(f"{label} 받침과 턴테이블 회전판", stand, platter)
@@ -65,7 +64,18 @@ def verify_assembly():
     _check_home_sensor(clearance, height, minimum, housing, platter)
     _check_guide(clearance, height, minimum)
     _check_cradles(clearance, height, minimum)
+    results.extend(verify_layout())
+    _check_reliefs(clearance, minimum)
     return results
+
+
+def _overlap_volume(first, second):
+    a, b = first.bounding_box(), second.bounding_box()
+    if any(max(low_a, low_b) >= min(high_a, high_b) - 1e-7 for low_a, low_b, high_a, high_b
+           in zip(a.min, b.min, a.max, b.max)):
+        return 0.0
+    overlap = first & second
+    return 0.0 if not overlap else overlap.volume
 
 
 def _check_cameras(clearance, minimum):
@@ -82,21 +92,15 @@ def _check_cameras(clearance, minimum):
     mast = cameras.mast(0).shape
     tray = cameras.camera_tray(0).shape
     board = box(*specs.OV5640, y=specs.TRAY_BOARD_Y, z=3)
-    hinge_y, hinge_z = specs.TRAY_HINGE
-
-    def mounted(shape, tilt):
-        return (shape.translate((0, -hinge_y, -hinge_z))
-                .rotate(Axis.X, -tilt).translate((0, 0, specs.MAST_HINGE_Z)))
-
     minimum("기둥 상단부터 힌지 축까지", specs.MAST_HINGE_Z - specs.MAST_TOP_Z, 11)
-    for tilt in (0, 33):
-        mounted_tray, mounted_board = mounted(tray, tilt), mounted(board, tilt)
-        clearance(f"기둥과 힌지 받침 ({tilt}°)", mast, mounted_tray)
-        clearance(f"기둥과 OV5640 ({tilt}°)", mast, mounted_board)
-        clearance(f"힌지 받침과 OV5640 ({tilt}°)", mounted_tray, mounted_board)
+    for tilt in specs.TABLE_CAMERA_TILTS:
+        mounted_tray, mounted_board = (cameras.on_table_hinge(shape, tilt) for shape in (tray, board))
+        clearance(f"기둥과 힌지 받침 (하향 {tilt}°)", mast, mounted_tray)
+        clearance(f"기둥과 OV5640 (하향 {tilt}°)", mast, mounted_board)
+        clearance(f"힌지 받침과 OV5640 (하향 {tilt}°)", mounted_tray, mounted_board)
     pin = axial_cylinder(4, 22, -11, 0, specs.MAST_HINGE_Z, "x")
     clearance("기둥 포크와 M4 힌지 핀", mast, pin)
-    clearance("힌지 너클과 M4 힌지 핀", mounted(tray, 0), pin)
+    clearance("힌지 너클과 M4 힌지 핀", cameras.on_table_hinge(tray, specs.TABLE_CAMERA_TILT), pin)
 
     def on_assist(shape):
         return shape.rotate(Axis.X, -specs.ASSIST_ANGLE).translate(specs.ASSIST_SHIFT)
@@ -301,3 +305,138 @@ def _check_cradles(clearance, height, minimum):
     clearance("낮은 쪽 크래들과 아래 날개", conveyor.cradle(lift).shape, flange)
     minimum("낮은 쪽 크래들 날개 바깥쪽 여유",
             specs.CRADLE_INNER_WIDTH / 2 - edge - specs.FRAME_FLANGE_REACH, 1)
+
+
+def layout_parts(upstream_lift, *, arm1=None, flip=None, spacer=30):
+    """설치품을 책상 원점에 놓는다. 교체품과 게이지는 설치품에 포함하지 않는다."""
+    half = specs.FRAME_LENGTH / 2
+    arm1 = arms.arm(True).shape if arm1 is None else arm1
+    flip = conveyor.flip(0).shape if flip is None else flip
+    mast_y, _, _ = specs.table_camera_position(spacer)
+    table_y = specs.TABLE_CENTER_Y
+    guide, tape, rail, flange, _ = guide_mount_components()
+
+    parts = {
+        "벨트": box(specs.FRAME_LENGTH, specs.BELT_WIDTH, 2, z=specs.BELT_Z - 2),
+        "Arm 1 받침": arm1.translate((specs.ARM_AXES_X[0], specs.ARM_AXES_Y, 0)),
+        "Arm 2 받침": arms.arm(False).shape.translate((specs.ARM_AXES_X[1], specs.ARM2_STAND_Y, 0)),
+        "뒤집기 받침": flip.rotate(Axis.Z, 180).translate((*specs.FLIP_ORIGIN, 0)),
+        "검사 하우징": cameras.inspection(0).shape.translate((*specs.INSPECTION_CENTER, 0)),
+        "검사 아크릴": box(70, 70, 3, *specs.INSPECTION_CENTER, specs.ACRYLIC_Z - 3),
+        "턴테이블 하우징": turntable.housing(0).shape.translate((0, table_y, 0)),
+        "턴테이블 상판": turntable.platter(0).shape.translate((0, table_y, specs.TABLE_BOTTOM)),
+        "홈 센서 브래킷": turntable.sensor(0).shape.translate((0, table_y + specs.SENSOR_Y, specs.SENSOR_Z)),
+        "홈 센서 PCB": box(*specs.SENSOR_PCB, y=table_y + specs.SENSOR_Y, z=specs.SENSOR_Z + 4),
+        "감지편 체결블록": turntable.flag_mount(0).shape.translate(
+            (0, table_y + specs.FLAG_MOUNT_Y, specs.TABLE_BOTTOM - specs.FLAG_MOUNT_HEIGHT)),
+        "홈 센서 감지편": turntable.flag(0).shape.translate(
+            (0, table_y + specs.FLAG_MOUNT_Y - specs.FLAG_MOUNT_DEPTH / 2,
+             specs.TABLE_BOTTOM - specs.FLAG_HEIGHT)),
+        "카메라 기둥": cameras.mast(0).shape.translate((0, mast_y, spacer)),
+        "보조 카메라 브래킷": cameras.assist(0).shape.translate((-125, -330, 335)),
+        "Astra S 어댑터": cameras.astra(0).shape.translate((0, 60, 650)),
+    }
+    pilot_offset = specs.BEARING_THICKNESS / 2 + 2
+    ring = turntable.ring(22.15).shape
+    for name, shape, z in (
+        ("턴테이블 아래 링", ring.rotate(Axis.X, 180), specs.BEARING_CENTERS[0] + pilot_offset),
+        ("턴테이블 위 링", ring, specs.BEARING_CENTERS[1] - pilot_offset),
+        ("턴테이블 D컷 커플러", turntable.coupler(3.0).shape, specs.COUPLER_BOTTOM),
+        ("턴테이블 아래 스페이서", turntable.spacer(specs.LOWER_SPACER_LENGTH).shape, specs.COUPLER_TOP),
+        ("턴테이블 중간 스페이서", turntable.spacer(specs.BEARING_SPACER_LENGTH).shape,
+         specs.BEARING_CENTERS[0] + specs.BEARING_THICKNESS / 2),
+        ("턴테이블 위 스페이서", turntable.spacer(specs.TOP_SPACER_LENGTH).shape,
+         specs.BEARING_CENTERS[1] + specs.BEARING_THICKNESS / 2),
+    ):
+        parts[name] = shape.translate((0, table_y, z))
+    for name, shape in (("카메라 힌지 받침", cameras.camera_tray(0).shape),
+                        ("OV5640", box(*specs.OV5640, y=specs.TRAY_BOARD_Y, z=3))):
+        parts[name] = cameras.on_table_hinge(shape, specs.TABLE_CAMERA_TILT).translate((0, mast_y, spacer))
+    for x, y in product((-18, 18), (-17, 17)):
+        parts[f"기둥 스페이서 {x},{y}"] = cylinder(10, spacer, x, mast_y + y)
+    parts["카메라 하향 배선"] = cylinder(8, specs.MAST_HINGE_Z - 4, y=mast_y + 17, z=spacer + 7)
+
+    for name, xy in zip(("신상품", "파손", "바코드"), specs.TRAY_CENTERS):
+        parts[f"{name} 트레이"] = conveyor.tray(0).shape.translate((*xy, 0))
+    for index, (diameter, side) in enumerate(product((4, 5, 6, 8), (-1, 1))):
+        x = side * (55 + 30 * (index // 2))
+        parts[f"케이블 클립 {diameter} {side:+}"] = arms.clip(diameter).shape.translate((x, 295, 0))
+
+    downstream_lift = next(lift for lift in specs.CRADLE_LIFT if lift != upstream_lift)
+    for side, label, lift in ((-1, "상류", upstream_lift), (1, "하류", downstream_lift)):
+        depth = specs.CRADLE_DEPTH[specs.CRADLE_LIFT.index(lift)]
+        parts[f"{label} 크래들"] = conveyor.cradle(lift).shape.rotate(Axis.Z, 90).translate(
+            (side * (half - depth / 2), 0, 0))
+        # 끝단 아래 위치가 서로 다르므로 좌우 반쪽의 보수적인 강재 포락체를 따로 둔다.
+        parts[f"{label} 벨트 프레임"] = box(half, specs.FRAME_WIDTH, specs.FRAME_RAIL_Z - lift,
+                                          x=side * half / 2, z=lift)
+    for side, label in ((1, "뒤"), (-1, "앞")):
+        # 앞 가이드는 뒤집기 받침 시작 X30보다 10 mm 앞에서 끝난다.
+        center_x = 0 if side > 0 else -35
+        for name, shape in (("가이드", guide), ("테이프", tape), ("옆단면", rail), ("날개", flange)):
+            if side < 0:
+                shape = shape.rotate(Axis.Z, 180)
+            parts[f"{label} {name}"] = shape.translate((center_x, 0, 0))
+    return parts
+
+
+# 대표 강재 포락체와 그 세부 단면은 같은 물체를 두 번 표현한다.
+_LAYOUT_CONTACTS = {
+    frozenset((f"{end} 벨트 프레임", f"{side} {part}"))
+    for end, side, part in product(("상류", "하류"), ("앞", "뒤"), ("옆단면", "날개"))
+}
+
+
+def verify_layout(*, arm1=None, flip=None):
+    """모든 설치품 쌍과 선택 립, 크래들 양방향과 팔 받침·뒤집기 받침 위치 오차."""
+    results = []
+
+    def check(label, first, second, parts, *, required=True):
+        volume = _overlap_volume(parts[first], parts[second])
+        result = {"check": f"{label} {first} × {second}",
+                  "intersection_mm3": volume, "passed": volume < 0.02}
+        if not required:
+            result["required"] = False
+        results.append(result)
+
+    for upstream in specs.CRADLE_LIFT:
+        parts = layout_parts(upstream, arm1=arm1, flip=flip)
+        label = f"배치 상류 {upstream} mm"
+        for first, second in combinations(parts, 2):
+            if frozenset((first, second)) not in _LAYOUT_CONTACTS:
+                check(label, first, second, parts)
+        for name in ("Arm 1 받침", "Arm 2 받침", "뒤집기 받침"):
+            for dx, dy in product((-3, 3), repeat=2):
+                shifted = {**parts, name: parts[name].translate((dx, dy, 0))}
+                for other in ("상류 크래들", "하류 크래들"):
+                    check(f"{label} ({dx:+}, {dy:+} mm)", name, other, shifted)
+        if upstream == specs.CRADLE_LIFT[0]:
+            for spacer in specs.MAST_SPACER_HEIGHTS:
+                if spacer == 30:
+                    continue
+                raised = layout_parts(upstream, spacer=spacer)
+                moved = {name for name in raised if name.startswith(("기둥", "카메라", "OV5640"))}
+                for first, second in combinations(raised, 2):
+                    if first in moved or second in moved:
+                        check(f"{label} 스페이서 {spacer} mm", first, second, raised)
+        for rise in specs.LIPS:
+            name = f"선택 립 {rise:+} mm"
+            shape = conveyor.lip(rise).shape.translate((0, -31, 63)).rotate(Axis.Z, 180)
+            with_lip = {**parts, name: shape.translate((*specs.FLIP_ORIGIN, 0))}
+            for other in parts:
+                # 선택 립의 기존 형상은 검증 수치와 함께 발주표에 설치 보류 사유를 남긴다.
+                check(label, name, other, with_lip, required=False)
+    return results
+
+
+def _check_reliefs(clearance, minimum):
+    ax, ay = specs.ARM1_MOVED_M5
+    stand = arms.arm(True).shape
+    clearance("흰색 팔 위치 변경 M5 공구 Ø16", stand, cylinder(16, 20, ax, ay, 15))
+    minimum("흰색 팔 위치 변경 M5 홀 가장자리",
+            min(ax + 102, ay - specs.ARM1_NOTCH[1]) - specs.CLEARANCE["M5"] / 2, 7)
+    fx, fy = specs.FLIP_MOVED_M4
+    minimum("뒤집기 받침 위치 변경 M4 너트 홈 가장자리",
+            min(fx + 95, fy - specs.FLIP_NOTCH[1]) - 7.2 / sqrt(3), 7)
+    minimum("뒤집기 받침 크래들 위 45° 리브와 평탄부 이음",
+            specs.BELT_Z - (specs.FLIP_NOTCH[2] + 13), 5)
