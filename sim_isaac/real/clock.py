@@ -5,6 +5,7 @@ import time
 
 class TickClock:
     period = 1 / 60
+    late_s = 0.002  # sleep은 늘 조금 늦게 깨므로 이보다 늦은 틱만 센다
 
     def __init__(self, now=time.monotonic, sleep=time.sleep):
         self.now, self.sleep = now, sleep
@@ -23,9 +24,9 @@ class TickClock:
             self.sleep(deadline - current)
             current = self.now()
         delay = current - deadline
-        if delay > 0:
+        self.max_delay_s = max(self.max_delay_s, delay)
+        if delay > self.late_s:
             self.late_ticks += 1
-            self.max_delay_s = max(self.max_delay_s, delay)
         self._last = current
         self.ticks += 1
         return current

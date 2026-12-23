@@ -11,7 +11,9 @@ from unittest.mock import patch
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from real.arms import ArmsStopped, Limits, MOTORS, RealArms, ServoBus, main, open_drive, record_map, run_motion
+from arm_motion import JOINT_SPEED
+from real.arms import (ArmsStopped, Limits, MOTORS, RealArms, ServoBus, build_pair, load_settings, main, open_drive,
+                       record_map, run_motion)
 from real.clock import TickClock
 from so101 import So101
 from so101_io import FIELDS, JointMap
@@ -47,6 +49,7 @@ class FakeFollower:
         self.delay = 0
         self.fail_position = False
         self.read_times = []
+        self.registers = []
         self.writes = []
         self.torque_enabled = False
         self.disable_count = 0
@@ -69,7 +72,8 @@ class FakeFollower:
     def _normalize(self, values):
         return {i: (v - 2048) / 10 for i, v in values.items()}
 
-    def sync_read(self, register, *, normalize):
+    def sync_read(self, register, motors=MOTORS, *, normalize, num_retry=0):
+        self.registers.append(register)
         if register == "Present_Position":
             self.read_times.append(self.now.now())
             self.now.sleep(self.delay)
@@ -79,11 +83,12 @@ class FakeFollower:
         if register == "Present_Load" and self.read_errors:
             self.read_errors -= 1
             raise OSError("부하 응답 없음")
-        return dict({"Goal_Position": self.goals, "Present_Load": self.load,
-                     "Present_Temperature": self.temperature, "Operating_Mode": dict.fromkeys(MOTORS, 0),
-                     "Torque_Enable": dict.fromkeys(MOTORS, int(self.torque_enabled))}[register])
+        values = {"Goal_Position": self.goals, "Present_Load": self.load,
+                  "Present_Temperature": self.temperature, "Operating_Mode": dict.fromkeys(MOTORS, 0),
+                  "Torque_Enable": dict.fromkeys(MOTORS, int(self.torque_enabled))}[register]
+        return {name: values[name] for name in motors}
 
-    def read(self, register, motor, *, normalize):
+    def read(self, register, motor, *, normalize, num_retry=0):
         return {"Torque_Limit": getattr(self, "torque", None), "Moving": self.moving}[register]
 
     def write(self, register, motor, value, *, normalize):
@@ -91,10 +96,10 @@ class FakeFollower:
             raise AssertionError((register, motor))
         self.torque = value
 
-    def sync_write(self, register, values, *, normalize):
+    def sync_write(self, register, values, *, normalize, num_retry=0):
         if register != "Goal_Position":
             raise AssertionError(register)
-        self.goals = values.copy()
+        self.goals = self.goals | values
         self.writes.append((self.now.now(), self.goals))
         self.raw.update({name: value for name, value in values.items() if name not in self.blocked})
 
@@ -108,7 +113,7 @@ def fake_setup():
     fake_time = FakeTime()
     pair = RealArms(TickClock(fake_time.now, fake_time.sleep))
     limits = Limits.from_config(dict(max_step=[8] * 6, tracking_deg=[0.5] * 5, tracking_s=0.1,
-                                     load=[400] * 6, temperature_c=55, read_failures=3,
+                                     load=[400] * 6, load_s=0.1, temperature_c=55, read_failures=3,
                                      gripper_torque_limit=250, park_rad_s=0.15))
     urdf = Path(__file__).parent / "fixtures" / "so101_new_calib.urdf"
     kin = So101((0, 0), 0, 0, urdf)
@@ -137,13 +142,37 @@ class RealArmsTest(unittest.TestCase):
             for name, robot in self.robots.items():
                 self.assertEqual(robot.writes[0][1], initial[name])
                 self.assertEqual(robot.torque, 250)
-            self.arm.park()
+            self.arm.park_slowly()
             self.pair.settle()
             np.testing.assert_allclose(np.rad2deg(self.arm.joints()), [0, -100, 92, 70, 0, 20])
             peak = max(abs(b["shoulder_lift"] - a["shoulder_lift"]) / 10 / (t1 - t0)
                        for (t0, a), (t1, b) in zip(self.robot.writes, self.robot.writes[1:]))
             self.assertLess(peak, 13)  # 8.6°/s 명령 상한과 가짜 모터의 0.1° 양자화
         self.assert_torque_on()
+
+    def test_park_during_the_process_uses_the_shared_speed(self):
+        """흐름은 park()를 30곳 넘게 부른다. 점검용 느린 속도로 가면 한 번에 10초 넘게 걸린다."""
+        with self.pair.motion():
+            distance = np.abs(self.arm.park_q - self.arm.joints()[:-1]).max()
+            before = self.pair.clock.ticks
+            self.arm.park()
+            self.assertEqual(self.pair.clock.ticks - before, round(1.5 * distance / JOINT_SPEED * 60))
+
+    def test_encoder_jitter_is_not_a_changed_start_pose(self):
+        shown = {name: robot.raw.copy() for name, robot in self.robots.items()}
+        self.robot.raw["elbow_flex"] += 2
+        with self.pair.motion(shown):
+            self.assertEqual(self.robot.goals, self.robot.raw)
+
+    def test_pose_changed_after_confirmation_does_not_start(self):
+        shown = {name: robot.raw.copy() for name, robot in self.robots.items()}
+        self.robot.raw["elbow_flex"] += 40
+        with self.assertRaisesRegex(RuntimeError, "자세가 확인 전에 바뀌었습니다"):
+            with self.pair.motion(shown):
+                pass
+        for robot in self.robots.values():
+            self.assertEqual(robot.writes, [])
+            self.assertFalse(robot.torque_enabled)
 
     def test_blocked_joint_stops_both_after_tracking_time(self):
         self.robot.blocked.add("shoulder_pan")
@@ -157,7 +186,7 @@ class RealArmsTest(unittest.TestCase):
         self.assertGreaterEqual(elapsed, 0.1)
         self.assertLess(elapsed, 0.15)
         for robot in self.robots.values():
-            self.assertEqual(robot.writes[-1][1], robot.raw)
+            self.assertEqual(robot.goals, robot.raw)
         before = [len(robot.writes) for robot in self.robots.values()]
         with self.assertRaises(ArmsStopped):
             self.arm.hold(self.arm.joints()[:-1])
@@ -198,16 +227,45 @@ class RealArmsTest(unittest.TestCase):
             self.assertTrue(self.arm.gripper_reading().moving)
         self.assert_torque_on()
 
+    def test_stop_keeps_squeezing_the_held_box(self):
+        with self.assertRaisesRegex(ArmsStopped, "추종 오차"):
+            with self.pair.motion():
+                self.robot.blocked.add("gripper")
+                self.arm.gripper(np.deg2rad(0))
+                squeeze = self.robot.goals["gripper"]
+                self.assertLess(squeeze, self.robot.raw["gripper"])
+                self.robot.blocked.add("shoulder_pan")
+                self.arm.move(self.arm.joints()[:-1] + np.deg2rad([5, 0, 0, 0, 0]))
+                self.arm.wait(1)
+        self.assertEqual(self.robot.goals["gripper"], squeeze)
+        self.assertEqual(self.robot.goals["shoulder_pan"], self.robot.raw["shoulder_pan"])
+
+    def test_short_load_spike_does_not_stop(self):
+        with self.pair.motion():
+            self.robot.load["shoulder_lift"] = 900
+            self.arm.wait(0.05)
+            self.robot.load["shoulder_lift"] = 0
+            self.arm.wait(0.5)
+
+    def test_temperature_is_read_once_a_second(self):
+        with self.pair.motion():
+            self.robot.registers.clear()
+            self.arm.wait(2)
+        self.assertEqual(self.robot.registers.count("Present_Load"), 120)
+        self.assertEqual(self.robot.registers.count("Present_Temperature"), 2)
+
     def test_overheat_and_excess_load_stop_even_on_gripper(self):
         for field, value, message in (("temperature", 55, "온도"), ("load", -401, "부하")):
             with self.subTest(field=field):
                 _, pair, robots = fake_setup()
                 with self.assertRaisesRegex(ArmsStopped, f"arm2 gripper {message}"):
                     with pair.motion():
+                        robots["arm2"].blocked.add("gripper")
+                        pair.arms["arm2"].gripper(0)
                         getattr(robots["arm2"], field)["gripper"] = value
-                        pair.tick()
+                        pair.arms["arm2"].wait(1.5)
                 for robot in robots.values():
-                    self.assertEqual(robot.writes[-1][1], robot.raw)
+                    self.assertEqual(robot.goals, robot.raw)  # 원인이 그리퍼면 쥔 힘도 푼다
                     self.assertEqual(robot.disable_count, 0)
 
     def test_read_failure_inhibits_new_goals_and_then_stops_both(self):
@@ -261,13 +319,13 @@ class RealArmsTest(unittest.TestCase):
         with patch.dict(sys.modules, {"lerobot.robots.so_follower": module}):
             with open_drive({"port": "/dev/serial/by-id/fake", "robot_id": "arm1"}) as drive:
                 drive.read_position()
-                drive.read_state()
+                drive.read_load(), drive.read_temperature(), drive.read_moving()
         self.assertTrue(self.robot.torque_enabled)
         self.assertEqual(self.robot.disable_count, 0)
         self.assertEqual(self.robot.writes, [])
 
     def test_cli_jog_limit_is_checked_before_opening_ports(self):
-        with patch("real.arms.load_config") as load, self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
+        with patch("real.arms.load_settings") as load, self.assertRaises(SystemExit), redirect_stderr(io.StringIO()):
             main(["--config", "arms.yaml", "jog", "arm1", "shoulder_pan", "5.1"])
         load.assert_not_called()
 
@@ -285,6 +343,29 @@ class RealArmsTest(unittest.TestCase):
             run_motion(args, self.pair)
         self.assertAlmostEqual(np.rad2deg(self.arm.joints()[0]), 3)
         self.assert_torque_on()
+
+    def test_example_config_builds_arms_where_the_workcell_puts_them(self):
+        example = Path(__file__).resolve().parents[1] / "real" / "arms.example.yaml"
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            ports = {}
+            for name in ("arm1", "arm2"):
+                (root / f"tty-{name}").touch()
+                ports[name] = root / f"usb-{name}"
+                ports[name].symlink_to(root / f"tty-{name}")
+                (root / f"{name}.joint-map.json").write_text(json.dumps(
+                    {"robot_id": name, "model_deg": [[-120] * 6, [120] * 6], "follower": [[-120] * 5 + [0], [120] * 5 + [100]]}))
+            text = example.read_text(encoding="utf-8")
+            for name in ("arm1", "arm2"):
+                text = text.replace("port: null", f"port: {ports[name]}", 1)
+            text = text.replace("urdf: null", f"urdf: {Path(__file__).parent / 'fixtures' / 'so101_new_calib.urdf'}")
+            (root / "arms.yaml").write_text(text, encoding="utf-8")
+            with patch("real.arms.BY_ID", root):
+                settings, workcell = load_settings(root / "arms.yaml")
+            pair = build_pair(settings, {name: ServoBus(robot) for name, robot in self.robots.items()}, root, workcell)
+        for name, arm in pair.arms.items():
+            np.testing.assert_allclose(arm.kin.axis[:2], workcell[name]["axis_xy"])
+            self.assertAlmostEqual(np.rad2deg(arm.park_q[0]), workcell[name]["park_pan"])
 
     def test_map_records_joint_map_without_writing_to_motors(self):
         cfg = {"robot_id": "arm1", "mapping": "arm1.json",

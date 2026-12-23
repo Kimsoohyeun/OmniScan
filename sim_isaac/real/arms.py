@@ -13,8 +13,9 @@ import numpy as np
 import yaml
 
 from arm_motion import ArmMotion, JOINT_SPEED
+from config import load_config
 from real.clock import TickClock
-from so101 import GRIPPER, JOINTS, So101
+from so101 import GRIPPER, JOINTS, So101, finger_spec
 from so101_io import FIELDS, JointMap, SO101Control, positions, vector
 
 ARM_NAMES = ("arm1", "arm2")
@@ -22,6 +23,8 @@ MOTORS = (*JOINTS, GRIPPER)
 BY_ID = Path("/dev/serial/by-id")
 JOG_LIMIT_DEG = 5
 PARK_SPEED_LIMIT = 0.2  # rad/s, 처음 움직일 때 쓰는 소프트웨어 상한
+START_SLACK_TICKS = 11  # 약 1°. 가만히 있어도 엔코더 값은 한두 눈금씩 바뀐다
+TEMPERATURE_EVERY = 60  # 틱. 온도는 천천히 변하므로 1초에 한 번만 읽어 통신을 줄인다
 
 
 class ArmsStopped(RuntimeError):
@@ -35,12 +38,31 @@ def positive(value, name, ceiling=math.inf):
     return float(value)
 
 
+def moved(before, after):
+    """사람이나 중력이 팔을 움직였는지. 엔코더 떨림은 무시한다."""
+    return any(abs(after[name] - before[name]) > START_SLACK_TICKS for name in MOTORS)
+
+
+class Overrun:
+    """한도를 넘은 상태가 seconds초 동안 이어진 축을 찾는다."""
+
+    def __init__(self, axes, seconds):
+        self.since, self.seconds = np.full(axes, np.nan), seconds
+
+    def first(self, over, now):
+        self.since[~over] = np.nan
+        self.since[over & np.isnan(self.since)] = now
+        expired = np.flatnonzero(now - self.since >= self.seconds)
+        return int(expired[0]) if expired.size else None
+
+
 @dataclass(frozen=True)
 class Limits:
     max_step: np.ndarray            # 팔은 LeRobot 도, 그리퍼는 0~100 위치 단위
     tracking_rad: np.ndarray        # 그리퍼를 제외한 다섯 축
     tracking_s: float
-    load: np.ndarray                # 각 서보의 Present_Load 절댓값
+    load: np.ndarray                # 각 서보의 Present_Load 절댓값 (모터에 거는 출력, 1000이 최대)
+    load_s: float                   # 출발할 때 잠깐 튀는 부하에는 멈추지 않는다
     temperature_c: float
     read_failures: int
     gripper_torque_limit: int       # 서보 Torque_Limit 레지스터 단위
@@ -60,8 +82,10 @@ class Limits:
             raise ValueError("read_failures에 양의 정수를 입력하세요.")
         if type(torque) is not int or not 1 <= torque <= 1000:
             raise ValueError("gripper_torque_limit에 1~1000 사이 정수를 입력하세요.")
+        if load[-1] <= torque:
+            raise ValueError("그리퍼의 load는 gripper_torque_limit보다 커야 합니다. 작으면 상자를 쥘 때마다 멈춥니다.")
         return cls(step, np.deg2rad(tracking), positive(cfg["tracking_s"], "tracking_s"),
-                   load, positive(cfg["temperature_c"], "temperature_c", 60),
+                   load, positive(cfg["load_s"], "load_s"), positive(cfg["temperature_c"], "temperature_c", 60),
                    failures, torque, positive(cfg["park_rad_s"], "park_rad_s", PARK_SPEED_LIMIT))
 
 
@@ -98,13 +122,17 @@ class ServoBus:
         positions(observation)
         return observation
 
-    def read_state(self):
-        load = self._read_vector("Present_Load")
-        temperature = self._read_vector("Present_Temperature")
-        moving = self.bus.read("Moving", GRIPPER, normalize=False)
+    def read_load(self):
+        return self._read_vector("Present_Load")
+
+    def read_temperature(self):
+        return self._read_vector("Present_Temperature")
+
+    def read_moving(self):
+        moving = self.bus.read("Moving", GRIPPER, normalize=False, num_retry=2)
         if moving not in (0, 1):
             raise ValueError("그리퍼 움직임 읽기값이 유효하지 않습니다.")
-        return load, temperature, bool(moving)
+        return bool(moving)
 
     def _read_vector(self, register):
         values = self.bus.sync_read(register, normalize=False)
@@ -118,8 +146,9 @@ class ServoBus:
             raise RuntimeError("그리퍼 토크 제한을 확인하지 못했습니다.")
 
     def hold_position(self, raw):
-        self.bus.sync_write("Goal_Position", raw, normalize=False)
-        if self.bus.sync_read("Goal_Position", normalize=False) != raw:
+        """raw에 적힌 모터만 그 위치에 세운다."""
+        self.bus.sync_write("Goal_Position", raw, normalize=False, num_retry=2)
+        if self.bus.sync_read("Goal_Position", list(raw), normalize=False, num_retry=2) != raw:
             raise RuntimeError("현재 위치 유지 명령을 확인하지 못했습니다.")
 
 
@@ -130,10 +159,12 @@ class RealArm(ArmMotion):
         super().__init__(name, kin, park_pan, pair.tick)
         self.drive, self.limits, self.pair = drive, limits, pair
         self.control = SO101Control(drive.follower, joint_map, limits.max_step)
-        self._actual = self._sent = self._gripper = None
+        self._actual = self._sent = self._load = self._temperature = None
         self._pending = False
-        self._misses = 0
-        self._tracking_since = np.full(self.n, np.nan)
+        self._misses = self._samples = 0
+        self._tracking = Overrun(self.n, limits.tracking_s)
+        self._overload = Overrun(len(MOTORS), limits.load_s)
+        self.release_grip = False  # 그리퍼가 원인인 정지에서는 쥔 힘을 푼다
 
     def _send(self):
         self.pair.require_running()
@@ -145,36 +176,38 @@ class RealArm(ArmMotion):
         return self._actual.copy()
 
     def gripper_reading(self) -> GripperReading:
-        if self._gripper is None:
+        """각도와 부하는 마지막 틱의 값이고 움직임 여부는 지금 읽는다."""
+        if self._load is None:
             raise RuntimeError(f"{self.name}의 그리퍼를 아직 읽지 않았습니다.")
-        return self._gripper
+        return GripperReading(float(self._actual[-1]), float(self._load[-1]), self.drive.read_moving())
 
-    def park(self):
+    def park_slowly(self):
+        """점검할 때와 켠 직후에 쓴다. 공정 중의 park()는 평소 속도로 간다."""
         self.move(self.park_q, speed=self.limits.park_rad_s / JOINT_SPEED)
 
     def _sample(self, raw_positions):
         raw = self.drive.read_raw()
         raw_positions[self.name] = raw
         self._actual = self.control.joint_map.decode(self.drive.observation(raw))
-        load, temperature, moving = self.drive.read_state()
-        self._gripper = GripperReading(float(self._actual[-1]), float(load[-1]), moving)
-        return load, temperature
+        self._load = self.drive.read_load()
+        if self._samples % TEMPERATURE_EVERY == 0:
+            self._temperature = self.drive.read_temperature()
+        self._samples += 1
 
-    def _check_health(self, load, temperature):
-        for i, motor in enumerate(MOTORS):
-            if abs(load[i]) > self.limits.load[i]:
-                raise RuntimeError(f"{self.name} {motor} 부하 초과 ({load[i]:g})")
-            if temperature[i] >= self.limits.temperature_c:
-                raise RuntimeError(f"{self.name} {motor} 온도 한도 도달 ({temperature[i]:g} °C)")
+    def _check_temperature(self):
+        hot = np.flatnonzero(self._temperature >= self.limits.temperature_c)
+        if hot.size:
+            self.release_grip = MOTORS[hot[0]] == GRIPPER
+            raise RuntimeError(f"{self.name} {MOTORS[hot[0]]} 온도 한도 도달 ({self._temperature[hot[0]]:g} °C)")
 
-    def _check_tracking(self, now):
+    def _check_motion(self, now):
+        i = self._overload.first(np.abs(self._load) > self.limits.load, now)
+        if i is not None:
+            self.release_grip = MOTORS[i] == GRIPPER
+            raise RuntimeError(f"{self.name} {MOTORS[i]} 부하 초과 지속 ({self._load[i]:g})")
         error = np.abs(self._actual[:-1] - self._sent[:-1])
-        over = error > self.limits.tracking_rad
-        self._tracking_since[~over] = np.nan
-        self._tracking_since[over & np.isnan(self._tracking_since)] = now
-        expired = np.flatnonzero(now - self._tracking_since >= self.limits.tracking_s)
-        if expired.size:
-            i = expired[0]
+        i = self._tracking.first(error > self.limits.tracking_rad, now)
+        if i is not None:
             raise RuntimeError(f"{self.name} {JOINTS[i]} 추종 오차 지속 ({math.degrees(error[i]):.2f}°)")
 
     def _flush(self):
@@ -207,8 +240,9 @@ class RealArms:
         # 쓰기 전에 두 팔의 모드와 상태를 확인하고 사용자에게 보여 준 자세와 대조한다.
         raw_positions = {}
         for arm in self.arms.values():
-            arm._check_health(*arm._sample(raw_positions))
-            if expected is not None and raw_positions[arm.name] != expected[arm.name]:
+            arm._sample(raw_positions)
+            arm._check_temperature()
+            if expected is not None and moved(expected[arm.name], raw_positions[arm.name]):
                 raise RuntimeError(
                     f"{arm.name} 자세가 확인 전에 바뀌었습니다. 현재 자세로 다시 시작하세요.")
         try:
@@ -217,8 +251,8 @@ class RealArms:
             # 제한을 쓰는 동안 움직였는지 두 팔을 다시 읽어 확인한다.
             for arm in self.arms.values():
                 before = raw_positions[arm.name]
-                arm._check_health(*arm._sample(raw_positions))
-                if raw_positions[arm.name] != before:
+                arm._sample(raw_positions)
+                if moved(before, raw_positions[arm.name]):
                     raise RuntimeError(
                         f"{arm.name} 시작 자세가 바뀌었습니다. 움직임을 멈춘 뒤 다시 시작하세요.")
                 arm.target[:] = arm.joints()
@@ -261,7 +295,7 @@ class RealArms:
                 ready = True
                 for arm in self.arms.values():
                     try:
-                        load, temperature = arm._sample(raw_positions)
+                        arm._sample(raw_positions)
                     except (OSError, RuntimeError, ValueError, KeyError) as exc:
                         arm._misses += 1
                         if arm._misses >= arm.limits.read_failures:
@@ -269,8 +303,8 @@ class RealArms:
                         ready = False
                         continue
                     arm._misses = 0
-                    arm._check_health(load, temperature)
-                    arm._check_tracking(now)
+                    arm._check_temperature()
+                    arm._check_motion(now)
                 if ready:
                     for arm in self.arms.values():
                         arm._flush()
@@ -279,7 +313,9 @@ class RealArms:
                 self.stop(exc, raw_positions)
 
     def stop(self, reason, raw_positions=None):
-        """지금 위치를 유지하도록 두 팔에 각각 시도하고 항상 예외를 낸다."""
+        """지금 위치를 유지하도록 두 팔에 각각 시도하고 항상 예외를 낸다.
+
+        그리퍼는 마지막 목표를 그대로 둔다. 지금 벌어진 폭을 목표로 바꾸면 쥐는 힘이 사라져 들고 있던 상자가 떨어진다."""
         if self._fault is not None:
             raise ArmsStopped(self._fault)
         reason = "Ctrl-C 입력" if isinstance(reason, KeyboardInterrupt) else str(reason)
@@ -291,7 +327,7 @@ class RealArms:
                     raw = raw_positions.get(arm.name)
                     if raw is None:
                         raw = arm.drive.read_raw()
-                    arm.drive.hold_position(raw)
+                    arm.drive.hold_position({m: raw[m] for m in (MOTORS if arm.release_grip else JOINTS)})
                 except (Exception, KeyboardInterrupt) as exc:
                     self._fault += f" / {arm.name} 위치 유지 확인 실패 ({exc})"
         raise ArmsStopped(self._fault)
@@ -305,7 +341,7 @@ class RealArms:
                 return
 
 
-def load_config(path: Path):
+def load_settings(path: Path):
     config = yaml.safe_load(path.read_text(encoding="utf-8"))
     settings = config["arms"]
     if set(settings) != set(ARM_NAMES):
@@ -323,7 +359,7 @@ def load_config(path: Path):
         if actual in paths:
             raise ValueError("두 팔에 같은 포트가 지정되어 있습니다.")
         paths.add(actual)
-    return settings
+    return settings, load_config(config["workcell"])
 
 
 @contextmanager
@@ -364,7 +400,7 @@ def read_report(settings, drives, directory):
     for name, drive in drives.items():
         cfg = settings[name]
         _, observation = drive.read_position()
-        load, temperature, moving = drive.read_state()
+        load, temperature, moving = drive.read_load(), drive.read_temperature(), drive.read_moving()
         info = {"robot_id": cfg["robot_id"], "port": cfg["port"],
                 "follower_positions": observation, "load_raw": dict(zip(MOTORS, load.tolist())),
                 "temperature_c": dict(zip(MOTORS, temperature.tolist())), "gripper_moving": moving}
@@ -410,17 +446,15 @@ def confirm():
         raise RuntimeError("사용자 확인이 없어 취소했습니다.")
 
 
-def build_pair(settings, drives, directory, clock=None):
+def build_pair(settings, drives, directory, workcell, clock=None):
+    """팔의 자리·방향·대기 자세는 흐름 코드와 같은 작업 셀 설정에서 읽는다 (arms.ArmDriver와 같은 식)."""
     pair = RealArms(clock)
+    trim, _ = finger_spec(workcell)
     for name in ARM_NAMES:
-        cfg = settings[name]
-        geometry = np.asarray([*cfg["axis_xy_mm"], cfg["facing_deg"], cfg["base_z_mm"], cfg["park_pan_deg"]],
-                              dtype=float)
-        if geometry.shape != (5,) or not np.isfinite(geometry).all():
-            raise ValueError(f"{name} 위치·방향·대기 자세에 실측 값이 필요합니다.")
-        kin = So101(cfg["axis_xy_mm"], cfg["facing_deg"], cfg["base_z_mm"],
-                   urdf=directory / cfg["urdf"] if cfg.get("urdf") else None)
-        pair.add(name, kin, float(cfg["park_pan_deg"]), drives[name],
+        cfg, place = settings[name], workcell[name]
+        kin = So101(place["axis_xy"], place["facing"], workcell["plane_height"] + workcell["arm_riser"],
+                    urdf=directory / cfg["urdf"] if cfg.get("urdf") else None, finger_trim=trim)
+        pair.add(name, kin, place["park_pan"], drives[name],
                  load_mapping(mapping_path(cfg, directory)), Limits.from_config(cfg["limits"]))
     return pair
 
@@ -449,7 +483,7 @@ def run_motion(args, pair):
         for name, goal in goals.items():
             arm = pair.arms[name]
             if args.command == "park":
-                arm.park()
+                arm.park_slowly()
             elif args.joint == GRIPPER:
                 seconds = max(0.2, 1.5 * abs(goal[-1] - start[name][-1]) / arm.limits.park_rad_s)
                 arm.gripper(goal[-1], seconds)
@@ -481,7 +515,7 @@ def main(argv=None):
         if args.command == "jog":
             if not 0 < abs(args.degrees) <= JOG_LIMIT_DEG:
                 raise ValueError(f"jog 이동량은 0°보다 크고 {JOG_LIMIT_DEG}° 이하여야 합니다. 방향은 부호로 정하세요.")
-        settings = load_config(args.config)
+        settings, workcell = load_settings(args.config)
         directory = args.config.resolve().parent
         with ExitStack() as stack:
             names = (args.arm,) if args.command in ("map", "relax") else ARM_NAMES
@@ -497,7 +531,7 @@ def main(argv=None):
                 drives[args.arm].bus.disable_torque()
                 print(f"{args.arm} 토크를 껐습니다.")
             else:
-                run_motion(args, build_pair(settings, drives, directory))
+                run_motion(args, build_pair(settings, drives, directory, workcell))
     except KeyboardInterrupt:
         parser.exit(130, "Ctrl-C 입력으로 종료했습니다.\n")
     except (EOFError, ImportError, KeyError, OSError, RuntimeError, TypeError, ValueError, yaml.YAMLError) as exc:
