@@ -80,7 +80,13 @@ def verify_assembly():
                                        not stand.is_inside((x, y, specs.ARM_Z + 0.01)))})
     height("뒤집기 받침 끝", conveyor.flip(0).shape.bounding_box().max.Z, specs.FLIP_FAR_Z)
     acrylic = box(70, 70, 3, z=specs.ACRYLIC_Z-3)
-    clearance("아크릴 판과 검사 카메라 하우징", acrylic, cameras.inspection(0).shape)
+    inspect_housing = cameras.inspection(0).shape
+    clearance("아크릴 판과 검사 카메라 하우징", acrylic, inspect_housing)
+    inspect_board = box(*specs.OV5640, z=specs.LENS_Z - specs.OV5640[2])
+    clearance("검사 카메라 OV5640과 하우징", inspect_board, inspect_housing)
+    for x in (-36, 36):
+        usb_pass = box(9.2, 17.8, 14.8, x=x, z=15.1)
+        clearance(f"검사 카메라 좌우 USB 관통 홈 (x={x:+d})", usb_pass, inspect_housing)
     def minimum(name, actual, expected):
         results.append({"check": name, "actual_mm": actual, "minimum_mm": expected,
                         "passed": actual >= expected - 0.0001})
