@@ -402,10 +402,11 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.done: set[str] = set()  # 판정이 끝나 벨트 끝으로 나갈 박스
         self.buffered: list[tuple[str, str]] = []  # 다시 올리려고 신상품 트레이에 잠시 둔 박스 (이름, 까닭)
         self.finished: set[str] = set()  # 벨트를 떠났거나 격리된 박스
+        self.tray_box: dict[str, str] = {}  # 격리 트레이 -> 거기 격리해 둔 박스
         self.pick_fails: dict[str, tuple[int, np.ndarray]] = {}  # 박스 -> (이 자리에서 집기 실패한 횟수, 그때 위치)
         self.step = 0
         self.stats |= {"line_picks": 0, "belt_moves": 0, "scanned": 0, "rolls": 0, "roll_fails": 0, "wrist_shots": 0, "misplaced": 0, "straightened": 0,
-                       "end_reads": 0, "unrollable": 0, "replaced": 0, "handed_off": 0}
+                       "end_reads": 0, "unrollable": 0, "replaced": 0, "handed_off": 0, "tray_emptied": 0, "tray_emptied_boxes": []}
         self._inspect_dirty = False
         self._inspect_blocked = False
         if "inspect" in cfg["cameras"]:
@@ -1463,7 +1464,8 @@ class LineFlow(Stage1Planning, flow.Flow):
         r1 = self.ref_flats.get((product_id, view, shape, True), [])
         return r0 + r1 if (r0 and r1) else []
 
-    def check_flats_damage(self, name: str, product_id: int, flats: list, save_imgs: bool = True) -> tuple[float, list[str], str | None, bool]:
+    def check_flats_damage(self, name: str, product_id: int, flats: list, save_imgs: bool = True, *,
+                           unreadable: bool = False) -> tuple[float, list[str], str | None, bool]:
         """본 면(flats)을 상품 product_id의 같은 크기·방향·바코드 유무 등록 사진과 비교해
         (대표 면의 바뀐 자리 비율, 면별 기록, 대표 면, 파손 여부)를 돌려준다.
         흑백 면(0.5%)과 컬러 면(1%)이 섞일 수 있으므로 면마다 자기 기준으로 파손 여부를 정하고,
@@ -1472,11 +1474,14 @@ class LineFlow(Stage1Planning, flow.Flow):
         scored: list[tuple[str, float, np.ndarray]] = []
         barcode_faces = {f for f, _, _, hb in flats if hb}
         for face, view, flat, _ in flats:
-            want_bar = (face in barcode_faces) if barcode_faces else None
+            # 끝까지 못 읽었으면 바코드가 있는 등록 사진에서 라벨 자리를 찾아 제외한다.
+            want_bar = True if unreadable else ((face in barcode_faces) if barcode_faces else None)
             refs = self._refs_for(product_id, view, flat.shape[:2], want_bar)
             if not refs:
                 continue
-            score, dmask = damage_score(flat, refs, EDGE_PX_SIDE if view == "side" else EDGE_PX)
+            score, dmask = damage_score(flat, refs, EDGE_PX_SIDE if view == "side" else EDGE_PX, unreadable=unreadable)
+            if dmask is None:
+                continue
             limit = area_limit(flat)
             faces_checked.append(f"{face}/{view} {score:.1%}")
             if save_imgs and score > limit / 4:
@@ -1557,6 +1562,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                 for victim in self._inspect_removal_candidates():
                     # 이미 판정이 끝난 상자라 결과(outcome)와 더미에서 치운 수(human_removed)는 바꾸지 않는다
                     self.cell.put_away(victim.id)
+                    self.tray_box = {tray: name for tray, name in self.tray_box.items() if name != victim.id}
                     self.cell.wait(0.3)  # 기대어 있던 박스가 가라앉게
                     self.stats["inspect_cleared_boxes"] = [*self.stats.get("inspect_cleared_boxes", []), victim.id]
                     log("사람 개입", f"사람이 검사 카메라 앞의 격리 상자 {victim.id}을 치움", box=victim.id, reason="inspect_blocked")
@@ -1981,6 +1987,18 @@ class LineFlow(Stage1Planning, flow.Flow):
             box=name, seconds=job.seconds, waited=job.waited / 60, ious=ious, ious_depth=depth_ious, codes=[v["code"] for v in views],
             picks=self.stats["picks"] - job.picks0, scanned=self.stats["scanned"] - job.scanned0)
         self.stats["table_wait_s"] += job.waited / 60
+        product = verdict.get("product")
+        if verdict["result"] == "barcode_damage" and not inspect_blocked and not read and product is not None:
+            dmg, checked, dface, damaged = self.check_flats_damage(name, product, job.flats, unreadable=True)
+            if checked:
+                self.stats["damage_checked"] += 1
+                self.stats["damage_faces"] += len(checked)
+                log("판정", f"{name}: 턴테이블에서 바코드를 못 읽음. 라벨 밖 파손 검사 "
+                            f"({', '.join(checked)}) → {'item_damage' if damaged else 'barcode_damage'}",
+                    box=name, damage=dmg, damage_face=dface, faces_checked=checked)
+            if damaged:
+                verdict = verdict | {"result": "item_damage"}
+                reason = f"바코드 미판독, 라벨 밖 파손 확인({dface} {dmg:.1%}). "
         label = {"box": name, "result": verdict["result"], "product": verdict.get("product"), "code": verdict.get("code"),
                  "views": [{k: v for k, v in view.items() if k not in ("rgb", "mask")} for view in views],
                  "labeler": "턴테이블 고정 RGB 카메라, 같은 각도의 빈 턴테이블과의 색 차이 (Grounding DINO, SAM 2 아님)"}
@@ -2030,14 +2048,14 @@ class LineFlow(Stage1Planning, flow.Flow):
             dmg, checked, dface, damaged = self.check_flats_damage(name, self.db[known[0]], job.flats)
             if damaged:
                 log("판정", f"{name}: 턴테이블에서 바코드 {known[0]}를 읽었으나 앞서 본 면에서 파손 확인 "
-                           f"({dface} {dmg:.1%}, {', '.join(checked)}) → item_damage", box=name, code=known[0], damage=dmg, damage_face=dface)
+                           f"({dface} {dmg:.1%}, {', '.join(checked)}) → item_damage", box=name, code=known[0], damage=dmg, damage_face=dface, faces_checked=checked)
                 self.isolate(name, "item_damage")
                 self.outcome(name, "item_damage", f"{reason}턴테이블 바코드 정정 후 파손 확인({dface} {dmg:.1%}), item_damage 트레이로 격리")
                 return
             # 집게나 끝면 때문에 못 읽었던 바코드를 턴테이블에서 읽었고 외관과도 맞는다: 그 바코드를 붙여 둔 채 다시 줄에 넣는다
             self.tracked[name] = known[0]
             log("판정", f"{name}: 턴테이블에서 바코드 {known[0]}를 읽음. 외관과 같은 상품 {self.db[known[0]]}이라 "
-                       f"{verdict['result']} → 정정. 바코드를 붙여 두고 벨트에 다시 올린다", box=name, code=known[0])
+                       f"{verdict['result']} → 정정. 바코드를 붙여 두고 벨트에 다시 올린다", box=name, code=known[0], faces_checked=checked)
             self.outcome(name, "corrected", f"{reason}{verdict['result']}에서 턴테이블 바코드로 정정")
             self.reinduct(name, "바코드를 정정한 박스")
             return
@@ -2057,6 +2075,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         slot = None if self.pile_left() else self.free_slot(self.belt_boxes(), name, max_x=REINDUCT_MAX_X, off_belt=self.cell.box(name))
         if slot is None and not self.buffered:
             tray = next(t for t in self.cfg["isolation"]["trays"] if t["name"] == flow.TRAYS["new_product"])
+            self._empty_tray(tray["name"])
             with self.aside("arm2"):
                 self.move_box("arm1", name, tray["xy"])
             self.buffered.append((name, why))
@@ -2111,8 +2130,21 @@ class LineFlow(Stage1Planning, flow.Flow):
         log("재투입", f"Arm 1이 {name}({why})을 벨트 x {slot:.0f}에 다시 올림: 목표에서 {off:.1f}mm. "
                     f"줄을 따라 스캔 지점으로 다시 간다", box=name, slot=slot)
 
+    def _empty_tray(self, tray: str) -> None:
+        """트레이에 먼저 격리한 박스가 있으면 사람이 비운 것으로 처리한다. 공정 뒤의 일이라 사람 개입 집계에 넣지 않는다.
+        다시 올리려고 잠시 둔 박스(buffered)는 tray_box에 적지 않으므로 치우지 않는다."""
+        name = self.tray_box.pop(tray, None)
+        if name is None:
+            return
+        self.cell.put_away(name)
+        self.cell.wait(0.3)
+        self.stats["tray_emptied"] += 1
+        self.stats["tray_emptied_boxes"].append(name)
+        log("격리", f"사람이 {tray} 트레이의 {name}을 비움", box=name, tray=tray, reason="tray_empty")
+
     def isolate(self, name: str, kind: str) -> None:
         tray = next(t for t in self.cfg["isolation"]["trays"] if t["name"] == flow.TRAYS[kind])
+        self._empty_tray(tray["name"])
         arm_name = TRAY_ARM[tray["name"]]
         arm = self.cell.arms[arm_name]
         with self.aside("arm2" if arm_name == "arm1" else "arm1"):
@@ -2124,7 +2156,9 @@ class LineFlow(Stage1Planning, flow.Flow):
             if arm_name == "arm2":
                 self._inspect_dirty = True
             self.place(arm, name, box_in_grip, tray["xy"], 0.0, self.z0)
-        self.finished.add(name)
+        if name not in self.finished:  # 놓다가 떨어뜨린 박스는 이미 치워졌다
+            self.finished.add(name)
+            self.tray_box[tray["name"]] = name
         log("격리", f"{'Arm 1' if arm_name == 'arm1' else 'Arm 2'}가 {name}을 {tray['name']} 트레이로 옮김", box=name, tray=tray["name"])
 
     def stage3(self, name: str, verdict: dict, slot_feature: np.ndarray, flats: list | None = None) -> None:
@@ -3059,6 +3093,7 @@ class LineFlow(Stage1Planning, flow.Flow):
 
     def _place_held_to_tray(self, name: str, box_in_grip: np.ndarray, kind: str, verdict: dict) -> None:
         tray = next(t for t in self.cfg["isolation"]["trays"] if t["name"] == flow.TRAYS[kind])
+        self._empty_tray(tray["name"])
         arm = self.cell.arms["arm2"]
         with self.aside("arm1"):
             self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
@@ -3067,7 +3102,9 @@ class LineFlow(Stage1Planning, flow.Flow):
                 return
             self._inspect_dirty = True
             self.place(arm, name, box_in_grip, tray["xy"], 0.0, self.z0)
-        self.finished.add(name)
+        if name not in self.finished:  # 놓다가 떨어뜨린 박스는 이미 치워졌다
+            self.finished.add(name)
+            self.tray_box[tray["name"]] = name
         self.stats["one_grip_to_tray"] += 1
         log("격리", f"Arm 2가 한 번 집기로 {name}을 {tray['name']} 트레이로 바로 옮김", box=name, tray=tray["name"])
         self.outcome(name, verdict["result"], f"다시 올린 뒤에도 예외. {tray['name']} 트레이로 바로 격리")

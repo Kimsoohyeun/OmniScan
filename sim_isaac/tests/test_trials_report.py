@@ -22,18 +22,40 @@ class ReportTest(unittest.TestCase):
             self.assertEqual(trials.expected(box | {"damage": "torn"}, {1}), "사람 호출")
             self.assertEqual(trials.expected(box, set()), "사람 호출")
 
-    def report(self, stats, outcomes, events):
+    def test_last_outcome_expects_item_damage_for_known_products_without_readable_barcode(self):
+        box = dict(type="standard", product=0, barcode="none", damage_face="top")
+        self.assertEqual(trials.expected(box, {0}), "barcode_damage")
+        for damage in ("wet", "torn", "crushed"):
+            with self.subTest(damage=damage):
+                self.assertEqual(trials.expected(box | {"damage": damage}, {0}), "item_damage")
+                self.assertEqual(trials.expected(box | {"damage": damage}, set()), "hold")
+        self.assertEqual(trials.expected(box | {"barcode": "top", "damage": "wet"}, {0}), "item_damage")
+
+    def report(self, stats, outcomes, events, *, pile=None):
         with tempfile.TemporaryDirectory() as tmp, patch.object(trials, "KPI_OUT", Path(tmp)), patch("builtins.print"):
             target = Path(tmp) / "mid_push"
             folder = target / "flow_10"
             folder.mkdir(parents=True)
-            cfg = {"base": "workcell_line.yaml", "pile": [dict(type="standard", product=0, barcode="top")] * 2}
+            if pile is None:
+                pile = [dict(type="standard", product=0, barcode="top")] * 2
+            cfg = {"base": "workcell_line.yaml", "pile": pile}
             (target / "workcell_trial_10.yaml").write_text(yaml.safe_dump(cfg), encoding="utf-8")
             data = {"stats": {"failed": 0, "dropped": 0} | stats, "outcomes": outcomes}
             (folder / "summary.json").write_text(json.dumps(data), encoding="utf-8")
             (folder / "log.jsonl").write_text("\n".join(map(json.dumps, [*events, {"kind": "끝", **data["stats"]}])), encoding="utf-8")
             trials.report([10], density="mid", condition="push", stage1_only=stats.get("stage1_only", False))
             return json.loads((target / "report.json").read_text(encoding="utf-8"))
+
+    def test_damage_report_uses_final_outcome_and_includes_unreadable_boxes(self):
+        wet = dict(type="standard", product=0, barcode="top", damage="wet", damage_face="top")
+        torn = wet | {"barcode": "none", "damage": "torn", "damage_face": "bottom"}
+        report = self.report({}, [dict(box="pile0", result="item_damage"), dict(box="pile1", result="barcode_damage")], [
+            dict(kind="판정", box="pile0", verdict={"result": "barcode_damage"}),
+            dict(kind="판정", box="pile0", faces_checked=["top/up 2.0%"]),
+            dict(kind="판정", box="pile1", verdict={"result": "barcode_damage"}),
+        ], pile=[wet, torn])
+        self.assertEqual(report["damage_seen"], {"barcode_face": [1, 1], "other_face": [0, 1], "seen_face": [1, 1]})
+        self.assertEqual(report["verdict_hits"], {"barcode_damage": [1, 1]})
 
     def test_missing_verdict_is_in_denominator(self):
         report = self.report({}, [dict(box="pile0", result="normal")], [
