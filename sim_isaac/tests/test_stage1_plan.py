@@ -138,7 +138,7 @@ class StallExitTest(unittest.TestCase):
         line.basic = line.stage1_only = line.sensor_plan = line.no_push = False
         line.human_remove = human
         line.perception = "gt"
-        line.cell = SimpleNamespace(ticks=0)
+        line.cell = SimpleNamespace(ticks=0, look=Mock())
         line.done, line.finished = {"done"}, set()
         line.table_job, line.buffered = None, []
         line.box_pick_fails, line._stage1_ticks = {}, 0
