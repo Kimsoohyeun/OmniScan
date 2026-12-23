@@ -55,13 +55,19 @@ def load_trial(config: Path, folder: Path, *, expected: dict | None, stage1_only
     if stats.get("baseline", False) != baseline or stats.get("stage1_only", False) != stage1_only:
         raise ValueError("실험 단계 불일치 (--stage1-only 여부 확인)")
     for key in ("failed", "dropped", "line_picks", "stage1_pick_successes", "stage1_pick_attempts",
-                "human_removed", "lined_up_boxes", "first_pass_reads", "final_reads", "baseline_reads"):
+                "human_removed", "lined_up_boxes", "first_pass_reads", "final_reads", "baseline_reads", "tray_emptied"):
         value = stats[key] if key in ("failed", "dropped") else stats.get(key, 0)
         if type(value) is not int or value < 0:
             raise ValueError(f"{key} 집계 오류")
-    for key in ("human_removed", "lined_up_boxes", "first_pass_reads", "final_reads", "baseline_reads"):
+    for key in ("human_removed", "lined_up_boxes", "first_pass_reads", "final_reads", "baseline_reads", "tray_emptied"):
         if stats.get(key, 0) > len(ids):
             raise ValueError(f"{key} 입력 수 초과")
+    if "tray_emptied_boxes" in stats:
+        emptied = stats["tray_emptied_boxes"]
+        if (not isinstance(emptied, list) or any(not isinstance(b, str) for b in emptied)
+                or not set(emptied) <= ids or len(emptied) != len(set(emptied))
+                or len(emptied) != stats.get("tray_emptied", 0)):
+            raise ValueError("격리 트레이에서 비운 ID와 집계 불일치")
     if "stage1_pick_attempts" in stats and not 0 <= stats.get("line_picks", 0) <= stats["stage1_pick_successes"] <= stats["stage1_pick_attempts"]:
         raise ValueError("들어 올림과 놓기 횟수 불일치")
     if expected is not None:
