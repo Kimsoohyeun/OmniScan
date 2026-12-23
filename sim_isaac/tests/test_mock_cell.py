@@ -15,6 +15,7 @@ from sim_isaac import flow_line
 from sim_isaac.mock_cell import Fault, MODE, MockCell, main
 from cell_logic import project
 from config import load_config
+from so101 import FIXED_FINGER_X, finger_tip_z, grip_offset, jaw_angle, rpy_matrix
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 
@@ -50,19 +51,79 @@ class TestMockCell(unittest.TestCase):
         cam, b = cell.camera_model("top"), cell.box("pile0")
         ids, labels = shot["seg"]
         box_id = next(i for i, label in labels.items() if "/Boxes/pile0/" in label)
-        yy, xx = np.nonzero(ids == box_id)
-        points = np.column_stack((b.footprint(), np.full(4, b.top)))
-        uv = project(cam["eye"], cam["look"], cam["up"], points, cam["hfov"], cam["res"])
-        self.assertLessEqual(np.abs(uv.min(0) - [xx.min(), yy.min()]).max(), 1)
-        self.assertLessEqual(np.abs(uv.max(0) - [xx.max(), yy.max()]).max(), 1)
+        seen = ids == box_id
+        yy, xx = np.nonzero(seen)
+
+        def pixels(points):
+            return project(cam["eye"], cam["look"], cam["up"], points, cam["hfov"], cam["res"])
+
+        # 옆면도 보이므로 바깥 테두리는 꼭짓점 여덟 개와 비교한다. 화소 i의 경계는 i±0.5다.
+        signs = np.array([[x, y, z] for x in (-1, 1) for y in (-1, 1) for z in (-1, 1)])
+        uv = pixels(b.center + (signs * np.asarray(b.size) / 2) @ b.rot.T)
+        self.assertLessEqual(np.abs(uv.min(0) - [xx.min() - 0.5, yy.min() - 0.5]).max(), 1)
+        self.assertLessEqual(np.abs(uv.max(0) - [xx.max() + 0.5, yy.max() + 0.5]).max(), 1)
+        # 윗면의 깊이는 카메라 면까지의 거리이고, 윗면 테두리도 꼭짓점과 맞는다.
+        top = seen & np.isclose(shot["depth"], (cam["eye"][2] - b.top) / 1000, atol=1e-6)
+        yy, xx = np.nonzero(top)
+        uv = pixels(np.column_stack((b.footprint(), np.full(4, b.top))))
+        self.assertLessEqual(np.abs(uv.min(0) - [xx.min() - 0.5, yy.min() - 0.5]).max(), 1)
+        self.assertLessEqual(np.abs(uv.max(0) - [xx.max() + 0.5, yy.max() + 0.5]).max(), 1)
         self.assertEqual(shot["rgb"].dtype, np.uint8)
         self.assertEqual(shot["depth"].dtype, np.float32)
-        np.testing.assert_allclose(shot["depth"][ids == box_id], (cam["eye"][2] - b.top) / 1000)
         blank = cell.shoot("top", depth=True, segment=True)
         self.assertFalse(blank["rgb"].any())
         self.assertTrue(np.isinf(blank["depth"]).all())
         self.assertFalse(blank["seg"][0].any())
         np.testing.assert_array_equal(shot["rgb"], cell.shoot("top")["rgb"])
+
+    def grasp(self, cell, *, shift=(0, 0, 0), yaw=0.0):
+        """pile0이 두 손가락 사이에 오게 두고(shift, yaw만큼 어긋나게) 그리퍼를 닫는다."""
+        arm = cell.arms["arm1"]
+        arm.move(arm.kin.solve_down(np.array([-60.0, 0.0, cell.z0 + 90]), 0.0, grip_offset(40, trim=cell.trim)))
+        arm.gripper(jaw_angle(55, cell.trim))
+        hand = arm.links["gripper_link"]
+        size = cell.box("pile0").size
+        center = [FIXED_FINGER_X + size[1] / 2, 0, finger_tip_z(cell.trim) + 18 - size[2] / 2]
+        turn = rpy_matrix(0, 0, np.pi / 2 + yaw)
+        cell.teleport_pose("pile0", hand[:3, :3] @ (np.add(center, shift)) + hand[:3, 3], hand[:3, :3] @ turn)
+        arm.gripper(-0.17)
+        return arm
+
+    def test_grasp_needs_real_contact(self):
+        for wrong in (dict(), dict(shift=(0, 0, -12)), dict(shift=(0, 32, 0)), dict(shift=(25, 0, 0)), dict(yaw=0.6)):
+            with self.subTest(**wrong):
+                self.assertEqual(bool(self.grasp(MockCell(easy_config()), **wrong).held), not wrong)
+
+    def test_release_onto_occupied_place_rests_on_top(self):
+        cell = MockCell(easy_config())
+        other = cell.box("pile2")
+        arm = self.grasp(cell)
+        b = cell.box("pile0")
+        arm.held.clear()
+        cell.teleport_pose("pile0", [*other.center[:2], other.center[2] + 5], b.rot)
+        cell.land("pile0")
+        self.assertAlmostEqual(cell.box("pile0").bottom, other.top + 1)
+
+    def test_pick_and_carry_faults(self):
+        for kind, held, dropped in (("놓침", [], False), ("다른 상자를 집음", ["pile1"], False),
+                                    ("함께 들림", ["pile0", "pile1"], False), ("운반 중 놓침", [], True)):
+            with self.subTest(kind):
+                cell = MockCell(easy_config(), [Fault(kind, "pile0", other="pile1")])
+                arm = self.grasp(cell)
+                if dropped:
+                    cell.put_away("pile1")
+                    self.assertEqual(list(arm.held), ["pile0"])
+                    arm.move(arm.kin.solve_down(np.array([-60.0, 0.0, cell.z0 + 140]), 0.0, grip_offset(40, trim=cell.trim)))
+                    self.assertAlmostEqual(cell.box("pile0").bottom, cell.z0 + 1)
+                self.assertEqual(sorted(arm.held), held)
+
+    def test_camera_model_hides_real_mount_error(self):
+        cfg = easy_config()
+        straight = MockCell(cfg)
+        cfg["test_top_mount"] = dict(eye=[8, 60, 600], target=[8, 60, 0])
+        moved = MockCell(cfg)
+        np.testing.assert_array_equal(moved.camera_model("top")["eye"], straight.camera_model("top")["eye"])
+        self.assertFalse(np.array_equal(moved.shoot("top")["rgb"], straight.shoot("top")["rgb"]))
 
     def test_three_boxes_run_through_line(self):
         # 실제 런타임은 ResNet을 쓰고, CI에서는 외관 벡터만 색 히스토그램으로 대체한다.

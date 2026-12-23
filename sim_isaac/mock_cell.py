@@ -26,7 +26,7 @@ from so101 import (FIXED_FINGER_X, PUSHER_X, So101, collision_boxes, finger_spec
 MODE = "모의 셀(물리 없음)"
 FAULTS = {
     "놓침": "pick", "함께 들림": "pick", "다른 상자를 집음": "pick",
-    "놓은 자리 어긋남": "place", "벨트가 덜 감": "belt", "굴림 실패": "roll", "빈 영상": "shoot",
+    "운반 중 놓침": "carry", "놓은 자리 어긋남": "place", "벨트가 덜 감": "belt", "굴림 실패": "roll", "빈 영상": "shoot",
 }
 
 
@@ -49,7 +49,9 @@ class Held:
     stop: float
     up_axis: int
     on_plate: bool
+    grasp_z: float  # 쥘 때 상자 중심 높이 (mm)
     attached: bool = False
+    carried: bool = False
 
 
 def _camera(eye, target, hfov, res, up=(0, 0, 1), near=10):
@@ -79,7 +81,6 @@ class MockArm(ArmMotion):
         self.links = kin.links(self.actual[:-1])
         self.held: dict[str, Held] = {}
         self._pick_checked = False
-        self._pushing = False
         self._blade = []
         if blade := cfg.get("pusher"):
             width, thick, height = blade
@@ -100,12 +101,12 @@ class MockArm(ArmMotion):
             self.cell.grasp(self, hand, jaw)
         if moving and self.held:
             self.cell.carry(self, hand)
-        elif moving and self._pushing:
+        elif moving:
             self.cell.push(self, prev, hand)
-        for name, held in list(self.held.items()):
-            if not held.attached and jaw > held.stop + math.radians(0.7):
-                del self.held[name]
-                self.cell.land(name, previous_up=held.up_axis if held.on_plate else None)
+        loose = [n for n, h in self.held.items() if not h.attached and jaw > h.stop + math.radians(0.7)]
+        # 함께 든 상자는 아래 것부터 내려야 위 상자가 그 위에 남는다.
+        for held, name in [(self.held.pop(n), n) for n in sorted(loose, key=lambda n: self.cell._boxes[n].bottom)]:
+            self.cell.land(name, previous_up=held.up_axis if held.on_plate else None)
         self.actual[:] = self.target
         self.actual[-1] = max((jaw, *(h.stop for h in self.held.values() if not h.attached)))
 
@@ -118,11 +119,7 @@ class MockArm(ArmMotion):
         self._record("move")
 
     def follow(self, path, mm_per_s, length_mm, *, on_tick=None):
-        self._pushing = True
-        try:
-            super().follow(path, mm_per_s, length_mm, on_tick=on_tick)
-        finally:
-            self._pushing = False
+        super().follow(path, mm_per_s, length_mm, on_tick=on_tick)
         self._record("follow")
 
     def hold(self, q, grip=None):
@@ -176,7 +173,7 @@ class MockCell:
             h = self.z0 + cfg["arm_riser"]
             self._fixed.append(Solid((x, y, h / 2), (112, 90, h)))
         self._backgrounds = {}
-        self._cameras = {}
+        self._cameras, self._mounted = {}, {}
         self._setup_cameras()
         px, py = cfg["pile_zone_xy"]
         for i, entry in enumerate(cfg["pile"]):
@@ -194,15 +191,15 @@ class MockCell:
 
         if cfg.get("equipment_profile") != "basic":
             known = known_products(cfg)
+            sizes = {p: product_size(cfg, p) for p in known}
             new = sorted({b["product"] for b in cfg["pile"]} - set(known))
+            # LineCell.extra_boxes와 같은 순서라 보관 자리도 같다.
             extras = [(f"ref{p}", p, "top") for p in known]
-            for p in known:
-                x, y, z = product_size(cfg, p)
-                if y != z:
-                    extras.append((f"ref{p}s", p, "side"))
-                if "inspect" in cfg["cameras"] and len({x, y, z}) > 1 and barcode_scale(y, z) is not None:
-                    extras.append((f"ref{p}e", p, "front"))
-            extras.extend((f"hidden{p}", p, "none") for p in sorted({0, *new}))
+            extras += [(f"ref{p}s", p, "side") for p in known if sizes[p][1] != sizes[p][2]]
+            extras += [(f"hidden{p}", p, "none") for p in dict.fromkeys([*new, 0])]
+            if "inspect" in cfg["cameras"]:
+                extras += [(f"ref{p}e", p, "front") for p, (x, y, z) in sizes.items()
+                           if len({x, y, z}) > 1 and barcode_scale(y, z) is not None]
             for k, (name, p, face) in enumerate(extras):
                 self.park_slot[name] = k
                 if face == "none":
@@ -320,18 +317,20 @@ class MockCell:
     def _held_names(self):
         return {name for arm in self.arms.values() for name in arm.held}
 
-    def _support(self, b, excluded):
+    def _support(self, b, excluded, dropped=False):
+        """바로 아래 받침의 높이. 막 놓은 상자는 그 자리를 먼저 차지한 상자 속으로 들어가지 않고 위에 얹힌다."""
         z = self._surface(b)
         for name in self._active:
             if name == b.id or name in excluded:
                 continue
             o = self._boxes[name]
-            if z < o.top <= b.bottom + 4 and _sep_axis_overlap(b.footprint(), o.footprint(), -1.5):
+            below = o.top <= b.bottom + 4 or (dropped and o.center[2] <= b.center[2] + 4)
+            if below and z < o.top and _sep_axis_overlap(b.footprint(), o.footprint(), -1.5):
                 z = o.top
         return z
 
-    def _lower(self, b, excluded=()):
-        dz = self._support(b, excluded) + 1 - b.bottom
+    def _lower(self, b, excluded=(), dropped=False):
+        dz = self._support(b, excluded, dropped) + 1 - b.bottom
         self._boxes[b.id] = replace(b, center=b.center + [0, 0, dz]) if abs(dz) > 1e-6 else b
 
     def _lower_stack(self):
@@ -362,7 +361,7 @@ class MockCell:
         tilt = rpy_matrix(-beta, 0, 0)
         rot = tilt @ _align_up(tilt.T @ rot, np.array([0.0, 0.0, 1.0]))
         center = b.center + ([0, 22, 0] if fault and not roll else np.zeros(3))
-        self._lower(replace(b, center=center, rot=rot), self._held_names())
+        self._lower(replace(b, center=center, rot=rot), self._held_names(), dropped=True)
         self._lower_stack()
 
     def settle_box(self, name):
@@ -374,7 +373,7 @@ class MockCell:
         plate = self.cfg.get("flip_plate")
         on_plate = bool(plate and self._center_in(b, plate["center_xy"], plate["size"]))
         arm.held[name] = Held(inv @ (b.center - hand[:3, 3]), inv @ b.rot, stop,
-                              int(np.argmax(np.abs(b.rot[2]))), on_plate, attached)
+                              int(np.argmax(np.abs(b.rot[2]))), on_plate, float(b.center[2]), attached)
 
     def attach(self, arm, name):
         name = self.track_bodies.get(name, name)
@@ -399,7 +398,8 @@ class MockCell:
             rot = inv @ b.rot
             half = np.abs(rot) @ b.size / 2
             lo, hi = at - half, at + half
-            if not (lo[1] < 7 and hi[1] > -7 and lo[2] < tip + 16 and hi[2] > tip + 2):
+            # 손가락 끝 8mm 이상이 옆면에 닿고, 손가락 가운데가 상자 안에 있고, 면과 20도 안으로 나란해야 쥔다.
+            if not (lo[1] < 0 < hi[1] and lo[2] < tip + 16 and hi[2] > tip + 8 and np.abs(rot[0]).max() > 0.94):
                 continue
             if not FIXED_FINGER_X - 6 <= lo[0] <= FIXED_FINGER_X + 9:
                 continue
@@ -413,6 +413,9 @@ class MockCell:
             return
         _, name, stop = min(candidates)
         arm._pick_checked = True
+        fingers = [(hand[:3, :3] @ p + hand[:3, 3], hand[:3, :3] @ rot, half - 3) for _, p, rot, half in arm.pads()]
+        if any(self._hits(self._boxes[n], 0.0, pad) for pad in fingers for n in self._active if n != name and n not in held):
+            return  # 손가락 자리에 다른 상자가 있으면 실제로는 내려가지 못한다.
         fault = self._fault("pick", name)
         if fault and fault.kind == "놓침":
             return
@@ -426,8 +429,14 @@ class MockCell:
         self._bind(arm, name, hand, stop)
 
     def carry(self, arm, hand):
-        for name, held in arm.held.items():
+        for name, held in list(arm.held.items()):
             b = self._boxes[name]
+            if not (held.carried or held.attached) and b.center[2] - held.grasp_z > 40:  # 시험 들기(30mm)를 넘었다
+                held.carried = True
+                if self._fault("carry", name):
+                    del arm.held[name]
+                    self.land(name)
+                    continue
             self._boxes[name] = replace(b, center=hand[:3, :3] @ held.center + hand[:3, 3], rot=hand[:3, :3] @ held.rot)
         if len(self._active) > 1:
             self._lower_stack()
@@ -480,12 +489,12 @@ class MockCell:
             if n in held or not self._on_belt(b, 3) or b.bottom < self.z0 - 3:
                 continue
             shift = np.array([self._belt, 0.0, 0.0])
-            if any(self._hits_gate(b, shift, pad) for pad in self._gate):
+            if any(self._hits(b, shift, pad) for pad in self._gate):
                 continue
             self._boxes[n] = replace(b, center=b.center + shift)
 
     @staticmethod
-    def _hits_gate(b, shift, pad):
+    def _hits(b, shift, pad):
         center, rot, half = pad
         if np.max(np.abs(center - b.center)) > 110:
             return False
@@ -528,14 +537,17 @@ class MockCell:
         cfg = self.cfg
         offset = np.array([0, 0, self.z0])
         for name, c in cfg["cameras"].items():
-            if name == "top":
-                c = c | cfg.get("test_top_mount", {})
             if "mount" in c:
                 self._cameras[name] = _camera(c["eye"], c["target"], c["hfov"], c["resolution"], c["up"]) | {"mount": c["mount"]}
             elif "eye" in c:
                 self.add_fixed_camera(name, c["eye"] + offset, c["target"] + offset,
                                       c["hfov"], c["resolution"], up=c.get("up", (0, 0, 1)))
                 self._cameras[name]["near"] = c.get("clip_near", 0.01) * 1000
+        if mounted := cfg.get("test_top_mount"):
+            # 흐름은 camera_model의 설계값만 알고, 영상은 어긋난 실제 장착 자리에서 찍힌다.
+            c = cfg["cameras"]["top"] | mounted
+            self._mounted["top"] = _camera(c["eye"] + offset, c["target"] + offset, c["hfov"], c["resolution"],
+                                           c.get("up", (0, 0, 1)))
 
         views = {"overview": cfg["view"] | {"hfov": 50}}
         views.update({f"movie_{n}": v for n, v in cfg.get("movie_views", {}).items()})
@@ -567,7 +579,7 @@ class MockCell:
         return camera
 
     def shoot(self, cam, depth=False, segment=False, subframes=16, res=None):
-        camera = self.camera_model(cam)
+        camera = dict(self._mounted.get(cam) or self.camera_model(cam))
         camera["res"] = key_res = tuple(res or camera["res"])
         self.record("shoot", camera=cam, res=key_res, depth=depth, segment=segment)
         labels = {}
@@ -653,6 +665,10 @@ def main(argv=None):
         path = flow.OUT / "summary.json"
         summary = json.loads(path.read_text(encoding="utf-8"))
         summary["cell"] = MODE
+        for i, fault in enumerate(cell._faults):
+            if i not in cell._fired:
+                flow.log("실패 넣기", f"일어나지 않음: {fault}", fired=False)
+        summary["mock_faults_fired"] = [i in cell._fired for i in range(len(cell._faults))]
         path.write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
     finally:
         (flow.OUT / "commands.json").write_text(
