@@ -6,10 +6,18 @@ from cell_port import ArmPort, Ask, Check, Verdict
 class GroundTruthConfirmation:
     def confirm(self, ask: Ask, name: str, *, arm: ArmPort | None = None) -> Verdict:
         # 들어 올린 높이·위치·각도에 적용하는 기준은 흐름이 갖고 있다.
-        return Verdict(Check.YES, "시뮬레이션 자세를 읽음", pose=self.box(name))
+        neighbors = ()
+        if ask is Ask.LIFTED and arm is not None:
+            target, heights = getattr(self, "_lift_start", {}).get(arm.name, (None, {}))
+            if target == name:
+                neighbors = tuple(n for n, z in heights.items() if self.box(n).center[2] > z)
+        return Verdict(Check.YES, "시뮬레이션 자세를 읽음", neighbors, self.box(name))
 
     def gripping(self, arm: ArmPort, name: str) -> None:
-        """시뮬레이션의 집기 전에는 별도 관측이 필요 없다."""
+        """이웃 중 높이가 달라진 상자를 확인 응답에 붙이기 위해 집기 직전 자세를 읽는다."""
+        if not hasattr(self, "_lift_start"):
+            self._lift_start = {}
+        self._lift_start[arm.name] = (name, {b.id: float(b.center[2]) for b in self.pile() if b.id != name})
 
     def gripped(self, arm: ArmPort, name: str, box_in_grip) -> None:
         """시뮬레이션은 쥔 상자를 자체적으로 추적한다."""

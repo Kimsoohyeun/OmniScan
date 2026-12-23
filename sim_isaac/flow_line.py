@@ -99,7 +99,7 @@ from belt_split import END_MARGIN, BeltSplit  # noqa: E402
 from place_path import BELT_CLEAR  # noqa: E402
 from box_model import FACES, ean13  # noqa: E402
 from cell_logic import FACE_KO, LOOK, MAX_TILT, Box, Tray, _sep_axis_overlap, covered, face_frame, face_normal, face_toward, grasps, grip_depth, judge, moved, project, rollable_faces, view_pose  # noqa: E402
-from cell_port import LineCellPort  # noqa: E402
+from cell_port import Ask, Check, LineCellPort, Unconfirmed, Verdict  # noqa: E402
 from config import OUT as OUT_ROOT, load_config  # noqa: E402
 from inspect_view import BLOCKED_AREA, inspect_blockage  # noqa: E402
 from PIL import Image  # noqa: E402
@@ -354,6 +354,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                               np.arange(self.z0 + 50, self.z0 + 270, 15.0))
         self.done: set[str] = set()  # 판정이 끝나 벨트 끝으로 나갈 박스
         self.buffered: list[tuple[str, str]] = []  # 다시 올리려고 신상품 트레이에 잠시 둔 박스 (이름, 까닭)
+        self._pending_exits: dict[str, int] = {}  # 상자별 결과 목록의 배출 대기 위치
         self.finished: set[str] = set()  # 벨트를 떠났거나 격리된 박스
         self.tray_box: dict[str, str] = {}  # 격리 트레이 -> 거기 격리해 둔 박스
         self.pick_fails: dict[str, tuple[int, np.ndarray]] = {}  # 박스 -> (이 자리에서 집기 실패한 횟수, 그때 위치)
@@ -947,28 +948,36 @@ class LineFlow(Stage1Planning, flow.Flow):
         if box_in_grip is None:
             raise RuntimeError(f"Arm 2가 {name}을 받침에 놓을 수 있게 집지 못했다 (뒤집기 받침으로 옮기기)")
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
-        self.place(arm, name, box_in_grip, (self.scan_xy[0], plate_y), yaw, surface, turns=(0.0,))
+        self.place(arm, name, box_in_grip, (self.scan_xy[0], plate_y), yaw, surface, turns=(0.0,), zone="plate")
         self.cell.wait(0.3)
-        b = self.cell.box(name)
-        if face_toward(b, (0, -1, 0)) != target or abs(math.degrees(b.tilt) - self.plate_incline) > 6:
+        placed = self.confirmed_pose(Ask.PLACED, name, arm=arm)
+        if placed is not None and (face_toward(placed, (0, -1, 0)) != target
+                                   or abs(math.degrees(placed.tilt) - self.plate_incline) > 6):
             raise RuntimeError(f"{name}을 뒤집기 받침에 {target}면이 먼 쪽을 보게 놓지 못했다")
+        b = placed if placed is not None else self.cell.box(name)
         self.stats["rolls"] += 1
         roll_depth_mm = float(self.roll_depth(b.dims[2]))
         limit = self.roll_limit(b.dims[2], b.dims[1])
         with self.film(f"flip_{self.stats['rolls']:02d}_{name}", "movie_flip", 4):
             self.roll(name, limit)
-        b = self.cell.box(name)
+        verdict = self.cell.confirm(Ask.ROLLED, name, arm=arm)
+        if verdict.check is Check.UNKNOWN:
+            raise Unconfirmed(Ask.ROLLED, name, verdict)
+        b = verdict.pose
         # 넘어간 박스는 받침 경사에 걸쳐 기울곤 한다 (seed 1: 목표 면이 위인데 18도 기울어 실패로 셌다). 반듯이 눕히는 것은
         # 아래 recenter가 하고, 눕히지 못하면 예외가 난다. 그래서 성공은 위를 보는 면으로만 가린다
-        ok = face_toward(b, (0, 0, 1)) == target
+        ok = verdict.check is Check.YES and (b is None or face_toward(b, (0, 0, 1)) == target)
         if self.handling_cards_enabled:
             self._box_rolls.append((target, roll_depth_mm, ok))
         if not ok:
             self.stats["roll_fails"] += 1
-        log("뒤집기", f"{name}을 받침에서 {limit:.0f}도까지 굴리고 놓음: 위를 보는 면 {face_toward(b, (0, 0, 1))}"
-                    f"{'' if ok else ' (목표 ' + target + ', 실패)'}, 기운 각 {math.degrees(b.tilt):.0f}도, 놓인 자리 y {b.center[1]:.0f}",
-            box=name, target=target, ok=ok, center=b.center)
+        if b is not None:
+            log("뒤집기", f"{name}을 받침에서 {limit:.0f}도까지 굴리고 놓음: 위를 보는 면 {face_toward(b, (0, 0, 1))}"
+                        f"{'' if ok else ' (목표 ' + target + ', 실패)'}, 기운 각 {math.degrees(b.tilt):.0f}도, 놓인 자리 y {b.center[1]:.0f}",
+                box=name, target=target, ok=ok, center=b.center)
         self.recenter(name)
+        if verdict.check is Check.NO and b is None:
+            raise Unconfirmed(Ask.ROLLED, name, verdict)
         return ok
 
     @staticmethod
@@ -1022,20 +1031,25 @@ class LineFlow(Stage1Planning, flow.Flow):
         arm.move(pose(above, tcp_open))
         arm.line(lambda p: pose(p, tcp_open), above, at, 60)
         arm.line(lambda p: pose(p, tcp_hold), side, at, 20)
+        self.cell.gripping(arm, name)
         arm.gripper(CLOSED, 0.6)
         arm.wait(0.3)
         b = self.cell.box(name)
         pivot = self.near_bottom_edge(b)
         start = self.box_tilt_x(b)
         q0 = arm.joints()[:-1]
+        hand_at = kin.grip(q0, tcp_hold)
+        box_at = np.eye(4)
+        box_at[:3, :3], box_at[:3, 3] = b.rot, b.center
+        self.cell.gripped(arm, name, np.linalg.inv(hand_at) @ box_at)
         spin = float(q0[-1]) - kin.roll0
-        path = self.roll_path(kin, kin.grip(q0, tcp_hold)[:3, 3], pivot, spin, tcp_hold, limit, start=start)
+        path = self.roll_path(kin, hand_at[:3, 3], pivot, spin, tcp_hold, limit, start=start)
         if path is None:
             raise Unreachable(f"Arm 2가 {name}을 {limit:.0f}도까지 굴릴 자세가 없다")
         per_deg = 60.0 / ROLL_SPEED
         qs = [q0, *path]
         steps = round((len(qs) - 1) * per_deg)
-        def box_rolled() -> float:
+        def box_rolled() -> float:  # 실험 기록용 각도
             axis = self.cell.box(name).rot[:, k_up] * s_up
             return math.degrees(math.atan2(axis[1], axis[2]))
 
@@ -1047,12 +1061,14 @@ class LineFlow(Stage1Planning, flow.Flow):
             if i % round(10 * per_deg) == 0:
                 trace.append((round(start + u), round(box_rolled())))
         arm.wait(0.4)  # 박스 무게로 그리퍼가 목표보다 2~3도 덜 기운다. 잠깐 기다려 따라오게 한 뒤 놓는다
-        b = self.cell.box(name)
         hand = math.degrees(math.acos(np.clip(kin.grip(arm.joints()[:-1], tcp_hold)[:3, 2] @ [0, 0, 1], -1, 1)))
         rolled = box_rolled()
         log("뒤집기", f"{name}: 놓기 직전 그리퍼 {hand:.0f}도, 박스 {rolled:.0f}도 기움 (수직에서 Arm 2 쪽으로). 굴리는 동안 (그리퍼, 박스) {trace}",
             box=name, hand=hand, box_tilt=rolled, trace=trace)
         arm.gripper(self.jaw_angle(OPEN_GAP), 0.15)
+        roll90 = np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]])
+        goal = replace(b, center=pivot + roll90 @ (b.center - pivot), rot=roll90 @ b.rot)
+        self.cell.placed(arm, name, goal, "plate")
         arm.wait(ROLL_OPEN_WAIT)
         after = [round(box_rolled())]
         a = math.radians(limit)
@@ -1122,8 +1138,11 @@ class LineFlow(Stage1Planning, flow.Flow):
                 for step in (1, 2):
                     self.recenter(name, "180도 돌려", yaw=yaw0 + sign * step * math.pi / 2)
                 break
+            except Unconfirmed:
+                raise
             except (Unreachable, RuntimeError) as error:
-                if abs(math.remainder(self.cell.box(name).yaw - yaw0, math.pi)) > 0.3:
+                pose = self.confirmed_pose(Ask.PLACED, name, arm=arm)
+                if pose is not None and abs(math.remainder(pose.yaw - yaw0, math.pi)) > 0.3:
                     # 첫 90도는 놓았는데 두 번째 90도 집기가 막혔다: 원래 방향으로 돌려놓고 굴리기로 넘긴다
                     log("경로", f"{name} 180도 돌리기 두 번째 단계 실패 ({error}). 원래 방향으로 되돌린다", box=name)
                     arm.park()
@@ -1133,8 +1152,9 @@ class LineFlow(Stage1Planning, flow.Flow):
                     raise
                 log("경로", f"{name}을 {sign * 90:+d}도로 돌리지 못함 ({error}). 반대 방향으로", box=name)
                 arm.park()
-        b = self.cell.box(name)
-        log("Stage 2", f"{name}을 제자리에서 돌림: 길이 방향 {math.degrees(math.remainder(b.yaw - yaw0, 2 * math.pi)):.0f}도", box=name)
+        b = self._last_scan_placement
+        if b is not None:
+            log("Stage 2", f"{name}을 제자리에서 돌림: 길이 방향 {math.degrees(math.remainder(b.yaw - yaw0, 2 * math.pi)):.0f}도", box=name)
         return True
 
     def inspect_far(self, name: str, code: str) -> None:
@@ -1155,15 +1175,19 @@ class LineFlow(Stage1Planning, flow.Flow):
         for sign in (1, -1):
             try:
                 self.recenter(name, "90도 돌려", yaw=yaw0 + sign * math.pi / 2)
+            except Unconfirmed:
+                raise
             except (Unreachable, RuntimeError) as error:
-                if abs(math.remainder(self.cell.box(name).yaw - yaw0, math.pi / 2)) > 0.3 \
-                        or np.linalg.norm(self.cell.box(name).center[:2] - self.scan_xy) > 20:
+                pose = self.confirmed_pose(Ask.PLACED, name, arm=self.cell.arms["arm2"])
+                if pose is not None and (abs(math.remainder(pose.yaw - yaw0, math.pi / 2)) > 0.3
+                                         or np.linalg.norm(pose.center[:2] - self.scan_xy) > 20):
                     raise  # 박스를 움직인 뒤에 실패했으면 흐름의 실패로 남긴다
                 log("경로", f"{name}을 {sign * 90:+d}도로 돌리지 못함 ({error})", box=name)
                 self.cell.arms["arm2"].park()
                 continue
-            b = self.cell.box(name)
-            log("Stage 2", f"{name}을 제자리에서 돌림: 길이 방향 {math.degrees(math.remainder(b.yaw - yaw0, 2 * math.pi)):.0f}도", box=name)
+            b = self._last_scan_placement
+            if b is not None:
+                log("Stage 2", f"{name}을 제자리에서 돌림: 길이 방향 {math.degrees(math.remainder(b.yaw - yaw0, 2 * math.pi)):.0f}도", box=name)
             return True
         return False
 
@@ -1205,23 +1229,25 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
         extra_z = max(0.0, float(np.abs(box_in_grip[2, :3]) @ (np.asarray(b.size) / 2)) - b.dims[2] / 2) if b.tilt > MAX_TILT else 0.0
         self.place(arm, name, box_in_grip, tuple(xy), yaw, self.z0 + extra_z, turns=tuple(turns))
+        placed = self.confirmed_pose(Ask.PLACED, name, arm=arm)
+        self._last_scan_placement = placed
         if to is not None:
             return
         try:
-            self.check_placed(name, f"{phase} 스캔 지점에 놓기")
+            self.check_placed(name, f"{phase} 스캔 지점에 놓기", placed)
         except RuntimeError as error:
             # 경사 받침에서 기운 채(15도) 집은 박스는 놓을 때 손 안에서 돌아 가운데에서 어긋나곤 한다 (seed 4: 29mm).
             # 벨트 위에 반듯이 누웠으면 한 번 더 집어 놓는다
-            b = self.cell.box(name)
-            if not retry or b.tilt > MAX_TILT or np.linalg.norm(b.center[:2] - self.scan_xy) > 80:
+            if not retry or placed.tilt > MAX_TILT or np.linalg.norm(placed.center[:2] - self.scan_xy) > 80:
                 raise
             log("Stage 2", f"{name}: {error}. 반듯이 누웠으니 한 번 더 집어 스캔 지점 가운데에 놓는다", box=name)
             self.stats["replaced"] += 1
             self.recenter(name, phase, yaw_arg, retry=False)
 
-    def check_placed(self, name: str, phase: str) -> None:
+    def check_placed(self, name: str, phase: str, b: Box | None) -> None:
         """스캔 지점에 제대로 누웠는가. 아니면 사람을 부른다 (흐름에서는 실패로 남기고 치운다)."""
-        b = self.cell.box(name)
+        if b is None:
+            return
         off = float(np.linalg.norm(b.center[:2] - self.scan_xy))
         if off > 20 or b.tilt > MAX_TILT:
             raise RuntimeError(f"{phase}: {name}이 스캔 지점에서 {off:.0f}mm, {math.degrees(b.tilt):.0f}도 기운 채 놓임")
@@ -1230,12 +1256,18 @@ class LineFlow(Stage1Planning, flow.Flow):
     def _check_double_pick(self, arm_name: str, target_name: str, other_z0: dict[str, float]) -> bool:
         """집어 올린 직후 다른 박스가 10mm 넘게 같이 들렸는지 확인해 stats에 세고 로그로 남긴다."""
         lifted = []
+        arm = self.cell.arms[arm_name]
+        if not self.sensor_plan and self.confirmed_pose(Ask.LIFTED, target_name, arm=arm) is None:
+            self._last_double_lift_others = []
+            return False
         for oid, z0_o in other_z0.items():
             if oid in self.finished:
                 continue
-            dz = float(self.cell.box(oid).center[2] - z0_o)
-            if dz > 10.0:
-                lifted.append((oid, round(dz, 1)))
+            pose = self.cell.box(oid) if self.sensor_plan else self.cell.confirm(Ask.LIFTED, oid, arm=arm).pose
+            if pose is not None:
+                dz = float(pose.center[2] - z0_o)
+                if dz > 10.0:
+                    lifted.append((oid, round(dz, 1)))
         self._last_double_lift_others = [oid for oid, _ in lifted]
         if lifted:
             self.stats["double_picks"] += 1
@@ -1244,9 +1276,9 @@ class LineFlow(Stage1Planning, flow.Flow):
             return True
         return False
 
-    def lift_rise(self, name: str, z_before: float) -> float:
+    def lift_rise(self, name: str, z_before: float, *, arm=None) -> float | Check:
         if not self.sensor_plan:
-            return super().lift_rise(name, z_before)
+            return super().lift_rise(name, z_before, arm=arm)
         # 물리 측정은 선택이 끝난 뒤에만 한다. 정답 분할과 대응되지 않아도 실제로 든 물체를 찾는다.
         after = {n: self.cell.box(n).center[2] for n in self._pickup_heights}
         body, rise = lifted_body(self._pickup_heights, after, self.cell.track_bodies.get(name), flow.LIFT_OK)
@@ -1305,9 +1337,20 @@ class LineFlow(Stage1Planning, flow.Flow):
             self._lift_gt_counted = self._check_double_pick(arm.name, name, others)
         return result
 
-    def test_lift_rise(self, arm, name: str, z_before: float) -> float | None:
+    def test_lift_rise(self, arm, name: str, z_before: float) -> float | Check | None:
         if self._lift_probe is None:
-            return super().test_lift_rise(arm, name, z_before)
+            if self.sensor_plan:
+                return self.lift_rise(name, z_before, arm=arm)
+            verdict = self.cell.confirm(Ask.LIFTED, name, arm=arm)
+            if verdict.check is Check.NO and verdict.neighbors:
+                self._last_double_lift_others = list(verdict.neighbors)
+                self.stats["double_picks"] += 1
+                self.abort_double_lift(arm, name)
+                return None
+            if verdict.check is Check.UNKNOWN:
+                raise Unconfirmed(Ask.LIFTED, name, verdict)
+            self._rejected_lift = verdict if verdict.check is Check.NO else None
+            return self.lift_result(verdict, z_before)
         result = self._read_lift_probe(arm, name, "test")
         if result["result"] != "single":
             self.abort_double_lift(arm, name, reason=result["result"], source="rgbd")
@@ -1480,10 +1523,11 @@ class LineFlow(Stage1Planning, flow.Flow):
         arm = self.cell.arms["arm2"]
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
         self.place(arm, name, box_in_grip, tuple(self.scan_xy), yaw0, self.z0, turns=turns)
+        placed = self.confirmed_pose(Ask.PLACED, name, arm=arm)
         try:
-            self.check_placed(name, f"{phase} 스캔 지점에 놓기")
+            self.check_placed(name, f"{phase} 스캔 지점에 놓기", placed)
         except RuntimeError as error:
-            now = self.cell.box(name)
+            now = placed
             if now.tilt > MAX_TILT or np.linalg.norm(now.center[:2] - self.scan_xy) > 80:
                 raise
             log("검사 카메라", f"{name}: {error}. 반듯이 누웠으니 한 번 더 집어 스캔 지점 가운데에 놓는다", box=name)
@@ -1835,6 +1879,13 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.cell.put_away(name)
         self.finished.add(name)
 
+    def finish_exit(self, name: str) -> None:
+        self.confirmed_pose(Ask.EXITED, name)
+        self.finish(name)
+        pending = self._pending_exits.pop(name, None)
+        if pending is not None:
+            self.outcomes[pending]["result"] = "normal"
+
     def discharge(self, name: str) -> None:
         self.done.add(name)
         log("벨트", f"{name}은 다음 박스를 옮길 때 벨트 끝으로 나간다", box=name)
@@ -1860,10 +1911,10 @@ class LineFlow(Stage1Planning, flow.Flow):
             if box_in_grip is None:
                 raise RuntimeError(f"Arm 2가 스캔 지점의 {name}을 집지 못했다")
             self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
-            self.place(arm, name, box_in_grip, self.cfg["turntable"]["center_xy"], 0.0, self.z0)
-        b = self.cell.box(name)
-        off = float(np.linalg.norm(b.center[:2] - self.cfg["turntable"]["center_xy"]))
-        if off > 20 or b.tilt > MAX_TILT:
+            self.place(arm, name, box_in_grip, self.cfg["turntable"]["center_xy"], 0.0, self.z0, zone="table")
+        b = self.confirmed_pose(Ask.PLACED, name, arm=arm)
+        off = float(np.linalg.norm(b.center[:2] - self.cfg["turntable"]["center_xy"])) if b is not None else 0.0
+        if b is not None and (off > 20 or b.tilt > MAX_TILT):
             raise RuntimeError(f"{name}을 턴테이블에 놓지 못했다 (가운데에서 {off:.0f}mm, {math.degrees(b.tilt):.0f}도 기움)")
         log("Stage 3", f"Arm 2가 {name}을 턴테이블로 옮김: 가운데에서 {off:.1f}mm", box=name)
 
@@ -2109,7 +2160,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             tray = next(t for t in self.cfg["isolation"]["trays"] if t["name"] == flow.TRAYS["new_product"])
             self._empty_tray(tray["name"])
             with self.aside("arm2"):
-                self.move_box("arm1", name, tray["xy"])
+                self.move_box("arm1", name, tray["xy"], zone="storage")
+            self.confirmed_pose(Ask.PLACED, name, arm=self.cell.arms["arm1"])
             self.buffered.append((name, why))
             reason = "벨트에 아직 줄 세울 더미가 있어" if self.pile_left() else "턴테이블에서 바로 놓을 상류 빈자리가 없어"
             log("재투입", f"{name}({why}): {reason} 신상품 트레이에 잠시 둔다. 자리가 나면 다시 올린다", box=name)
@@ -2133,13 +2185,13 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.buffered.pop(0)
         try:
             self.move_box("arm1", name, (slot, 0.0))
+            self.count_reinduct(name, why + ", 신상품 트레이에서", slot)
         except (Unreachable, RuntimeError) as error:
             self.fail(name, error)
             return True
-        self.count_reinduct(name, why + ", 신상품 트레이에서", slot)
         return True
 
-    def move_box(self, arm_name: str, name: str, xy) -> None:
+    def move_box(self, arm_name: str, name: str, xy, *, zone: str = "belt") -> None:
         """박스를 집어 xy에 길이 방향을 벨트에 맞춰 놓는다."""
         arm = self.cell.arms[arm_name]
         b = self.cell.box(name)
@@ -2147,16 +2199,24 @@ class LineFlow(Stage1Planning, flow.Flow):
         if box_in_grip is None:
             raise RuntimeError(f"{arm_name}가 {name}을 집지 못했다 (다시 올리기)")
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
-        self.place(arm, name, box_in_grip, tuple(xy), 0.0, self.z0)
+        self.place(arm, name, box_in_grip, tuple(xy), 0.0, self.z0, zone=zone)
 
     def count_reinduct(self, name: str, why: str, slot: float) -> None:
-        b = self.cell.box(name)
-        half_l, half_w = self.cfg["belt"]["length"] / 2, self.cfg["belt"]["width"] / 2
-        off = float(np.linalg.norm(b.center[:2] - [slot, 0.0]))
-        on_belt = abs(b.center[0] - self.cfg["belt"]["center_x"]) <= half_l and abs(b.center[1]) <= half_w and b.bottom >= self.z0 - 5
-        if not on_belt or off > 30.0 or b.tilt > MAX_TILT:
-            self.dropped(name, f"다시 올리기 ({why}, 목표 x {slot:.0f}에서 {off:.0f}mm, 자리 ({b.center[0]:.0f}, {b.center[1]:.0f}), {math.degrees(b.tilt):.0f}도 기움)")
+        verdict = self.cell.confirm(Ask.PLACED, name, arm=self.cell.arms["arm1"])
+        if verdict.check is Check.UNKNOWN:
+            raise Unconfirmed(Ask.PLACED, name, verdict)
+        if verdict.check is Check.NO:
+            self.dropped(name, f"다시 올리기 ({why}, {verdict.reason})")
             return
+        b = verdict.pose
+        off = 0.0
+        if b is not None:
+            half_l, half_w = self.cfg["belt"]["length"] / 2, self.cfg["belt"]["width"] / 2
+            off = float(np.linalg.norm(b.center[:2] - [slot, 0.0]))
+            on_belt = abs(b.center[0] - self.cfg["belt"]["center_x"]) <= half_l and abs(b.center[1]) <= half_w and b.bottom >= self.z0 - 5
+            if not on_belt or off > 30.0 or b.tilt > MAX_TILT:
+                self.dropped(name, f"다시 올리기 ({why}, 목표 x {slot:.0f}에서 {off:.0f}mm, 자리 ({b.center[0]:.0f}, {b.center[1]:.0f}), {math.degrees(b.tilt):.0f}도 기움)")
+                return
         self.reinducted[name] = self.reinducted.get(name, 0) + 1
         self.stats["reinducted"] += 1
         log("재투입", f"Arm 1이 {name}({why})을 벨트 x {slot:.0f}에 다시 올림: 목표에서 {off:.1f}mm. "
@@ -2187,7 +2247,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
             if arm_name == "arm2":
                 self._inspect_dirty = True
-            self.place(arm, name, box_in_grip, tray["xy"], 0.0, self.z0)
+            self.place(arm, name, box_in_grip, tray["xy"], 0.0, self.z0, zone="storage")
+        self.confirmed_pose(Ask.PLACED, name, arm=arm)
         if name not in self.finished:  # 놓다가 떨어뜨린 박스는 이미 치워졌다
             self.finished.add(name)
             self.tray_box[tray["name"]] = name
@@ -2232,6 +2293,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         direction = -1 if distance_mm is not None and distance_mm < 0 else 1
         if distance_mm is not None:
             max_ticks = min(max_ticks, math.floor(abs(distance_mm) * 60 / speed))
+        rejected_exits = []
         try:
             self.cell.belt_run(direction)
             for _ in range(max_ticks):
@@ -2243,15 +2305,24 @@ class LineFlow(Stage1Planning, flow.Flow):
                 ticks += 1
                 for o in sorted(self.done - self.finished):
                     if self.cell.box(o).center[0] > EXIT_X:
-                        self.finish(o)
-                        log("벨트", f"{o}이 벨트 끝으로 나감 (다음 공정으로 넘어간 것으로 처리)", box=o)
+                        try:
+                            self.finish_exit(o)
+                        except Unconfirmed as error:
+                            rejected_exits.append(error)
+                            self.done.remove(o)  # 벨트가 멈춘 뒤 사람에게 넘긴다.
+                        else:
+                            log("벨트", f"{o}이 벨트 끝으로 나감 (다음 공정으로 넘어간 것으로 처리)", box=o)
                 if stop():
                     break
         finally:
             self.cell.belt_stop()
         self.cell.wait(0.4)
-        # 기준 박스가 벨트 끝으로 나가 치워졌으면 벨트가 움직인 시간으로 잰다.
-        moved = self.cell.box(ref).center[0] - x0 if ref and ref not in self.finished else direction * ticks * speed / 60
+        for error in rejected_exits:
+            self.done.add(error.name)
+            self.fail(error.name, error)
+        # 멈춘 뒤 관측 자세로 이동량을 잰다. 배출됐거나 자세가 없으면 벨트의 명령 이동량을 기록한다.
+        pose = self.confirmed_pose(Ask.ARRIVED, ref) if ref and ref not in self.finished and ref not in self.done else None
+        moved = pose.center[0] - x0 if pose is not None else direction * ticks * speed / 60
         self.stats["belt_moves"] += 1
         log("벨트", f"{reason}: {moved:.0f}mm 이동", moved=moved)
         return moved
@@ -2296,11 +2367,14 @@ class LineFlow(Stage1Planning, flow.Flow):
         for b in done:
             try:
                 self.recenter(b.id, "판정이 끝나 벨트 끝으로 옮기려고", to=(EXIT_X + 10.0, self.scan_xy[1]))
+                self.finish_exit(b.id)
+            except Unconfirmed as error:
+                self.fail(b.id, error)
+                continue
             except (Unreachable, RuntimeError) as error:
                 log("벨트", f"{b.id}을 Arm 2가 벨트 끝으로 옮기지 못했다: {error}", box=b.id)
                 return False
             self.stats["handed_off"] += 1
-            self.finish(b.id)
             log("벨트", f"더미가 스캔 지점 가까이 있어 벨트를 돌리지 않고 Arm 2가 {b.id}을 벨트 끝으로 옮김 (다음 공정으로 넘어간 것으로 처리)", box=b.id)
         return True
 
@@ -2337,7 +2411,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         support = input_area(self.cfg)
         for b in self.belt_boxes():
             if not landed_on_belt(b, support, self.z0):
-                self.dropped(b.id, f"벨트 밖 ({b.center[0]:.0f}, {b.center[1]:.0f})")
+                self.confirm_lost(b.id, lambda pose: not landed_on_belt(pose, support, self.z0))
         # 벨트에서 멀리 떨어진 박스는 pile()에 들지 않아 위에서 보지 못한다 (seed 19: 미처리로만 남았다). 판정 전 박스가
         # 벨트, 뒤집기 받침, 턴테이블, 트레이, 팔에 없으면 떨어뜨림으로 남긴다
         on_belt = {b.id for b in self.cell.pile()}
@@ -2352,8 +2426,21 @@ class LineFlow(Stage1Planning, flow.Flow):
             if not name.startswith("pile") or name in on_belt or name in self.finished or name in self.done or name in self.attached:
                 continue
             c = self.cell.box(name).center
+            def outside(pose):
+                return not any(np.all(np.abs(pose.center[:2] - at) < half) for at, half in spots)
             if not any(np.all(np.abs(c[:2] - at) < half) for at, half in spots):
-                self.dropped(name, f"벨트 밖 ({c[0]:.0f}, {c[1]:.0f}, 높이 {c[2] - self.z0:.0f})")
+                self.confirm_lost(name, outside, include_height=True)
+
+    def confirm_lost(self, name: str, outside, *, include_height: bool = False) -> None:
+        verdict = self.cell.confirm(Ask.ARRIVED, name)
+        if verdict.check is Check.UNKNOWN:
+            self.fail(name, Unconfirmed(Ask.ARRIVED, name, verdict))
+        elif verdict.check is Check.NO:
+            self.dropped(name, "벨트 이탈 확인")
+        elif verdict.pose is not None and outside(verdict.pose):
+            x, y, z = verdict.pose.center
+            height = f", 높이 {z - self.z0:.0f}" if include_height else ""
+            self.dropped(name, f"벨트 밖 ({x:.0f}, {y:.0f}{height})")
 
     def human_remove_one(self, todo: list[Box], reason: str) -> str:
         """--human-remove: 사람이 박스 하나를 치운 것으로 처리(벨트 밖 먼 곳으로 순간 이동, 떨어뜨림으로 세지 않음).
@@ -2380,8 +2467,11 @@ class LineFlow(Stage1Planning, flow.Flow):
         todo_ids = {b.id for b in todo}
         return [b for b in gt_now if b.id in todo_ids] or gt_now
 
-    def _placed_on_belt(self, name: str, box: Box) -> bool:
-        if not landed_on_belt(box, self.cfg["belt"], self.z0):
+    def _placed_on_belt(self, name: str, verdict: Verdict) -> bool:
+        if verdict.check is Check.UNKNOWN:
+            raise Unconfirmed(Ask.PLACED, name, verdict)
+        box = verdict.pose
+        if verdict.check is Check.NO or (box is not None and not landed_on_belt(box, self.cfg["belt"], self.z0)):
             self.dropped(self.cell.track_bodies.get(name, name), "Arm 1 운반 또는 놓기 중 벨트 이탈")
             return False
         self.stats["line_picks"] += 1
@@ -2463,11 +2553,14 @@ class LineFlow(Stage1Planning, flow.Flow):
                 self.cell.wait(0.5)
                 self._offset_applied = True
                 log("시험", "첫 놓기 후 횡변위 주입", offset=offset)
-        now = self.cell.box(b.id)
-        if not self._placed_on_belt(b.id, now):
+        verdict = self.cell.confirm(Ask.PLACED, b.id, arm=arm)
+        if not self._placed_on_belt(b.id, verdict):
             return "picked"
         if self.perception != "gt" and not self.sensor_plan:
             self._stage1_picks[b.id] = self._stage1_picks.get(b.id, 0) + 1
+        now = verdict.pose
+        if now is None:
+            return "picked"
         square = now.dims[0] - now.dims[1] < 1
         turned = abs(math.degrees(math.remainder(now.yaw, math.pi / 2 if square else math.pi)))
         if np.linalg.norm(now.center[:2] - [slot, 0]) > 15 or turned > math.degrees(YAW_OK) or now.tilt > MAX_TILT:
@@ -2747,7 +2840,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                         arm.gripper(self.jaw_angle(OPEN_GAP), 0.3)
                         arm.park()
                         return False
-                if not self._placed_on_belt(b.id, self.cell.box(b.id)):
+                if not self._placed_on_belt(b.id, self.cell.confirm(Ask.PLACED, b.id, arm=arm)):
                     return False
                 if self.perception != "gt":
                     self._stage1_picks[b.id] = self._stage1_picks.get(b.id, 0) + 1
@@ -2880,6 +2973,9 @@ class LineFlow(Stage1Planning, flow.Flow):
 
             def box(inner, n: str) -> Box:
                 return self.cell.box(n)
+
+            def placed_pose(inner) -> Box | None:
+                return self._last_scan_placement
 
             def prescan(inner, n: str) -> dict:
                 return self.prescan_at_scan(n)
@@ -3100,7 +3196,9 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.discharge(name)
         up = face_toward(self.cell.box(name), (0, 0, 1))
         again = " 다시 올린 뒤" if self.reinducted.get(name) else ""
-        self.outcome(name, "normal", f"{again} 벨트 끝으로 내보냄 (위를 보는 면 {up}, 바코드 면 {m['barcode']})".strip())
+        # 판정 순서는 유지하고, 실제 배출을 확인한 뒤에만 정상 완료로 바꾼다.
+        self._pending_exits[name] = len(self.outcomes)
+        self.outcome(name, "배출 대기", f"{again} 벨트 끝으로 내보냄 (위를 보는 면 {up}, 바코드 면 {m['barcode']})".strip())
 
     def _exit_spot_for_held(self, name: str, box_in_grip: np.ndarray, yaw0: float,
                             turns: tuple[float, ...]) -> tuple[float, float] | None:
@@ -3146,9 +3244,9 @@ class LineFlow(Stage1Planning, flow.Flow):
             self._place_held_at_scan(name, box_in_grip, yaw0, turns)
             self._finish_normal_on_belt(name)
             return
-        now = self.cell.box(name)
-        off = float(np.linalg.norm(now.center[:2] - np.array(xy)))
-        if off > 20 or now.tilt > MAX_TILT:
+        now = self.confirmed_pose(Ask.PLACED, name, arm=arm)
+        off = float(np.linalg.norm(now.center[:2] - np.array(xy))) if now is not None else 0.0
+        if now is not None and (off > 20 or now.tilt > MAX_TILT):
             if now.tilt > MAX_TILT or off > 80:
                 raise RuntimeError(f"한 번 집기 하류 배출 놓기: {name}이 목표에서 {off:.0f}mm, {math.degrees(now.tilt):.0f}도 기운 채 놓임")
             log("Stage 2", f"{name}: 하류 배출 자리에 어긋나게 놓임({off:.0f}mm). 스캔 지점에 다시 놓는다", box=name)
@@ -3169,10 +3267,10 @@ class LineFlow(Stage1Planning, flow.Flow):
             if self.check_hold(arm, name, box_in_grip, "한 번 집기 턴테이블 이동 직전") > 40:
                 self.dropped(name, "한 번 집기 턴테이블 이동")
                 return
-            self.place(arm, name, box_in_grip, self.cfg["turntable"]["center_xy"], 0.0, self.z0)
-        b = self.cell.box(name)
-        off = float(np.linalg.norm(b.center[:2] - self.cfg["turntable"]["center_xy"]))
-        if off > 20 or b.tilt > MAX_TILT:
+            self.place(arm, name, box_in_grip, self.cfg["turntable"]["center_xy"], 0.0, self.z0, zone="table")
+        b = self.confirmed_pose(Ask.PLACED, name, arm=arm)
+        off = float(np.linalg.norm(b.center[:2] - self.cfg["turntable"]["center_xy"])) if b is not None else 0.0
+        if b is not None and (off > 20 or b.tilt > MAX_TILT):
             raise RuntimeError(f"{name}을 턴테이블에 놓지 못했다 (가운데에서 {off:.0f}mm, {math.degrees(b.tilt):.0f}도 기움)")
         self.stats["one_grip_to_table"] += 1
         log("Stage 3", f"Arm 2가 한 번 집기로 {name}을 턴테이블로 바로 옮김: 가운데에서 {off:.1f}mm", box=name)
@@ -3188,7 +3286,8 @@ class LineFlow(Stage1Planning, flow.Flow):
                 self.dropped(name, "한 번 집기 격리 트레이 이동")
                 return
             self._inspect_dirty = True
-            self.place(arm, name, box_in_grip, tray["xy"], 0.0, self.z0)
+            self.place(arm, name, box_in_grip, tray["xy"], 0.0, self.z0, zone="storage")
+        self.confirmed_pose(Ask.PLACED, name, arm=arm)
         if name not in self.finished:  # 놓다가 떨어뜨린 박스는 이미 치워졌다
             self.finished.add(name)
             self.tray_box[tray["name"]] = name
@@ -3491,13 +3590,19 @@ class LineFlow(Stage1Planning, flow.Flow):
         belt_end = float(self.cfg["belt"]["center_x"]) + float(self.cfg["belt"]["length"]) / 2
         self.cell.belt_run(1)
         frame_i = 0
+        rejected_exits = {}
         for tick_i in range(1, round(15.0 * 60) + 1):
             self.cell.tick()
-            for b in list(self.belt_boxes()):
+            for b in self.belt_boxes():
+                if b.id in rejected_exits:
+                    continue
                 lo, _ = x_span(b)
                 if lo > belt_end or b.center[0] > belt_end + 10.0 or (b.bottom < self.z0 - 10.0 and b.center[0] > EXIT_X):
-                    self.finish(b.id)
-            active = self.belt_boxes()
+                    try:
+                        self.finish_exit(b.id)
+                    except Unconfirmed as error:
+                        rejected_exits[b.id] = error
+            active = [b for b in self.belt_boxes() if b.id not in rejected_exits]
             if not active:
                 break
             if tick_i % step_ticks != 0:
@@ -3529,6 +3634,8 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.cell.belt_stop()
         self.cell.wait(0.3)
 
+        for name, error in rejected_exits.items():
+            self.fail(name, error)
         n_read = sum(1 for d in self.baseline_details.values() if d["decoded"])
         n_up = sum(1 for d in self.baseline_details.values() if d["up_uncovered"])
         self.stats |= {
@@ -3540,6 +3647,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             "first_pass_reads": n_read,
         }
         for name in self.input_boxes:
+            if name in rejected_exits:
+                continue
             d = self.baseline_details.get(name, {})
             self.outcome(name, "decoded" if d.get("decoded") else "missed",
                          f"기준선({'읽음' if d.get('decoded') else '못 읽음'}, 위+비가림={d.get('up_uncovered')}, 각도={d.get('barcode_angle_deg')})")
@@ -3611,6 +3720,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         line_movie = self.film("line_stage1", "movie_line", 20)
         line_movie.__enter__()
         while judged < args.boxes:
+            self.cell.look()
             tried_exit = False  # 이번 차례에 벨트를 돌렸는데도 판정이 끝난 박스가 나가지 않았는가
             self.check_lost()
             if self.table_job is not None and self.table_job.done:
@@ -3661,7 +3771,13 @@ class LineFlow(Stage1Planning, flow.Flow):
                 log("관측 판단", "관측된 상자 정렬 완료", frame=self._perc_step, tracks=self.observations(boxes), decision={"action": "aligned"})
             if todo and not gave_up:
                 s1_t0 = getattr(self.cell, "ticks", 0)
-                result = self.stage1_step(boxes, todo)
+                try:
+                    result = self.stage1_step(boxes, todo)
+                except Unconfirmed as error:
+                    self.fail(error.name, error)
+                    gave_up, pushes_in_row, stage1_actions, set_asides = False, 0, 0, 0
+                    self._stage1_picks.clear()
+                    continue
                 self._stage1_ticks += getattr(self.cell, "ticks", 0) - s1_t0
                 if result == "double_lift_stop":
                     lifted_ids = list(getattr(self, "_last_double_lift_others", ()))
@@ -3708,7 +3824,11 @@ class LineFlow(Stage1Planning, flow.Flow):
                     continue
                 elif result == "no_room" and not self.basic:
                     s1_t0 = getattr(self.cell, "ticks", 0)
-                    made_room = self.make_room(boxes, todo)
+                    try:
+                        made_room = self.make_room(boxes, todo)
+                    except Unconfirmed as error:
+                        self.fail(error.name, error)
+                        continue
                     self._stage1_ticks += getattr(self.cell, "ticks", 0) - s1_t0
                     if made_room:
                         continue
@@ -3740,7 +3860,11 @@ class LineFlow(Stage1Planning, flow.Flow):
                     action = stall_action(len(ready), self.human_remove, retry, done_left=bool(done_boxes))
                     if action == "exit_done":
                         s1_t0 = getattr(self.cell, "ticks", 0)
-                        exit_result = self.exit_done_after_stall([b for b in live if b.id not in self.done], done_boxes)
+                        try:
+                            exit_result = self.exit_done_after_stall([b for b in live if b.id not in self.done], done_boxes)
+                        except Unconfirmed as error:
+                            self.fail(error.name, error)
+                            continue
                         self._stage1_ticks += getattr(self.cell, "ticks", 0) - s1_t0
                         if exit_result == "exited":
                             pushes_in_row, stage1_actions = 0, 0
@@ -3798,7 +3922,11 @@ class LineFlow(Stage1Planning, flow.Flow):
                     continue
                 if todo and not self.basic and set_asides < 2:
                     s1_t0 = getattr(self.cell, "ticks", 0)
-                    did_aside = self.set_aside(boxes, todo)
+                    try:
+                        did_aside = self.set_aside(boxes, todo)
+                    except Unconfirmed as error:
+                        self.fail(error.name, error)
+                        continue
                     self._stage1_ticks += getattr(self.cell, "ticks", 0) - s1_t0
                     if did_aside:
                         set_asides += 1
@@ -3832,7 +3960,11 @@ class LineFlow(Stage1Planning, flow.Flow):
                     continue
                 if front is None and todo and set_asides < 2:
                     s1_t0 = getattr(self.cell, "ticks", 0)
-                    did_aside = self.set_aside(boxes, todo)
+                    try:
+                        did_aside = self.set_aside(boxes, todo)
+                    except Unconfirmed as error:
+                        self.fail(error.name, error)
+                        continue
                     self._stage1_ticks += getattr(self.cell, "ticks", 0) - s1_t0
                     if did_aside:
                         set_asides += 1
@@ -3862,14 +3994,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                     self.recenter(front.id, "Arm 1이 맞추지 못해")
                 self.judge_at_scan(front.id)
             except (Unreachable, RuntimeError) as error:
-                self.stats["failed"] += 1
-                log("실패", f"{front.id} 처리 중 멈춤: {error}. 두 팔을 대기 자세로 돌리고 박스는 사람이 치운 것으로 처리", box=front.id)
-                self.outcome(front.id, "실패", str(error))
-                for a in self.cell.arms.values():
-                    a.gripper(self.jaw_angle(OPEN_GAP), 0.3)
-                    a.park()
-                self.release_attach(front.id)
-                self.finish(front.id)
+                self.fail(error.name if isinstance(error, Unconfirmed) else front.id, error)
             gave_up, pushes_in_row, stage1_actions, set_asides = False, 0, 0, 0  # 벨트가 움직이고 자리가 났으니 남은 더미를 다시 본다
             self._stage1_picks.clear()
         if not line_done:
@@ -3896,7 +4021,11 @@ class LineFlow(Stage1Planning, flow.Flow):
     def fail(self, name: str, error) -> None:
         self.stats["failed"] += 1
         log("실패", f"{name} 처리 중 멈춤: {error}. 두 팔을 대기 자세로 돌리고 박스는 사람이 치운 것으로 처리", box=name)
-        self.outcome(name, "실패", str(error))
+        pending = self._pending_exits.pop(name, None)
+        if pending is None:
+            self.outcome(name, "실패", str(error))
+        else:
+            self.outcomes[pending].update(result="실패", note=str(error))
         for a in self.cell.arms.values():
             a.gripper(self.jaw_angle(OPEN_GAP), 0.3)
             a.park()
