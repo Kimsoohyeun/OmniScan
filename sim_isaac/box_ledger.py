@@ -157,7 +157,7 @@ class _DepthSurface:
         cutoff = max(1, int(face * HOLE_FACE_FRACTION))
         return bool(np.any(_components(missing)[:, cv2.CC_STAT_AREA] >= cutoff))
 
-    def clear(self, region, *, allow_lower=False, peers=()):
+    def clear(self, region, *, peers=()):
         patch = self.region(region)
         if patch is None:
             return False
@@ -172,7 +172,7 @@ class _DepthSurface:
         return (np.count_nonzero(valid) >= MIN_PIXELS
                 and not self.has_hole(pixels & ~valid, region.z)
                 and not _has_patch(high)
-                and (allow_lower or not _has_patch(valid & (heights < region.z - DEPTH_MM))))
+                and not _has_patch(valid & (heights < region.z - DEPTH_MM)))
 
     def __call__(self, region):
         patch = self.region(region)
@@ -213,7 +213,6 @@ class _Grip:
     detections: dict[str, Detection]
     origin: Track
     relative: np.ndarray
-    top_label: str | None
     verified: bool = False
     dropped: bool = False
     contact_tick: int = -1
@@ -238,16 +237,16 @@ def _copy(box: Box, **changes) -> Box:
     return replace(box, center=box.center.copy(), rot=box.rot.copy(), **changes)
 
 
-def _zone_surface(frame: Observation, region: Region, *, allow_lower=False) -> bool:
+def _zone_surface(frame: Observation, region: Region) -> bool:
     if isinstance(frame.surface, _DepthSurface):
-        return frame.surface.clear(region, allow_lower=allow_lower)
+        return frame.surface.clear(region)
     heights = frame.surface(region)
     if heights is None:
         return False
     low, high = heights
     # 더 높은 설명되지 않는 깊이는 팔 가림 또는 미검출 물체일 수 있다.
     return (np.isfinite(low) and abs(high - region.z) <= DEPTH_MM
-            and (allow_lower or abs(low - region.z) <= DEPTH_MM))
+            and abs(low - region.z) <= DEPTH_MM)
 
 
 def _footprint(box: Box, z: float, margin: float = 0) -> Region:
@@ -523,14 +522,13 @@ class BoxLedger:
             n: replace(d, mask=d.mask.copy()) if d.mask is not None else d
             for n, d in self._seen.items()
         } if before is not None else {}
-        label = detections[name].top_label if before is not None else None
         self._move(tick)
         self._travel.pop(name, None)
         self._place.pop(name, None)
         self._before_turn.pop(name, None)
         if self._shift is not None:
             self._shift.origins.pop(name, None)
-        self._grip = _Grip(name, before, detections, origin, np.array(relative, copy=True), label)
+        self._grip = _Grip(name, before, detections, origin, np.array(relative, copy=True))
         self.move_hand(tick, hand)
 
     def move_hand(self, tick: int, hand: np.ndarray):
@@ -569,7 +567,7 @@ class BoxLedger:
         self._move(tick)
         self._before_turn.pop(name, None)
         if certain and grip.before is not None:
-            self._before_turn[name] = Detection(grip.origin.kind, grip.origin.pose, grip.origin.zone, grip.top_label)
+            self._before_turn[name] = replace(grip.detections[name], mask=None)
         pose = _copy(pose, id=name)
         self._place[name] = pose, clear
         self._tracks[name] = replace(self._tracks[name], pose=pose, zone=zone,
