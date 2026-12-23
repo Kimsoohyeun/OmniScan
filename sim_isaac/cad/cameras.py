@@ -121,3 +121,10 @@ def camera_tray(_):
             model.shape -= box(4.4, 2.4, 3.2, x, y, -0.1)
     model.wall("기판 받침", (20, TRAY_BOARD_Y, 0), (20, TRAY_BOARD_Y, 3))
     return model
+
+
+def on_table_hinge(shape, downward, hinge_z=MAST_HINGE_Z):
+    """기판의 +Z 면이 상판을 향하게 세운다. downward는 수평 기준 하향각이다."""
+    hinge_y, local_z = TRAY_HINGE
+    return (shape.translate((0, -hinge_y, -local_z))
+            .rotate(Axis.X, 90 + downward).translate((0, 0, hinge_z)))

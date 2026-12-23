@@ -25,6 +25,7 @@ def load_flow_line():
     flow.log = lambda *args, **kwargs: None
     arms = ModuleType("arms")
     arms.Unreachable, arms.park_q = RuntimeError, None
+    arms.PARK_GRIPPER_DEG = -10
     spec = importlib.util.spec_from_file_location("_reference_photo_flow_line", sim_dir / "flow_line.py")
     module = importlib.util.module_from_spec(spec)
     with patch.dict(sys.modules, {"flow": flow, "arms": arms}), patch.object(sys, "argv", ["test"]):
