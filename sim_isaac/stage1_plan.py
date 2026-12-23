@@ -42,12 +42,15 @@ def x_span(b: Box) -> tuple[float, float]:
     return float(fp[:, 0].min()), float(fp[:, 0].max())
 
 
-def stall_action(ready_left: int, human_remove: bool, retry_after_ready: bool) -> str:
+def stall_action(ready_left: int, human_remove: bool, retry_after_ready: bool, *, done_left: bool = False) -> str:
     """Stage 1이 막혔을 때(할 동작이 없거나 밀기만 이어짐) 다음 할 일.
     ready_first: 줄 선 상자부터 처리하고 다시 시도. 한 번에 하나씩 벨트를 떠나므로 줄 선 상자 수만큼만 되풀이된다.
+    exit_done: 줄 선 상자가 없으면 판정이 끝난 상자를 내보내고 다시 시도한다.
     human: 사람이 하나를 치운다. give_up: 남은 것만 처리한다."""
     if retry_after_ready and ready_left:
         return "ready_first"
+    if retry_after_ready and done_left:
+        return "exit_done"
     return "human" if human_remove else "give_up"
 
 

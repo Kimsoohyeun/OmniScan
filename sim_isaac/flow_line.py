@@ -3,7 +3,7 @@
 실행: python sim_isaac/flow_line.py              (영상을 찍으면 약 30분, --no-movie면 약 20분)
       python sim_isaac/flow_line.py --boxes 1    (스캔 지점에서 하나만 판정하고 끝내기)
       python sim_isaac/flow_line.py --only pile2 (Stage 1 없이 그 박스를 스캔 지점에 놓고 Arm 2 동작만 보기)
-결과: sim_isaac/out/flow_line/ 에 사건 기록(log.jsonl), 카메라 영상, 자동 라벨, 학습 데이터(dataset/), 영상(gif/)
+결과: sim_isaac/out/flow_line/ 에 사건 기록(log.jsonl), 카메라 영상, 자동 라벨, 영상(gif/) (집기 기록 dataset/은 --record-picks일 때만)
 
 순서
   Stage 1  쌓인 더미가 벨트에 실려 와 멈춘 상태에서 시작한다. Arm 1이 밀고 집어 한 층, 한 줄로 늘어놓는다:
@@ -70,7 +70,7 @@ import perception as perc  # noqa: E402
 from lift_rgbd import check_lift, side_boxes  # noqa: E402
 from incline import input_area, resting_z  # noqa: E402
 from stage1_feedback import landed_on_belt, lifted_body  # noqa: E402
-from stage1_plan import DEFAULT_PUSH_LOOKAHEAD, FORK_HEIGHT, Stage1Planning, Tracks, stall_action, x_span, LINE_GAP, LINE_GAP_TIGHT, LINE_GAP_OK, YAW_OK, SLOT_MIN_X, PILE_MAX_TILT  # noqa: E402
+from stage1_plan import BELT_MOVE_MARGIN, DEFAULT_PUSH_LOOKAHEAD, FORK_HEIGHT, Stage1Planning, Tracks, stall_action, x_span, LINE_GAP, LINE_GAP_TIGHT, LINE_GAP_OK, YAW_OK, SLOT_MIN_X, PILE_MAX_TILT  # noqa: E402
 from arms import PARK_GRIPPER_DEG, Unreachable, park_q  # noqa: E402
 from belt_split import END_MARGIN, BeltSplit  # noqa: E402
 from place_path import BELT_CLEAR  # noqa: E402
@@ -480,6 +480,9 @@ class LineFlow(Stage1Planning, flow.Flow):
         if self._rgbd_lift_guard and (not self.sensor_plan or "support" not in self.cell.cams):
             raise ValueError("RGB-D 들림 확인은 기본 model 구성과 측면 카메라가 필요합니다.")
         self._lift_probe = None
+        self._lift_aborted = False
+        self._lift_lowered = True
+        self._last_double_lift_others: list[str] = []
         self.tracks = Tracks()
         self.cell.track_bodies = {}
         self._perc_rng = np.random.default_rng(0)
@@ -612,7 +615,16 @@ class LineFlow(Stage1Planning, flow.Flow):
             found, est_boxes = self.observe(noisy_depth, masks, side.get("side_depth_mm"))
             self.cell.observed = {b.id: b for b in est_boxes}
         else:
+            if self.perception == "model":
+                masks, sources = perc.split_stacked_masks(self._perc_cam, noisy_depth, masks, self.z0)
+                scores = [scores[i] for i in sources]
+                recovered = perc.recover_unmasked_tops(self.cfg, self._perc_cam, noisy_depth, masks)
+                masks.extend(recovered)
+                scores.extend([None] * len(recovered))
             found = perc.perceive_belt(self.cfg, noisy_depth, masks)
+            for f in found:
+                if scores[f["mask_index"]] is None:
+                    f["source"] = "depth"
             est_boxes = []
             self._perc_layer = {}
             self._perc_depth = noisy_depth
@@ -654,9 +666,17 @@ class LineFlow(Stage1Planning, flow.Flow):
                 "match": method,
                 "match_score": round(float(mscore), 3),
             }
-        ghost_info = [{"xy": [round(float(found[fi]["center"][0]), 1), round(float(found[fi]["center"][1]), 1)],
-                       "type": found[fi]["type"], "score": round(float(scores[found[fi]["mask_index"]]), 3)}
-                      for fi in ghost_indices]
+            if f.get("source") == "depth":
+                self._perc_info[est_b.id].update(source="depth", score=None)
+        ghost_info = []
+        for fi in ghost_indices:
+            f = found[fi]
+            score = scores[f["mask_index"]]
+            info = {"xy": [round(float(x), 1) for x in f["center"][:2]], "type": f["type"],
+                    "score": round(float(score), 3) if score is not None else None}
+            if f.get("source") == "depth":
+                info["source"] = "depth"
+            ghost_info.append(info)
         missed = [gt_boxes[j].id for j in range(len(gt_boxes)) if j not in matched_gt]
         self._perc_step += 1
         self.stats["perc_calls"] += 1
@@ -668,7 +688,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             # 계획에 넣은 관측값만 저장한다. 정답 자세와 정답 대응표는 포함하지 않는다.
             path = flow.OUT / "perception" / f"step_{self._perc_step:02d}.npz"
             path.parent.mkdir(parents=True, exist_ok=True)
-            np.savez_compressed(path, rgb=rgb, depth_mm=noisy_depth, scores=np.asarray(scores),
+            # 점수가 없는 깊이 마스크는 인덱스를 유지하고 NaN으로 저장한다.
+            np.savez_compressed(path, rgb=rgb, depth_mm=noisy_depth, scores=np.asarray(scores, dtype=float),
                                 masks=np.asarray(masks, dtype=bool).reshape(-1, *noisy_depth.shape), **side)
         if side and (self._perc_step == 1 or self.side_blocked):
             save(f"perception/step_{self._perc_step:02d}_side.png", side["side_rgb"])
@@ -682,8 +703,10 @@ class LineFlow(Stage1Planning, flow.Flow):
                  perc.draw_overlay(rgb, self._perc_cam, found, masks, self.cfg, self.z0, gt_boxes=gt_boxes, matched_names=matched_names))
         ghost_txt = f", 유령 {len(ghost_indices)}개 {ghost_info}" if ghost_indices else ""
         missed_txt = f", 미검출 {missed}" if missed else ""
+        depth_found = sum(f.get("source") == "depth" for f in found)
+        depth_txt = f", 깊이 보완 {depth_found}개" if depth_found else ""
         log("인지", f"[{self.perception}] {len(pairs)}/{visible_gt}개 찾음 (벨트 {len(gt_boxes)}개){ghost_txt}{missed_txt}, "
-                    f"{dt * 1000:.0f}ms (렌더 {t_render * 1000:.0f} + 추론·깊이 {t_infer * 1000:.0f}ms)",
+                    f"{dt * 1000:.0f}ms (렌더 {t_render * 1000:.0f} + 추론·깊이 {t_infer * 1000:.0f}ms){depth_txt}",
             mode=self.perception, step=self._perc_step, found=len(pairs), visible=visible_gt, gt_total=len(gt_boxes),
             ghosts=len(ghost_indices), ghost_info=ghost_info, missed=missed,
             time_s=round(dt, 4), render_s=round(t_render, 4), infer_s=round(t_infer, 4),
@@ -1232,6 +1255,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             dz = float(self.cell.box(oid).center[2] - z0_o)
             if dz > 10.0:
                 lifted.append((oid, round(dz, 1)))
+        self._last_double_lift_others = [oid for oid, _ in lifted]
         if lifted:
             self.stats["double_picks"] += 1
             log("이중 처리", f"{arm_name}가 {target_name}을 들어 올릴 때 다른 박스 {lifted}가 10mm 넘게 같이 들림",
@@ -1323,6 +1347,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             self._pickup_heights = other_z0
         self._last_grasp_other_z0 = None
         self._lift_aborted = False
+        self._lift_lowered = True
+        self._last_double_lift_others = []
         self._lift_probe = None
         self._lift_gt_counted = False
         try:
@@ -1352,6 +1378,7 @@ class LineFlow(Stage1Planning, flow.Flow):
     def abort_double_lift(self, arm, name, *, reason="double", source="sim"):
         """운반 전 수직으로 원래 집은 위치까지 돌아가 내려놓는다."""
         self._lift_aborted = True
+        self._lift_lowered = False
         self.stats["guarded_lifts"] = self.stats.get("guarded_lifts", 0) + 1
         if source == "rgbd":
             self.stats["rgbd_lift_stops"] = self.stats.get("rgbd_lift_stops", 0) + 1
@@ -1372,6 +1399,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         arm.gripper(self.jaw_angle(OPEN_GAP), 0.4)
         self.let_go(name)
         arm.park()
+        self._lift_lowered = True
         if cam in self.cell.cams:
             save("double_lift_after.png", self.cell.shoot(cam)["rgb"])
         log("운반 중단", f"{message}. 제자리에 내려놓고 운반 중단", box=name, lowered=True, source=source, reason=reason)
@@ -2225,6 +2253,23 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.run_belt(lambda: not (self.done - self.finished), "판정이 끝난 박스를 먼저 벨트 끝으로 내보냄")
         return True
 
+    def exit_done_after_stall(self, todo: list[Box], done_boxes: list[Box]) -> str:
+        """막혔을 때 자리를 차지한, 판정이 끝난 박스를 내보낸다.
+        exited: 하나 이상 나감. stayed: 벨트를 돌렸지만 나가지 않음. unsafe: 줄 서지 않은 박스가 Arm 1 범위를 벗어나 돌리지 않음."""
+        ids = {b.id for b in done_boxes}
+        # 배출되면 바로 멈춘다. 미끄러져 늦게 나가도 distance까지만 돌리고, 정지 오차 여유는 안전 검사가 그 위에 더 본다
+        distance = max(1.0, EXIT_X - min(b.center[0] for b in done_boxes) + 2) + BELT_MOVE_MARGIN
+        if not self._todo_safe_after_belt(todo, distance):
+            log("Stage 1", "판정이 끝난 박스를 내보내면 미정렬 박스가 Arm 1 범위를 벗어나 벨트를 움직이지 않는다",
+                done=sorted(ids), todo=[b.id for b in todo])
+            return "unsafe"
+        dx = self.run_belt(lambda: ids <= self.finished, "Arm 1이 막혀 판정이 끝난 박스를 먼저 내보냄",
+                           todo[0].id if todo else None, distance_mm=distance)
+        if ids & self.finished:
+            return "exited"
+        log("Stage 1", "벨트를 돌려도 판정이 끝난 박스가 나가지 않아 후속 동작으로 넘어간다", done=sorted(ids), moved=dx)
+        return "stayed"
+
     def check_lost(self) -> None:
         """벨트 밖으로 떨어진 박스를 찾아 떨어뜨림으로 남긴다."""
         support = input_area(self.cfg)
@@ -2262,6 +2307,16 @@ class LineFlow(Stage1Planning, flow.Flow):
         log("사람 개입", f"사람이 {victim.id}을 치움 ({reason}, 집기 실패 {fails}회, x {victim.center[0]:.0f})",
             box=victim.id, reason=reason, fails=fails, x=round(float(victim.center[0]), 1))
         return victim.id
+
+    def _double_lift_remove_candidates(self, todo: list[Box], lifted_ids: list[str]) -> list[Box]:
+        """이중 들림 뒤 사람이 치울 후보: 같이 들린 상자 중 가장 높은(위) 상자를 우선하고, 없으면 미정렬 상자로 돌아간다."""
+        gt_now = [b for b in self.belt_boxes() if b.id not in self.done]
+        gt_by_id = {b.id: b for b in gt_now}
+        lifted = [gt_by_id[oid] for oid in lifted_ids if oid in gt_by_id]
+        if lifted:
+            return [max(lifted, key=lambda b: (float(b.top), -float(b.center[0])))]
+        todo_ids = {b.id for b in todo}
+        return [b for b in gt_now if b.id in todo_ids] or gt_now
 
     def _placed_on_belt(self, name: str, box: Box) -> bool:
         if not landed_on_belt(box, self.cfg["belt"], self.z0):
@@ -2578,11 +2633,15 @@ class LineFlow(Stage1Planning, flow.Flow):
                 with self.using_perceived(boxes, b):
                     box_in_grip = self.grasp_box(arm, b.id, options, record=True)
                     if box_in_grip is None:
+                        self._lift_aborted = False
                         arm.park()
                         return False
                     b_use = self._plan_box.get(b.id, b)
                     try:
                         self.lift_to_carry(arm, self.z0 + 40, b_use.id, box_in_grip)
+                        if self._lift_aborted:
+                            self._lift_aborted = False
+                            return False
                         extra_z = max(0.0, float(np.abs(box_in_grip[2, :3]) @ (np.asarray(b_use.size) / 2)) - b_use.dims[2] / 2) if b_use.tilt > MAX_TILT else 0.0
                         self.place(arm, b_use.id, box_in_grip, spot, 0.0, self.z0 + extra_z, prefer_high=True)
                     except Unreachable as error:
@@ -3421,6 +3480,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         line_movie = self.film("line_stage1", "movie_line", 20)
         line_movie.__enter__()
         while judged < args.boxes:
+            tried_exit = False  # 이번 차례에 벨트를 돌렸는데도 판정이 끝난 박스가 나가지 않았는가
             self.check_lost()
             if self.table_job is not None and self.table_job.done:
                 self.finish_table_safely()
@@ -3473,6 +3533,19 @@ class LineFlow(Stage1Planning, flow.Flow):
                 result = self.stage1_step(boxes, todo)
                 self._stage1_ticks += getattr(self.cell, "ticks", 0) - s1_t0
                 if result == "double_lift_stop":
+                    lifted_ids = list(getattr(self, "_last_double_lift_others", ()))
+                    lowered = getattr(self, "_lift_lowered", True)
+                    self._lift_aborted = False
+                    self._lift_lowered = True
+                    self._last_double_lift_others = []
+                    if not self.basic and not self.stage1_only and self.human_remove and lowered:
+                        candidates = self._double_lift_remove_candidates(todo, lifted_ids)
+                        if candidates:
+                            s1_t0 = getattr(self.cell, "ticks", 0)
+                            self.human_remove_one(candidates, "이중 들림")
+                            self._stage1_ticks += getattr(self.cell, "ticks", 0) - s1_t0
+                            gave_up, pushes_in_row, stage1_actions, set_asides = False, 0, 0, 0
+                            continue
                     self.stats["stage1_stopped"] = True
                     self._record_gt_lined_up(self.belt_boxes())
                     break
@@ -3531,7 +3604,18 @@ class LineFlow(Stage1Planning, flow.Flow):
                 elif result != "no_room":
                     # 기본 구성(Arm 1만)은 줄 선 상자를 처리할 Arm 2가 없어 대상이 아니다
                     retry = not self.basic and self.cfg.get("stage1", {}).get("retry_after_ready", False)
-                    action = stall_action(len(ready), self.human_remove, retry)
+                    live = self.belt_boxes() if retry and not self.stage1_only and not ready else []
+                    done_boxes = [b for b in live if b.id in self.done]
+                    action = stall_action(len(ready), self.human_remove, retry, done_left=bool(done_boxes))
+                    if action == "exit_done":
+                        s1_t0 = getattr(self.cell, "ticks", 0)
+                        exit_result = self.exit_done_after_stall([b for b in live if b.id not in self.done], done_boxes)
+                        self._stage1_ticks += getattr(self.cell, "ticks", 0) - s1_t0
+                        if exit_result == "exited":
+                            pushes_in_row, stage1_actions = 0, 0
+                            continue
+                        tried_exit = exit_result == "stayed"
+                        action = stall_action(0, self.human_remove, False)
                     if action == "ready_first":
                         gave_up = True  # 앞 상자를 처리하면 아래에서 풀린다. 그 전에는 Stage 1을 되풀이하지 않는다
                         log("Stage 1", f"Arm 1이 막혔다 ({'밀기만 4번 이어짐' if result == 'pushed' else result}). "
@@ -3607,7 +3691,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                 self._record_gt_lined_up(gt_boxes, [front.id])
             if loose:  # 줄 선 박스가 없거나 줄 서지 않은 박스가 앞을 막았다
                 front = self.loose_front(boxes)
-                if front is None and self.clear_scan(boxes):
+                if front is None and not tried_exit and self.clear_scan(boxes):
                     gave_up = False
                     continue
                 direct = front is None
