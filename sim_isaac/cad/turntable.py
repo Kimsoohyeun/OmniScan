@@ -6,9 +6,10 @@ from .geometry import Hole, Model, box, cylinder, double_d, hex_prism, prism, sl
 from .specs import (BEARING_BORE, BEARING_CENTERS, BEARING_RING_FLANGE,
                     BEARING_RING_PILOT, BEARING_THICKNESS, COUPLER_HEIGHT, COUPLER_NUT_FLOOR,
                     FLAG_HEIGHT, FLAG_MOUNT_BOLT_Z, FLAG_MOUNT_DEPTH, FLAG_MOUNT_HEIGHT,
-                    FLAG_MOUNT_Y, FLAG_RADIUS, FLAG_THICKNESS, M8_HEAD_SEAT_Z, MOTOR_D_DEPTH,
-                    MOTOR_EAR_PITCH, MOTOR_FACE, MOTOR_OFFSET, SENSOR_BACK_Y, SENSOR_MOUNT_Z,
-                    SENSOR_Y, SENSOR_Z, SPACER_ID, SPACER_OD, TABLE_BOTTOM, TABLE_HEIGHT)
+                    FLAG_MOUNT_Y, FLAG_RADIUS, FLAG_THICKNESS, FLAG_TOP_EXTEND, FLAG_TRAVEL,
+                    M8_HEAD_SEAT_Z, MOTOR_D_DEPTH, MOTOR_EAR_PITCH, MOTOR_FACE, MOTOR_OFFSET,
+                    SENSOR_BACK_Y, SENSOR_MOUNT_Z, SENSOR_Y, SENSOR_Z, SPACER_ID, SPACER_OD,
+                    TABLE_BOTTOM, TABLE_HEIGHT)
 
 
 def platter(_):
@@ -33,7 +34,11 @@ def platter(_):
 def housing(_):
     lower_mount = BEARING_CENTERS[0] + BEARING_THICKNESS / 2
     upper_mount = BEARING_CENTERS[1] - BEARING_THICKNESS / 2
-    shape = box(122, 129, 5, y=12.5) - cylinder(32, 5.2, y=-MOTOR_OFFSET, z=-0.1)
+    # 아래에서 모터가 곧게 들어오고 M4 공구와 전선이 통과하도록 바닥판 개구부를 연다.
+    shape = (box(122, 129, 5, y=12.5)
+             - cylinder(32, 5.2, y=-MOTOR_OFFSET, z=-0.1)
+             - slot(14, MOTOR_EAR_PITCH + 14, 0, -MOTOR_OFFSET, -0.1, 5.2)
+             - box(22, 44.5, 5.2, y=-30.0, z=-0.1))
     for x in (-43, 43):
         shape += box(13, 34, 53, x=x, y=-6, z=4.5)
         shape += prism([(x-6.5, -46, 4), (x-6.5, -22, 40), (x-6.5, -22, 4)],
@@ -41,8 +46,12 @@ def housing(_):
     motor_plate = (box(86, 34, 4.5, y=-MOTOR_OFFSET, z=MOTOR_FACE)
                    - cylinder(9.4, 1.8, z=MOTOR_FACE-0.1)
                    - cylinder(23, 0.8, z=MOTOR_FACE+3.8))
+    for x in (-MOTOR_EAR_PITCH / 2, MOTOR_EAR_PITCH / 2):
+        motor_plate += cylinder(13, 3.5, x=x, y=-MOTOR_OFFSET, z=MOTOR_FACE + 4.5)
+        motor_plate -= hex_prism(7.3, 3.6, MOTOR_FACE + 4.5).translate((x, -MOTOR_OFFSET, 0))
     shape += motor_plate
-    shape += box(91, 29, upper_mount - lower_mount, y=-3, z=lower_mount)
+    # 브리지 모서리가 홈 센서 감지편 날(R 47~49) 회전 반경 밖에 남도록 폭 86, Y -15~+11로 정리한다.
+    shape += box(86, 26, upper_mount - lower_mount, y=-2, z=lower_mount)
     shape += cylinder(34, upper_mount - lower_mount, z=lower_mount)
     for x in (-43, 43):
         shape += box(12, 26, 7, x=x, y=-4, z=51)
@@ -67,6 +76,9 @@ def housing(_):
         for y in (49, 65):
             model.shape -= box(4.2, 6, 5.2, x=x, y=y, z=-0.1)
     model.wall("모터 고정판", (5, -13, MOTOR_FACE), (5, -13, MOTOR_FACE + 4.5))
+    model.wall("M4 너트 자리 벽",
+               (MOTOR_EAR_PITCH / 2, -MOTOR_OFFSET + 4.25, MOTOR_FACE + 6.2),
+               (MOTOR_EAR_PITCH / 2, -MOTOR_OFFSET + 6.5, MOTOR_FACE + 6.2))
     model.wall("베어링 소켓", (0, -17, 57), (0, -BEARING_BORE/2, 57))
     return model
 
@@ -123,14 +135,23 @@ def flag(_):
     # 회전 중에도 센서 홈에서 방사 방향 2 mm 폭을 유지한다.
     outer = FLAG_RADIUS + FLAG_THICKNESS / 2
     inner = FLAG_RADIUS - FLAG_THICKNESS / 2
+    total_height = FLAG_HEIGHT + FLAG_TOP_EXTEND
     arc = cylinder(2 * outer, 6, y=-outer) - cylinder(2 * inner, 6.2, y=-outer, z=-0.1)
     blade = prism([(-8, -4, 0), (8, -4, 0), (10, -4, 2),
                    (10, -4, 6), (-10, -4, 6), (-10, -4, 2)], 4, (0, 1, 0))
-    shape = box(20, 4, FLAG_HEIGHT - 5, y=-2, z=5) + (arc & blade)
+    shape = box(20, 4, total_height - 5, y=-2, z=5) + (arc & blade)
+    # 상판 보스(Y=48.9)와 겹치지 않도록 위로 올라가는 상단 뒷면을 0.3 mm 도피시킨다.
+    step_z = FLAG_HEIGHT - FLAG_TRAVEL - 0.1
+    shape -= prism([(-10.1, -0.3, step_z), (-10.1, 0.01, step_z - 0.3),
+                    (-10.1, 0.01, total_height + 0.1), (-10.1, -0.3, total_height + 0.1)],
+                   20.2, (1, 0, 0))
     model = Model(shape)
     bolt_z = FLAG_HEIGHT - FLAG_MOUNT_HEIGHT + FLAG_MOUNT_BOLT_Z
-    cut = slot(3.4, 4.6, 0, 0, -0.1, 4.2)
+    slot_length = 3.4 + 2 * FLAG_TRAVEL
+    cut = slot(3.4, slot_length, 0, 0, -0.1, 4.2)
     model.shape -= cut.rotate(Axis.Z, 90).rotate(Axis.X, 90).translate((0, 0, bolt_z))
     model.holes.append(Hole(3.4, (0, -4, bolt_z), (0, 0, bolt_z), "z"))
     model.wall("감지편", (0, -FLAG_THICKNESS, 3), (0, 0, 3), minimum=FLAG_THICKNESS)
+    model.wall("장공 아래 벽", (0, -3, 5), (0, -3, bolt_z - slot_length / 2))
+    model.wall("장공 위 벽", (0, -3, bolt_z + slot_length / 2), (0, -3, total_height))
     return model
