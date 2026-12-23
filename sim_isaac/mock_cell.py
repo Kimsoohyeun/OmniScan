@@ -1,0 +1,575 @@
+"""물리 엔진 없이 일렬 배치의 셀 포트를 실행한다."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+import math
+
+import numpy as np
+
+from arm_motion import ArmMotion
+from box_model import barcode_scale
+from cell_logic import Box, _sep_axis_overlap
+from config import box_size, known_products, product_size
+from incline import belt_center, desk_z, geometry, input_area, resting_z
+from mock_render import Frame, Solid, fixtures, textures
+from so101 import (FIXED_FINGER_X, PUSHER_X, So101, collision_boxes, finger_spec,
+                   finger_tip_z, hand_parts, jaw_angle, jaw_origin, rot_z, rpy_matrix)
+
+MODE = "모의 셀(물리 없음)"
+FAULTS = {
+    "놓침": "pick", "함께 들림": "pick", "다른 상자를 집음": "pick",
+    "놓은 자리 어긋남": "place", "벨트가 덜 감": "belt", "굴림 실패": "roll", "빈 영상": "shoot",
+}
+
+
+@dataclass(frozen=True)
+class Fault:
+    kind: str
+    name: str
+    occurrence: int = 1
+    other: str | None = None
+
+    def __post_init__(self):
+        if self.kind not in FAULTS or self.occurrence < 1:
+            raise ValueError(f"잘못된 모의 실패 설정: {self}")
+
+
+@dataclass
+class Held:
+    center: np.ndarray  # 그리퍼 링크 좌표
+    rot: np.ndarray
+    stop: float
+    up_axis: int
+    attached: bool = False
+
+
+def _camera(eye, target, hfov, res, up=(0, 0, 1), near=10):
+    eye = np.asarray(eye, float)
+    look = np.asarray(target, float) - eye
+    look /= np.linalg.norm(look)
+    return dict(eye=eye, look=look, up=np.asarray(up, float), hfov=hfov, res=tuple(res), near=near)
+
+
+def _align_up(rot, up):
+    """가장 가까운 면을 받침과 평행하게 하되 그 면의 수평 방향을 유지한다."""
+    axis = int(np.argmax(np.abs(rot[2])))
+    current = rot[:, axis] * np.sign(rot[2, axis])
+    cross = np.cross(current, up)
+    x, y, z = cross
+    skew = np.array([[0, -z, y], [z, 0, -x], [-y, x, 0]])
+    return (np.eye(3) + skew + skew @ skew / (1 + current @ up)) @ rot
+
+
+class MockArm(ArmMotion):
+    def __init__(self, name, cell):
+        self.cell = cell
+        cfg = cell.cfg[name]
+        kin = So101(cfg["axis_xy"], cfg["facing"], cell.z0 + cell.cfg["arm_riser"], finger_trim=cell.trim)
+        super().__init__(name, kin, cfg["park_pan"], cell.tick)
+        self.actual = self.target.copy()
+        self.links = kin.links(self.actual[:-1])
+        self.held: dict[str, Held] = {}
+        self._pick_checked = False
+        self._pushing = False
+        self._blade = []
+        if blade := cfg.get("pusher"):
+            width, thick, height = blade
+            center = np.array([PUSHER_X - thick / 2, 0, finger_tip_z(cell.trim) + height / 2])
+            self._blade.append(("pusher", center, np.eye(3), np.array([thick, width, height]) / 2))
+
+    def joints(self):
+        return self.actual.copy()
+
+    def _send(self):
+        prev = self.links["gripper_link"]
+        moving = not np.array_equal(self.target[:-1], self.actual[:-1])
+        if moving:
+            self.links = self.kin.links(self.target[:-1])
+        hand = self.links["gripper_link"]
+        jaw = float(self.target[-1])
+        if jaw < self.actual[-1] and not self.held and not self._pick_checked:
+            self.cell.grasp(self, hand, jaw)
+        if moving and self.held:
+            self.cell.carry(self, hand)
+        elif moving and self._pushing:
+            self.cell.push(self, prev, hand)
+        for name, held in list(self.held.items()):
+            if not held.attached and jaw > held.stop + math.radians(0.7):
+                del self.held[name]
+                self.cell.land(name, previous_up=held.up_axis)
+        self.actual[:] = self.target
+        self.actual[-1] = max((jaw, *(h.stop for h in self.held.values() if not h.attached)))
+
+    def _record(self, motion, *, merge=False):
+        self.cell.record(motion, coalesce=("arm", self.name) if merge else None,
+                         arm=self.name, goal=self.target.round(10).tolist())
+
+    def move(self, q, speed=1.0):
+        super().move(q, speed)
+        self._record("move")
+
+    def follow(self, path, mm_per_s, length_mm, *, on_tick=None):
+        self._pushing = True
+        try:
+            super().follow(path, mm_per_s, length_mm, on_tick=on_tick)
+        finally:
+            self._pushing = False
+        self._record("follow")
+
+    def hold(self, q, grip=None):
+        super().hold(q, grip)
+        self._record("hold", merge=True)
+
+    def gripper(self, angle, seconds=0.5):
+        self._pick_checked = False
+        super().gripper(angle, seconds)
+        self._record("gripper")
+
+    def pads(self):
+        return [p for p in hand_parts(round(float(self.actual[-1]), 5), self.cell.trim, self.cell.thickness)
+                if p[0] in ("pad", "jaw_pad")] + self._blade
+
+
+class MockCell:
+    """60Hz 제어 시계, 기하 접촉, 규칙 기반 안착."""
+
+    parking_yaw = 90.0
+
+    def __init__(self, cfg, faults=()):
+        self.cfg = cfg
+        self.z0 = cfg["plane_height"]
+        self.trim, self.thickness = finger_spec(cfg)
+        self.ticks = 0
+        self.recorder = None
+        self.movies, self.jobs = [], []
+        self.observed, self.track_bodies = {}, {}
+        self.commands = []
+        self._last_group = None
+        self._last_turn_tick = -2
+        self._turn_command = None
+        self._faults = tuple(faults)
+        self._counts = {}
+        self._fired = set()
+        self._belt = 0.0
+        self._riders = []
+        self._belt_bounds = self._bounds(cfg["belt"])
+        self._input_bounds = self._bounds(input_area(cfg))
+        self._turn = self.turn_angle = 0.0
+        self._done = 0
+        self.arms = {name: MockArm(name, self) for name in ("arm1", "arm2")}
+        self.meta, self.park_slot, self._boxes = {}, {}, {}
+        self._active = []
+        self.hidden_names = []
+        self._fixed = fixtures(cfg)
+        self._backgrounds = {}
+        self._cameras = {}
+        self._setup_cameras()
+        px, py = cfg["pile_zone_xy"]
+        for i, entry in enumerate(cfg["pile"]):
+            name = f"pile{i}"
+            size = box_size(cfg, entry)
+            yaw, pitch = map(math.radians, (entry["yaw"], entry.get("pitch_deg", 0.0)))
+            rot = rpy_matrix(0, pitch, yaw)
+            bottom = entry.get("z", entry.get("layer", 0) * cfg["box"]["size"][2])
+            half_z = np.abs(rot[2]) @ size / 2
+            self._add_box(name, entry, size, (px + entry["xy"][0], py + entry["xy"][1], self.z0 + bottom + half_z + 1), rot)
+        for name in self._active:
+            b = self.box(name)
+            if b.tilt < 1e-6:
+                self._lower(b)
+
+        if cfg.get("equipment_profile") != "basic":
+            known = known_products(cfg)
+            new = sorted({b["product"] for b in cfg["pile"]} - set(known))
+            extras = [(f"ref{p}", p, "top") for p in known]
+            for p in known:
+                x, y, z = product_size(cfg, p)
+                if y != z:
+                    extras.append((f"ref{p}s", p, "side"))
+                if "inspect" in cfg["cameras"] and len({x, y, z}) > 1 and barcode_scale(y, z) is not None:
+                    extras.append((f"ref{p}e", p, "front"))
+            extras.extend((f"hidden{p}", p, "none") for p in sorted({0, *new}))
+            for k, (name, p, face) in enumerate(extras):
+                self.park_slot[name] = k
+                if face == "none":
+                    self.hidden_names.append(name)
+                self._add_box(name, dict(product=p, barcode=face), product_size(cfg, p),
+                              self.parking(k, p), rot_z(math.radians(self.parking_yaw)))
+
+    def _add_box(self, name, entry, size, xyz, rot):
+        keys = ("product", "barcode", "damage", "damage_face")
+        self.meta[name] = {k: entry[k] for k in keys if k in entry} | {"size": tuple(size)}
+        self._boxes[name] = Box(name, entry["product"], np.asarray(xyz, float), rot, tuple(size), entry["barcode"])
+        if name.startswith("pile"):
+            self._active.append(name)
+
+    def record(self, action, *, coalesce=None, **data):
+        row = dict(action=action, **data)
+        if coalesce is not None and self._last_group == coalesce:
+            self.commands[-1] = row
+        else:
+            self.commands.append(row)
+        self._last_group = coalesce
+        return row
+
+    def _fault(self, event, name):
+        key = event, name
+        count = self._counts.get(key, 0) + 1
+        self._counts[key] = count
+        for i, fault in enumerate(self._faults):
+            if i not in self._fired and FAULTS[fault.kind] == event and fault.name in (name, "*") and fault.occurrence == count:
+                self._fired.add(i)
+                self.record("fault", kind=fault.kind, name=name, occurrence=count)
+                return fault
+        return None
+
+    @staticmethod
+    def _bounds(belt):
+        x = belt_center(belt)
+        return x - belt["length"] / 2, x + belt["length"] / 2, belt["width"] / 2
+
+    def _on_belt(self, b, margin=0, *, feed=False):
+        lo, hi, half = self._input_bounds if feed else self._belt_bounds
+        x, y = b.center[:2]
+        return lo - margin <= x <= hi + margin and abs(y) <= half + margin
+
+    def box(self, name):
+        if name in self.observed and name not in self.track_bodies:
+            return self.observed[name]
+        return self._boxes[self.track_bodies.get(name, name)]
+
+    def pile(self):
+        return [self._boxes[n] for n in self._active
+                if self._on_belt(self._boxes[n], 10, feed=True) and self._boxes[n].center[2] < self.z0 + 200]
+
+    def parking(self, k, product=None):
+        x = 360 + 55 * (k % 7)
+        h = product_size(self.cfg, product)[2] if product is not None else self.cfg["box"]["size"][2]
+        return x, -365 + 170 * (k // 7), resting_z(self.cfg, x, h)
+
+    def teleport(self, name, xyz, yaw=0.0, roll=0.0):
+        self.teleport_pose(name, xyz, rpy_matrix(roll, 0, yaw))
+
+    def teleport_pose(self, name, xyz, rot):
+        name = self.track_bodies.get(name, name)
+        for arm in self.arms.values():
+            arm.held.pop(name, None)
+        self._boxes[name] = replace(self._boxes[name], center=np.array(xyz, float), rot=np.array(rot, float))
+
+    def put_away(self, name):
+        x = 300 + 70 * (self._done % 6)
+        y = 330 + 60 * (self._done // 6)
+        self.teleport(name, (x, y, resting_z(self.cfg, x, self.box(name).size[2])), math.pi / 2)
+        self._done += 1
+        self._lower_stack()
+
+    @contextmanager
+    def clear_pile_for_reference_photos(self):
+        poses = {name: self._boxes[name] for name in self._active}
+        try:
+            for name, b in poses.items():
+                self.teleport_pose(name, b.center + [2000, 0, -1000], b.rot)
+            yield
+        finally:
+            self._boxes.update(poses)
+            self.wait(1)
+
+    @staticmethod
+    def _center_in(b, xy, size):
+        return all(abs(b.center[i] - xy[i]) <= size[i] / 2 for i in (0, 1))
+
+    def _on_table(self, b):
+        table = self.cfg.get("turntable")
+        return table and np.linalg.norm(b.center[:2] - table["center_xy"]) <= table["diameter"] / 2
+
+    def _plate_pitch(self, b):
+        plate = self.cfg.get("flip_plate")
+        if plate and self._center_in(b, plate["center_xy"], plate["size"]):
+            return math.radians(plate.get("incline", 0))
+        return 0.0
+
+    def _surface(self, b):
+        x, y = b.center[:2]
+        iso = self.cfg.get("isolation", {})
+        if self._on_belt(b, min(self.cfg["belt"].get("side_ledge_mm", 0), 10), feed=True) or self._on_table(b) or any(
+                self._center_in(b, t["xy"], iso["size"]) for t in iso.get("trays", ())):
+            return self.z0
+        plate = self.cfg.get("flip_plate")
+        if plate and self._center_in(b, plate["center_xy"], plate["size"]):
+            beta = self._plate_pitch(b)
+            # 가장 낮은 꼭짓점의 y에서 판 높이를 잰다.
+            edge = -self.cfg["belt"]["width"] / 2
+            local_low = -np.sign(b.rot[2]) * np.asarray(b.size) / 2
+            return self.z0 + max(0.0, edge - y - b.rot[1] @ local_low) * math.tan(beta)
+        return desk_z(self.cfg, x)
+
+    def _held_names(self):
+        return {name for arm in self.arms.values() for name in arm.held}
+
+    def _support(self, b, excluded):
+        z = self._surface(b)
+        for name in self._active:
+            if name == b.id or name in excluded:
+                continue
+            o = self._boxes[name]
+            if z < o.top <= b.bottom + 4 and _sep_axis_overlap(b.footprint(), o.footprint(), -1.5):
+                z = o.top
+        return z
+
+    def _lower(self, b, excluded=()):
+        dz = self._support(b, excluded) + 1 - b.bottom
+        self._boxes[b.id] = replace(b, center=b.center + [0, 0, dz]) if abs(dz) > 1e-6 else b
+
+    def _lower_stack(self):
+        held = self._held_names()
+        for b in sorted((self._boxes[n] for n in self._active if n not in held), key=lambda b: b.bottom):
+            if self.z0 + 3 < b.bottom < self.z0 + 180 and self._on_belt(b, feed=True):
+                self._lower(b, held)
+
+    def land(self, name, *, previous_up=None):
+        b = self._boxes[name]
+        beta = self._plate_pitch(b)
+        angle = math.acos(min(1.0, abs(b.rot[2, previous_up]))) if previous_up is not None else 0
+        roll = beta and angle > math.radians(26)
+        fault = self._fault("roll" if roll else "place", name)
+        rot = b.rot
+        if roll:
+            # 속 물건 없이 직사각형 단면의 무게중심이 모서리를 지나는 각을 쓴다.
+            lateral = np.abs(b.rot[1]).copy()
+            lateral[previous_up] = -1
+            side = int(np.argmax(lateral))
+            threshold = math.atan2(b.size[side], b.size[previous_up])
+            next_up = int(np.argmax(np.abs(b.rot[2])))
+            if next_up != previous_up and (fault or angle < threshold):
+                rot = rpy_matrix(math.pi / 2, 0, 0) @ rot
+        tilt = rpy_matrix(-beta, 0, 0)
+        rot = tilt @ _align_up(tilt.T @ rot, np.array([0.0, 0.0, 1.0]))
+        center = b.center + ([0, 22, 0] if fault and not roll else np.zeros(3))
+        self._lower(replace(b, center=center, rot=rot), self._held_names())
+        self._lower_stack()
+
+    def settle_box(self, name):
+        self._lower(self.box(name), self._held_names())
+
+    def _bind(self, arm, name, hand, stop, attached=False):
+        b = self._boxes[name]
+        inv = hand[:3, :3].T
+        arm.held[name] = Held(inv @ (b.center - hand[:3, 3]), inv @ b.rot, stop, int(np.argmax(np.abs(b.rot[2]))), attached)
+
+    def attach(self, arm, name):
+        name = self.track_bodies.get(name, name)
+        self._bind(arm, name, arm.links["gripper_link"], -math.inf, attached=True)
+
+    def release(self, name):
+        name = self.track_bodies.get(name, name)
+        for arm in self.arms.values():
+            if (held := arm.held.get(name)) and held.attached:
+                del arm.held[name]
+                self.land(name)
+
+    def grasp(self, arm, hand, jaw):
+        inv = hand[:3, :3].T
+        tip = finger_tip_z(self.trim)
+        held = self._held_names()
+        candidates = []
+        for name, b in self._boxes.items():
+            if name in held or np.max(np.abs(b.center - hand[:3, 3])) > 170:
+                continue
+            at = inv @ (b.center - hand[:3, 3])
+            rot = inv @ b.rot
+            half = np.abs(rot) @ b.size / 2
+            lo, hi = at - half, at + half
+            if not (lo[1] < 7 and hi[1] > -7 and lo[2] < tip + 16 and hi[2] > tip + 2):
+                continue
+            if not FIXED_FINGER_X - 6 <= lo[0] <= FIXED_FINGER_X + 9:
+                continue
+            if hi[0] - FIXED_FINGER_X > 68:
+                continue
+            stop = jaw_angle(float(hi[0] - FIXED_FINGER_X), self.trim)
+            if jaw <= stop <= arm.actual[-1] + math.radians(2):
+                score = abs(lo[0] - FIXED_FINGER_X) + abs(at[1]) * 0.08
+                candidates.append((score, name, stop))
+        if not candidates:
+            return
+        _, name, stop = min(candidates)
+        arm._pick_checked = True
+        fault = self._fault("pick", name)
+        if fault and fault.kind == "놓침":
+            return
+        if fault and fault.kind in ("함께 들림", "다른 상자를 집음"):
+            others = [n for n in self._active if n != name and n not in held]
+            other = fault.other or min(others, key=lambda n: np.linalg.norm(self.box(n).center - self.box(name).center), default=None)
+            if other in others:
+                self._bind(arm, other, hand, stop)
+                if fault.kind == "다른 상자를 집음":
+                    return
+        self._bind(arm, name, hand, stop)
+
+    def carry(self, arm, hand):
+        for name, held in arm.held.items():
+            b = self._boxes[name]
+            self._boxes[name] = replace(b, center=hand[:3, :3] @ held.center + hand[:3, 3], rot=hand[:3, :3] @ held.rot)
+        if len(self._active) > 1:
+            self._lower_stack()
+
+    def push(self, arm, prev, hand):
+        delta = hand[:3, 3] - prev[:3, 3]
+        if abs(delta[2]) > 0.3 * np.linalg.norm(delta[:2]) or np.linalg.norm(delta[:2]) < 1e-5 or hand[2, 2] < 0.96:
+            return
+        if hand[2, 3] + finger_tip_z(self.trim) > self.z0 + 150:
+            return
+        held = self._held_names()
+        boxes = [self._boxes[n] for n in self._active if n not in held and self._on_belt(self._boxes[n], 10, feed=True)]
+        moved = set()
+        for _, p, rot, half in arm.pads():
+            now = hand[:3, :3] @ p + hand[:3, 3]
+            old = prev[:3, :3] @ p + prev[:3, 3]
+            step = now - old
+            for b in boxes:
+                if b.id in moved or np.max(np.abs(now - b.center)) > 110:
+                    continue
+                inv = b.rot.T
+                extent = np.asarray(b.size) / 2 + np.abs(inv @ hand[:3, :3] @ rot) @ half
+                rel, before = inv @ (now - b.center), inv @ (old - b.center)
+                if np.all(np.abs(rel) < extent) and np.any(np.abs(before) >= extent - 0.4):
+                    self._boxes[b.id] = replace(b, center=b.center + [step[0], step[1], 0])
+                    moved.add(b.id)
+        if moved:
+            self._lower_stack()
+
+    def belt_run(self, direction):
+        held = self._held_names()
+        self._riders = [n for n in self._active if n not in held and self._on_belt(self._boxes[n], 3)]
+        fault = next((f for n in self._riders if (f := self._fault("belt", n))), None)
+        self._belt = direction * self.cfg["belt"]["speed"] / 60 * (0.12 if fault else 1)
+        self.record("belt", direction=direction)
+
+    def belt_stop(self):
+        self._belt = 0.0
+        self.record("belt", direction=0)
+
+    def _belt_tick(self):
+        held = self._held_names()
+        for n in self._riders:
+            b = self._boxes[n]
+            if n not in held and self._on_belt(b, 3) and b.bottom >= self.z0 - 3:
+                self._boxes[n] = replace(b, center=b.center + [self._belt, 0, 0])
+
+    def turn_to(self, deg):
+        if (table := self.cfg.get("turntable")) and self._turn != deg:
+            center = np.array([*table["center_xy"], self.z0])
+            rot = rot_z(math.radians(deg - self._turn))
+            held = self._held_names()
+            for b in self._boxes.values():
+                if b.id not in held and abs(b.bottom - self.z0) < 4 and self._on_table(b):
+                    self._boxes[b.id] = replace(b, center=center + rot @ (b.center - center), rot=rot @ b.rot)
+        if self._last_turn_tick + 1 == self.ticks and self._turn_command is not None:
+            self._turn_command["goal"] = float(deg)
+        else:
+            self._turn_command = self.record("turn", goal=float(deg))
+        self._last_turn_tick = self.ticks
+        self._turn = deg
+
+    def tick(self):
+        if self._belt:
+            self._belt_tick()
+        if self.recorder is not None:
+            self.recorder.on_tick()
+        self.ticks += 1
+        for listener in (*self.movies, *self.jobs):
+            listener.on_tick()
+
+    def wait(self, seconds):
+        n = round(seconds * 60)
+        if not (self._belt or self.recorder or self.movies or self.jobs):
+            self.ticks += n
+            return
+        for _ in range(n):
+            self.tick()
+
+    def _setup_cameras(self):
+        cfg = self.cfg
+        offset = np.array([0, 0, self.z0])
+        for name, c in cfg["cameras"].items():
+            if name == "top":
+                c = c | cfg.get("test_top_mount", {})
+            if "mount" in c:
+                self._cameras[name] = _camera(c["eye"], c["target"], c["hfov"], c["resolution"], c["up"]) | {"mount": c["mount"]}
+            elif "eye" in c:
+                self.add_fixed_camera(name, c["eye"] + offset, c["target"] + offset,
+                                      c["hfov"], c["resolution"], up=c.get("up", (0, 0, 1)))
+                self._cameras[name]["near"] = c.get("clip_near", 0.01) * 1000
+
+        views = {"overview": cfg["view"] | {"hfov": 50}}
+        views.update({f"movie_{n}": v for n, v in cfg.get("movie_views", {}).items()})
+        for n, v in views.items():
+            self.add_fixed_camera(n, v["eye"] + offset, v["target"] + offset, v["hfov"], (1280, 720), up=(0, 0, 1))
+        if self.belt_slope()["downhill_deg"]:
+            x = belt_center(cfg["belt"])
+            up = -np.array(self.belt_slope()["gravity"])
+            self.add_fixed_camera("belt_side", (x, -900, self.z0), (x, 0, self.z0), 34, (1280, 480), up=up)
+        if cfg.get("advance_for_room"):
+            x, y = cfg["pile_zone_xy"]
+            self.add_fixed_camera("pile_side", (x - 110, y - 390, self.z0 + 135),
+                                  (x, y, self.z0 + 45), 39, (960, 640), up=(0, 0, 1))
+
+    def add_fixed_camera(self, name, eye, target, hfov, resolution, *, up):
+        self._cameras[name] = _camera(eye, target, hfov, resolution, up)
+        self._backgrounds = {key: value for key, value in self._backgrounds.items() if key[0] != name}
+
+    def has_camera(self, name):
+        return name in self._cameras
+
+    def camera_model(self, cam):
+        camera = self._cameras[cam].copy()
+        if mount := camera.pop("mount", None):
+            hand = self.arms[mount].links["gripper_link"]
+            for k in ("eye", "look", "up"):
+                camera[k] = hand[:3, :3] @ camera[k]
+            camera["eye"] += hand[:3, 3]
+        return camera
+
+    def shoot(self, cam, depth=False, segment=False, subframes=16, res=None):
+        camera = self.camera_model(cam)
+        camera["res"] = key_res = tuple(res or camera["res"])
+        self.record("shoot", camera=cam, res=key_res, depth=depth, segment=segment)
+        labels = {}
+        if self._fault("shoot", cam):
+            frame = Frame(camera)
+            frame.rgb[:] = 0
+            return frame.result(depth, segment, labels)
+        key = cam, key_res
+        fixed = "mount" not in self._cameras[cam]
+        background = self._backgrounds.get(key)
+        if background is None:
+            background = Frame(camera)
+            for solid in self._fixed:
+                background.draw(solid)
+            if fixed:
+                if len(self._backgrounds) == 4:
+                    del self._backgrounds[next(iter(self._backgrounds))]
+                self._backgrounds[key] = background
+        frame = Frame(camera, background) if fixed else background
+        for i, (name, b) in enumerate(self._boxes.items(), 1):
+            m = self.meta[name]
+            tex = textures(b.product, b.size, b.barcode, m.get("damage"), m.get("damage_face"))
+            frame.draw(Solid(b.center, b.size, rot=b.rot, instance=i, textures=tex))
+            labels[i] = f"/World/Boxes/{name}/Mesh"
+        for arm in self.arms.values():
+            jaw = np.eye(4)
+            jaw[:3, :3] = rot_z(float(arm.actual[-1]))
+            links = arm.links | {"moving_jaw_so101_v1_link": arm.links["gripper_link"] @ jaw_origin() @ jaw}
+            color = (196, 199, 204) if arm.name == "arm1" else (56, 59, 65)
+            for link, parts in collision_boxes(self.trim, self.thickness).items():
+                t = links[link]
+                for _, center, size, _ in parts:
+                    frame.draw(Solid(t[:3, :3] @ center + t[:3, 3], size, color, t[:3, :3]))
+        return frame.result(depth, segment, labels)
+
+    def belt_slope(self):
+        return geometry(self.cfg["belt"], self.z0)
+
+    def close(self, exit_code=0):
+        """모의 셀에는 종료할 외부 장비가 없다."""
