@@ -670,15 +670,16 @@ def main(argv=None):
     flow.log("실행 환경", MODE, cell=MODE)
     try:
         MockLineFlow(cfg, cell=cell).run()
-        path = flow.OUT / "summary.json"
-        summary = json.loads(path.read_text(encoding="utf-8"))
-        summary["cell"] = MODE
-        for i, fault in enumerate(cell._faults):
-            if i not in cell._fired:
-                flow.log("실패 넣기", f"일어나지 않음: {fault}", fired=False)
-        summary["mock_faults_fired"] = [i in cell._fired for i in range(len(cell._faults))]
-        path.write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
     finally:
+        path = flow.OUT / "summary.json"
+        if path.exists():
+            summary = json.loads(path.read_text(encoding="utf-8"))
+            summary["cell"] = MODE
+            for i, fault in enumerate(cell._faults):
+                if i not in cell._fired:
+                    flow.log("실패 넣기", f"일어나지 않음: {fault}", fired=False)
+            summary["mock_faults_fired"] = [i in cell._fired for i in range(len(cell._faults))]
+            path.write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
         (flow.OUT / "commands.json").write_text(
             json.dumps(dict(cell=MODE, commands=cell.commands), ensure_ascii=False, indent=1), encoding="utf-8")
         flow.open_log().file.close()

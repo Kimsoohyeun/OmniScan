@@ -271,6 +271,18 @@ def box_answer(cell: CellPort, name: str) -> dict | None:
     return entry
 
 
+CAMERA_DOWN_STREAK = 3
+
+
+class CameraDown(Exception):
+    """같은 카메라가 재촬영까지 연속 실패해 공정을 멈추고 사람을 불러야 할 때 일으킨다."""
+
+    def __init__(self, camera: str, failures: int = CAMERA_DOWN_STREAK) -> None:
+        self.camera = camera
+        self.failures = failures
+        super().__init__(f"{camera} 카메라가 연속 {failures}번 빈 영상을 돌려주어 중단한다. 카메라를 확인하세요")
+
+
 # ---- 동작 ----
 class Flow:
     @staticmethod
@@ -291,6 +303,8 @@ class Flow:
         self.col_boxes = collision_boxes(self.finger_trim, self.finger_thickness)
         self.grip_h = self.size[2] - self.depth + GRIP_DEPTH  # 기본 크기 박스의 바닥에서 잡는 점까지
         self.held: dict[str, tuple[float, float]] = {}  # 든 박스 -> (두 손가락 사이 폭, 박스 바닥에서 잡는 점까지). 집을 때 잰다
+        self._arm_holding: dict[str, str] = {}  # 팔 이름 -> 현재 쥐고 있는 박스 이름
+        self._camera_fail_streak: dict[str, int] = {}  # 카메라 이름 -> 재촬영까지 연속 실패 횟수
         self.tray = Tray(cfg["tray"]["size"][0] / 2, self.z0, self.z0 + cfg["tray"]["wall_height"]) if cfg.get("tray") else None
         self.scan_yaw = math.pi / 2  # 스캔 슬롯에 놓을 때 박스 길이 방향
         self.slot_name = "스캔 슬롯"
@@ -341,8 +355,28 @@ class Flow:
     def tcp_of(self, name: str) -> np.ndarray:
         return self.grip_offset(self.held_dims(name)[0])
 
+    def is_holding(self, arm_name: str) -> bool:
+        """이 팔이 지금 상자를 쥐고 있는지 돌려준다."""
+        return arm_name in getattr(self, "_arm_holding", {})
+
+    def _set_holding(self, arm_name: str, box_name: str) -> None:
+        holding = getattr(self, "_arm_holding", None)
+        if holding is None:
+            holding = {}
+            self._arm_holding = holding
+        holding[arm_name] = box_name
+
+    def _clear_holding(self, arm_name: str) -> None:
+        holding = getattr(self, "_arm_holding", None)
+        if holding is not None:
+            holding.pop(arm_name, None)
+
     def let_go(self, name: str) -> None:
         self.held.pop(name, None)
+        holding = getattr(self, "_arm_holding", None)
+        if holding is not None:
+            for arm_name in [k for k, v in holding.items() if v == name]:
+                holding.pop(arm_name, None)
 
     def answer(self, name: str) -> dict | None:
         """상자의 시뮬레이션 정답(상품·바코드·파손). 정답이 없으면 None."""
@@ -421,6 +455,7 @@ class Flow:
                 hold = lambda p: arm.kin.solve_down(p, g.finger_yaw, tcp_hold)  # noqa: E731
                 arm.line(hold, at - f * FIXED_GAP, at, 20)  # 고정 손가락을 박스 면에 붙인다
                 self.cell.gripping(arm, name)
+                self._set_holding(arm.name, name)
                 arm.gripper(CLOSED, 0.6)
                 arm.wait(0.3)
                 self.last_grasp_point = at.copy()
@@ -470,6 +505,7 @@ class Flow:
                 return box_in_grip
             self.stats["pick_retries"] += 1
             arm.gripper(self.jaw_angle(open_width), 0.4)
+            self._clear_holding(arm.name)
             now = arm.kin.grip(arm.target[:-1], tcp_open)[:3, 3]
             arm.line(lambda p: arm.kin.solve_down(p, g.finger_yaw, tcp_open), now, above, 60)
             self.cell.wait(0.5)
@@ -697,14 +733,30 @@ class Flow:
 
     # -- Stage 2 --
     def _shoot_usable(self, cam: str, **kwargs) -> tuple[dict, bool]:
-        """영상을 찍어 쓸 수 없는 사진(거의 한 가지 값)이면 한 번만 다시 찍는다. 반환: (촬영 결과, 쓸 수 있는가)."""
+        """영상을 찍어 쓸 수 없는 사진(거의 한 가지 값)이면 한 번만 다시 찍는다. 반환: (촬영 결과, 쓸 수 있는가).
+
+        같은 카메라가 재촬영까지 연속 CAMERA_DOWN_STREAK번 실패하면 CameraDown을 일으킨다.
+        한 번이라도 제대로 찍히면 그 카메라의 연속 실패 횟수를 0으로 되돌린다.
+        """
+        streaks = getattr(self, "_camera_fail_streak", None)
+        if streaks is None:
+            streaks = {}
+            self._camera_fail_streak = streaks
         shot = self.cell.shoot(cam, **kwargs)
         if not is_unusable_image(shot.get("rgb")):
+            streaks[cam] = 0
             return shot, True
         log("촬영", f"{cam} 카메라 영상이 비어 있어 한 번 다시 찍는다", camera=cam, reason="unusable_photo")
         shot = self.cell.shoot(cam, **kwargs)
         if not is_unusable_image(shot.get("rgb")):
+            streaks[cam] = 0
             return shot, True
+        streak = streaks.get(cam, 0) + 1
+        streaks[cam] = streak
+        if streak >= CAMERA_DOWN_STREAK:
+            log("촬영", f"{cam} 카메라가 연속 {streak}번 빈 영상을 돌려주어 중단한다",
+                camera=cam, failures=streak, reason="camera_down")
+            raise CameraDown(cam, streak)
         log("촬영", f"{cam} 카메라 재촬영도 비어 있어 보지 못함으로 남긴다", camera=cam, reason="unusable_photo")
         return shot, False
 

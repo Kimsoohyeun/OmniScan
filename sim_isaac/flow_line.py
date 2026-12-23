@@ -79,10 +79,10 @@ if __name__ == "__main__":
 
 if __package__:
     from . import flow
-    from .flow import CLEAR_ABOVE, CLOSED, FIXED_GAP, MATCH_THRESHOLD, OPEN_GAP, decode, flatten_face, log, save
+    from .flow import CLEAR_ABOVE, CLOSED, FIXED_GAP, MATCH_THRESHOLD, OPEN_GAP, CameraDown, decode, flatten_face, log, save
 else:
     import flow
-    from flow import CLEAR_ABOVE, CLOSED, FIXED_GAP, MATCH_THRESHOLD, OPEN_GAP, decode, flatten_face, log, save
+    from flow import CLEAR_ABOVE, CLOSED, FIXED_GAP, MATCH_THRESHOLD, OPEN_GAP, CameraDown, decode, flatten_face, log, save
 if __name__ == "__main__":
     flow.configure_cli(_cli_argv)
     flow.open_log()
@@ -540,9 +540,13 @@ class LineFlow(Stage1Planning, flow.Flow):
         """상부 카메라 RGB+깊이를 새로 찍어 벨트 위 박스를 인지한다 (캐시하지 않음).
         기본 구성의 model 경로는 정답과 대응되지 않는 관측도 동작 후보에 포함한다."""
         gt_boxes = self.belt_boxes()
-        t0 = time.perf_counter()
-        shot = self.cell.shoot("top", depth=True, segment=True)
-        t_render = time.perf_counter() - t0
+        while True:
+            t0 = time.perf_counter()
+            shot, usable = self._shoot_usable("top", depth=True, segment=True)
+            t_render = time.perf_counter() - t0
+            if usable:
+                break
+            self.cell.wait(0.2)
         rgb = shot["rgb"]
         depth_mm = np.where(np.isfinite(shot["depth"]), shot["depth"] * 1000.0, 0.0).astype(np.float32)
         noisy_depth = perc.astra_noise(depth_mm, self._perc_rng, self.cfg.get("depth_sigma_scale", 1.0))
@@ -689,8 +693,8 @@ class LineFlow(Stage1Planning, flow.Flow):
     # -- 영상 --
     @contextlib.contextmanager
     def film(self, name: str, cam: str, every: int, res=(640, 360)):
-        """이 구간을 영상으로 찍는다 (--no-movie면 찍지 않는다)."""
-        if extra.no_movie:
+        """이 구간을 영상으로 찍는다 (--no-movie거나 그 카메라가 없으면 찍지 않는다)."""
+        if extra.no_movie or not self.cell.has_camera(cam):
             yield None
             return
         self.clips += 1
@@ -1058,6 +1062,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         arm.line(lambda p: pose(p, tcp_open), above, at, 60)
         arm.line(lambda p: pose(p, tcp_hold), side, at, 20)
         self.cell.gripping(arm, name)
+        self._set_holding(arm.name, name)
         arm.gripper(CLOSED, 0.6)
         arm.wait(0.3)
         b = self.cell.box(name)
@@ -1095,6 +1100,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         roll90 = np.array([[1, 0, 0], [0, 0, 1], [0, -1, 0]])
         goal = replace(b, center=pivot + roll90 @ (b.center - pivot), rot=roll90 @ b.rot)
         self.cell.placed(arm, name, goal, "plate")
+        self._clear_holding(arm.name)
         arm.wait(ROLL_OPEN_WAIT)
         after = [round(box_rolled())]
         a = math.radians(limit)
@@ -1920,8 +1926,9 @@ class LineFlow(Stage1Planning, flow.Flow):
         self._inspect_dirty = True
         self.stats["dropped"] += 1
         self.release_attach(name)
-        for arm in self.cell.arms.values():
+        for arm_name, arm in self.cell.arms.items():
             arm.gripper(self.jaw_angle(OPEN_GAP), 0.3)
+            self._clear_holding(arm_name)
             arm.park()
         self.cell.wait(1.0)
         log("떨어뜨림", f"{name}을 {phase}에 놓침. 사람이 치운 것으로 처리", box=name, at=self.cell.box(name).center)
@@ -3706,8 +3713,47 @@ class LineFlow(Stage1Planning, flow.Flow):
                      f"(위+비가림 {n_up}/{len(self.input_boxes)}개, 촬영 {frame_i}장, 카메라 {cam_mode})",
             reads=n_read, total=len(self.input_boxes), up_uncovered=n_up, frames=frame_i, cam_mode=cam_mode)
 
+    def _handle_camera_down(self, error: CameraDown) -> None:
+        """카메라가 연속 실패해 중단할 때 벨트를 멈추고 비어 있는 팔만 대기 자세로 돌린 뒤 결과를 남긴다."""
+        self.cell.belt_stop()
+        if hasattr(self.cell, "jobs"):
+            self.cell.jobs.clear()
+        if hasattr(self.cell, "movies"):
+            self.cell.movies.clear()
+        holding_arms: list[str] = []
+        parked_arms: list[str] = []
+        for arm_name, arm in self.cell.arms.items():
+            if self.is_holding(arm_name):
+                holding_arms.append(arm_name)
+                continue
+            try:
+                arm.park()
+                parked_arms.append(arm_name)
+            except Exception as park_error:  # 한 팔이 실패해도 다른 팔을 비키고 결과를 남긴다
+                log("중단", f"{arm_name}를 대기 자세로 보내지 못함: {park_error}", arm=arm_name, reason="camera_down")
+        held_note = f" ({', '.join(holding_arms)}는 상자를 쥐고 있어 그대로 둠)" if holding_arms else ""
+        log("중단", f"{error.camera} 카메라가 연속 {error.failures}번 빈 영상을 돌려주어 공정을 멈추고 사람을 부른다{held_note}",
+            camera=error.camera, failures=error.failures, holding_arms=holding_arms, parked_arms=parked_arms, reason="camera_down")
+        self.finish_run(stopped={
+            "reason": "camera_down",
+            "camera": error.camera,
+            "failures": error.failures,
+            "holding_arms": holding_arms,
+            "message": str(error),
+        })
+
     # -- 전체 --
     def run(self) -> None:
+        try:
+            self._run()
+        except CameraDown as error:
+            self._handle_camera_down(error)
+            raise
+
+    def _run(self) -> None:
+        missing = [cam for cam in ("top", "wrist", "inspect", "table") if cam in self.cfg["cameras"] and not self.cell.has_camera(cam)]
+        if missing:
+            raise RuntimeError(f"판단에 쓰는 카메라가 없습니다: {', '.join(missing)}. 연결을 확인하고 다시 시작하세요")
         initial_pile = self.cell.pile()
         self._remember_boxes(initial_pile)
         if self.cfg["belt"].get("measure_drift"):
@@ -3732,10 +3778,13 @@ class LineFlow(Stage1Planning, flow.Flow):
         if self.cell.has_camera("belt_side"):
             log("경사", "벨트 기준 중력과 양 끝 높이 차", **self.cell.belt_slope())
             save("belt_side.png", self.cell.shoot("belt_side")["rgb"])
-        save("start_top.png", self.cell.shoot("top")["rgb"])
+        shot, usable = self._shoot_usable("top")
+        if usable:
+            save("start_top.png", shot["rgb"])
         if self.cell.has_camera("pile_side"):
             save("start_pile_side.png", self.cell.shoot("pile_side")["rgb"])
-        save("start_overview.png", self.cell.shoot("overview")["rgb"])
+        if self.cell.has_camera("overview"):
+            save("start_overview.png", self.cell.shoot("overview")["rgb"])
         if self.cell.has_camera("assist"):
             save("start_assist.png", self.cell.shoot("assist")["rgb"])
         if not self.baseline and not self.stage1_only:
@@ -3949,7 +3998,9 @@ class LineFlow(Stage1Planning, flow.Flow):
             if not todo and not line_done:
                 line_done = True
                 line_movie.__exit__(None, None, None)
-                save("lined_up_top.png", self.cell.shoot("top")["rgb"])
+                lined_top, lined_top_ok = self._shoot_usable("top")
+                if lined_top_ok:
+                    save("lined_up_top.png", lined_top["rgb"])
                 if self.cell.has_camera("assist"):
                     save("lined_up_assist.png", self.cell.shoot("assist")["rgb"])
                 log("Stage 1", f"한 줄로 늘어놓기 끝: {sorted((round(float(b.center[0])), b.id) for b in boxes)}")
@@ -4082,8 +4133,9 @@ class LineFlow(Stage1Planning, flow.Flow):
             self.outcome(name, "실패", str(error))
         else:
             self.outcomes[pending].update(result="실패", note=str(error))
-        for a in self.cell.arms.values():
+        for arm_name, a in self.cell.arms.items():
             a.gripper(self.jaw_angle(OPEN_GAP), 0.3)
+            self._clear_holding(arm_name)
             a.park()
         self.release_attach(name)
         self.let_go(name)
@@ -4118,7 +4170,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             self.cell.wait(0.3)
         self.cell.arms["arm2"].park()
 
-    def finish_run(self) -> None:
+    def finish_run(self, *, stopped: dict | None = None) -> None:
         self.stats["input_boxes"] = len(self.input_boxes)
         self.stats["sim_s"] = round(getattr(self.cell, "ticks", 0) / 60, 1)  # 셀이 일한 시간 (시뮬레이션 시계)
         self.stats["lined_up_boxes"] = len(self.stage1_lined)
@@ -4127,10 +4179,12 @@ class LineFlow(Stage1Planning, flow.Flow):
         if not self.baseline:
             self.stats["first_pass_reads"] = sum(bool(self.first_pass_reads.get(n, False)) for n in self.input_boxes)
             self.stats["final_reads"] = sum(bool(self.final_barcode_reads.get(n, False)) for n in self.input_boxes)
-        if not self.baseline and not self.stage1_only:
-            self.recognize_hidden()
-        self.cell.wait(0.3)  # 치운 박스의 자리가 렌더에 반영되게
-        save("end_overview.png", self.cell.shoot("overview")["rgb"])
+        if stopped is None:
+            if not self.baseline and not self.stage1_only:
+                self.recognize_hidden()
+            self.cell.wait(0.3)  # 치운 박스의 자리가 렌더에 반영되게
+            if self.cell.has_camera("overview"):
+                save("end_overview.png", self.cell.shoot("overview")["rgb"])
         left = [b.id for b in self.belt_boxes()]
         kpi_tail = (
             f", 기준선 읽힘 {self.stats.get('baseline_reads', 0)}/{self.stats['input_boxes']} "
@@ -4156,6 +4210,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             "first_pass_reads": self.first_pass_reads,
             "final_barcode_reads": self.final_barcode_reads,
         }
+        if stopped is not None:
+            summary["stopped"] = stopped
         if self.baseline:
             summary["baseline"] = self.baseline_details
         (flow.OUT / "summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=1, default=flow._jsonable), encoding="utf-8")

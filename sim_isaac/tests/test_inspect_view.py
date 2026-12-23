@@ -255,7 +255,7 @@ class InspectViewFlowTests(unittest.TestCase):
         self.line.cfg["belt"] = {}
         self.line.baseline = self.line.stage1_only = False
         self.line.push_lookahead = 0
-        self.line.cell.has_camera = lambda name: name == "inspect"
+        self.line.cell.has_camera = lambda name: name in ("inspect", "overview")
         calls = []
         self.line.setup_db = Mock(side_effect=lambda: calls.append("DB 캐시"))
         self.line.empty_turntable = Mock()

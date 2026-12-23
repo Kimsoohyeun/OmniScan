@@ -159,7 +159,7 @@ class UnusablePhotoFlowTests(unittest.TestCase):
         line.outcome = Mock()
         line.reinduct = Mock()
 
-    def test_shoot_usable_retries_once_then_gives_up(self) -> None:
+    def test_shoot_usable_retries_once_then_gives_up_and_raises_camera_down_on_three(self) -> None:
         self.line.cell.shoot.side_effect = [{"rgb": self.blank}, {"rgb": self.good}]
         with patch.object(self.module.flow, "log"):
             shot, usable = self.line._shoot_usable("wrist", subframes=24)
@@ -167,11 +167,94 @@ class UnusablePhotoFlowTests(unittest.TestCase):
             self.assertIs(shot["rgb"], self.good)
             self.assertEqual(self.line.cell.shoot.call_count, 2)
 
+            # 재촬영까지 실패 1회·2회는 보지 못함으로 넘기고, 정상 1회가 나오면 0으로 되돌린다
             self.line.cell.shoot.reset_mock()
-            self.line.cell.shoot.side_effect = [{"rgb": self.blank}, {"rgb": self.blank}, {"rgb": self.good}]
-            _, usable2 = self.line._shoot_usable("wrist", subframes=24)
-            self.assertFalse(usable2)
-            self.assertEqual(self.line.cell.shoot.call_count, 2)
+            self.line.cell.shoot.side_effect = [
+                {"rgb": self.blank}, {"rgb": self.blank},  # 실패 1
+                {"rgb": self.blank}, {"rgb": self.blank},  # 실패 2
+                {"rgb": self.good},                         # 회복 → 0
+                {"rgb": self.blank}, {"rgb": self.blank},  # 다시 실패 1
+                {"rgb": self.blank}, {"rgb": self.blank},  # 다시 실패 2
+                {"rgb": self.blank}, {"rgb": self.blank},  # 다시 실패 3 → CameraDown
+            ]
+            self.assertFalse(self.line._shoot_usable("wrist", subframes=24)[1])
+            self.assertFalse(self.line._shoot_usable("wrist", subframes=24)[1])
+            self.assertTrue(self.line._shoot_usable("wrist", subframes=24)[1])
+            self.assertFalse(self.line._shoot_usable("wrist", subframes=24)[1])
+            self.assertFalse(self.line._shoot_usable("wrist", subframes=24)[1])
+            with self.assertRaises(self.module.CameraDown) as ctx:
+                self.line._shoot_usable("wrist", subframes=24)
+            self.assertEqual(ctx.exception.camera, "wrist")
+            self.assertEqual(ctx.exception.failures, 3)
+            self.assertNotIsInstance(ctx.exception, RuntimeError)
+
+    def test_camera_down_stops_belt_parks_only_free_arm_and_keeps_pending_exit(self) -> None:
+        arm1 = SimpleNamespace(name="arm1", park=Mock())
+        arm2 = SimpleNamespace(name="arm2", park=Mock())
+        line = self.module.LineFlow.__new__(self.module.LineFlow)
+        line.cfg = {"belt": {}, "cameras": {}}
+        line.baseline = False
+        line.stage1_only = False
+        line.push_lookahead = 0
+        line.input_boxes = ["pile0", "pile1"]
+        line.stage1_lined = {"pile0"}
+        line._stage1_ticks = 0
+        line.first_pass_reads = {}
+        line.final_barcode_reads = {}
+        line.outcomes = [{"box": "pile0", "result": "배출 대기", "note": "벨트 끝으로 내보냄"}]
+        line._pending_exits = {"pile0": 0}
+        line.holds = []
+        line.stats = dict.fromkeys(
+            ("scanned", "picks", "line_picks", "pick_retries", "attached", "pushes", "belt_moves",
+             "rolls", "roll_fails", "straightened", "misplaced", "replaced", "handed_off", "dropped",
+             "failed", "pick_successes", "pick_attempts", "stage1_pick_successes", "stage1_pick_attempts",
+             "double_picks", "human_removed"),
+            0,
+        )
+        line._arm_holding = {"arm2": "pile1"}
+        line.cell = SimpleNamespace(
+            arms={"arm1": arm1, "arm2": arm2},
+            ticks=120,
+            jobs=[object()],
+            movies=[object()],
+            pile=Mock(return_value=[]),
+            belt_stop=Mock(),
+            has_camera=Mock(return_value=False),
+            shoot=Mock(return_value={"rgb": self.good}),
+        )
+        line._remember_boxes = Mock()
+        line.setup_db = Mock()
+        line.empty_turntable = Mock()
+        line.film = lambda *a, **kw: nullcontext()
+        line.belt_boxes = Mock(return_value=[])
+        line.run_line = Mock(side_effect=self.module.CameraDown("inspect", 3))
+
+        with TemporaryDirectory() as tmp, \
+                patch.object(self.module.flow, "OUT", Path(tmp), create=True), \
+                patch.object(self.module, "save"), \
+                patch.object(self.module, "log"), \
+                patch.object(self.module.extra, "only", None):
+            with self.assertRaises(self.module.CameraDown):
+                line.run()
+            summary = json.loads((Path(tmp) / "summary.json").read_text(encoding="utf-8"))
+
+        line.cell.belt_stop.assert_called_once()
+        arm1.park.assert_called_once()
+        arm2.park.assert_not_called()
+        self.assertEqual(line.cell.jobs, [])
+        self.assertEqual(line.cell.movies, [])
+        self.assertEqual(summary["stopped"]["reason"], "camera_down")
+        self.assertEqual(summary["stopped"]["camera"], "inspect")
+        self.assertEqual(summary["stopped"]["failures"], 3)
+        self.assertEqual(summary["stopped"]["holding_arms"], ["arm2"])
+        self.assertEqual(summary["outcomes"][0]["result"], "배출 대기")
+
+    def test_missing_decision_camera_refuses_to_start(self) -> None:
+        line = self.module.LineFlow.__new__(self.module.LineFlow)
+        line.cfg = {"cameras": {"top": {}, "wrist": {}, "inspect": {}}, "belt": {}}
+        line.cell = SimpleNamespace(has_camera=lambda name: name != "inspect")
+        with self.assertRaisesRegex(RuntimeError, "inspect"):
+            line.run()
 
     def test_wrist_read_unusable_skips_seen_flats_and_holds_box(self) -> None:
         pose = SimpleNamespace(q=np.zeros(5), angle=0.0, dist=140.0, px_per_bar=4.5)
@@ -274,26 +357,30 @@ class UnusablePhotoFlowTests(unittest.TestCase):
 
 
 class ContinuousBlankMockCellTests(unittest.TestCase):
-    """모의 셀 감싸기로 손목·검사 카메라가 계속 까만 경우를 확인한다 (SO101 모델 필요)."""
+    """모의 셀 감싸기로 카메라가 계속 까만 경우(중단)와 한두 장만 까만 경우(이어 진행)를 확인한다."""
 
-    def test_continuous_blank_wrist_and_inspect_never_crash_or_normal_or_damage(self) -> None:
+    def test_continuous_blank_stops_with_camera_down_and_transient_blanks_continue(self) -> None:
         if not (FIXTURES / "so101_new_calib.urdf").exists():
             self.skipTest("SO101 테스트 픽스처가 없습니다")
         from sim_isaac.mock_cell import MockCell
         from sim_isaac.config import load_config
 
-        class AlwaysBlankMockCell(MockCell):
-            """특정 카메라의 RGB 촬영을 계속 빈 영상으로 돌려주는 시험용 감싸기."""
+        class BlankFaultMockCell(MockCell):
+            """특정 카메라의 RGB 촬영을 계속 또는 지정한 횟수만 빈 영상으로 돌려주는 시험용 감싸기."""
 
-            def __init__(self, cell_cfg: dict, blank_cam: str) -> None:
+            def __init__(self, cell_cfg: dict, blank_cam: str, max_blanks: int | None = None) -> None:
                 super().__init__(cell_cfg)
                 self._blank_cam = blank_cam
+                self._max_blanks = max_blanks
+                self._blanks_sent = 0
                 self.armed = False
 
             def shoot(self, cam: str, depth: bool = False, segment: bool = False, subframes: int = 16, res=None) -> dict:
                 shot = super().shoot(cam, depth=depth, segment=segment, subframes=subframes, res=res)
                 if self.armed and cam == self._blank_cam and not segment:
-                    return {**shot, "rgb": np.zeros_like(shot["rgb"])}
+                    if self._max_blanks is None or self._blanks_sent < self._max_blanks:
+                        self._blanks_sent += 1
+                        return {**shot, "rgb": np.zeros_like(shot["rgb"])}
                 return shot
 
         class ColorFeatures:
@@ -302,9 +389,17 @@ class ContinuousBlankMockCellTests(unittest.TestCase):
                 hist = cv2.calcHist([hsv], [0, 1, 2], mask.astype(np.uint8), [12, 4, 4], [0, 180, 0, 256, 0, 256]).ravel()
                 return np.sqrt(hist / max(1.0, hist.sum()))
 
-        cfg = load_config("workcell_stage2_fast.yaml")
-        cfg["products"] = {2: cfg["products"][2]}
-        cfg["pile"] = [dict(type="small", product=2, xy=[117, 0], layer=0, yaw=0, barcode="top")]
+        cfg_one = load_config("workcell_stage2_fast.yaml")
+        cfg_one["products"] = {2: cfg_one["products"][2]}
+        cfg_one["pile"] = [dict(type="small", product=2, xy=[117, 0], layer=0, yaw=0, barcode="top")]
+
+        cfg_three = load_config("workcell_stage2_fast.yaml")
+        cfg_three["products"] = {2: cfg_three["products"][2]}
+        cfg_three["pile"] = [
+            dict(type="small", product=2, xy=[-38, 0], layer=0, yaw=0, barcode="top"),
+            dict(type="small", product=2, xy=[35, 0], layer=0, yaw=0, barcode="top"),
+            dict(type="small", product=2, xy=[117, 0], layer=0, yaw=0, barcode="top"),
+        ]
 
         flow = flow_line.flow
         saved = (flow.args, flow.OUT, flow_line.args, flow_line.extra)
@@ -313,45 +408,74 @@ class ContinuousBlankMockCellTests(unittest.TestCase):
                     patch.dict(os.environ, {"SO101_DIR": str(FIXTURES)}), \
                     patch.object(flow, "Features", ColorFeatures):
                 shared_cache = Path(tmp) / "shared_reference_photos.pkl"
-                for blank_cam, since in (("wrist", "run_line"), ("inspect", "run_line"), ("inspect", "setup_db")):
-                    with self.subTest(blank_cam=blank_cam, since=since), patch.object(flow, "_logger", None):
-                        out = Path(tmp) / f"blank_{blank_cam}_{since}"
-                        flow_line.configure_cli(["--out", str(out), "--no-movie", "--human-remove"])
-                        flow.open_log()
-                        cell = AlwaysBlankMockCell(cfg, blank_cam)
+                shared_mask = Path(tmp) / "shared_wrist_mask.png"
 
-                        class _TestLineFlow(flow_line.LineFlow):
-                            def db_cache_path(self):
-                                return shared_cache
+                def run_case(tag: str, cfg: dict, blank_cam: str, since: str, max_blanks: int | None):
+                    out = Path(tmp) / tag
+                    flow_line.configure_cli(["--out", str(out), "--no-movie", "--human-remove"])
+                    flow.open_log()
+                    cell = BlankFaultMockCell(cfg, blank_cam, max_blanks=max_blanks)
 
-                        runner = _TestLineFlow(cfg, cell=cell)
-                        setup_db, run_line = runner.setup_db, runner.run_line
+                    class _TestLineFlow(flow_line.LineFlow):
+                        def db_cache_path(self):
+                            return shared_cache
 
-                        def setup_then_arm():
-                            setup_db()
-                            cell.armed = since == "setup_db"
+                        def wrist_mask_path(self):
+                            return shared_mask
 
-                        def arm_then_run():
-                            cell.armed = True
-                            run_line()
+                    runner = _TestLineFlow(cfg, cell=cell)
+                    setup_db, run_line = runner.setup_db, runner.run_line
 
-                        runner.setup_db, runner.run_line = setup_then_arm, arm_then_run
-                        try:
-                            if since == "setup_db":  # 빈 화면 기준 사진부터 까맣다: 시작하지 않는다
-                                with self.assertRaisesRegex(RuntimeError, "기준 사진"):
-                                    runner.run()
-                                continue
-                            runner.run()
-                        finally:
-                            flow.open_log().file.close()
-                            flow._logger = None
-                            cell.close()
-                        summary = json.loads((out / "summary.json").read_text(encoding="utf-8"))
+                    def setup_then_arm():
+                        setup_db()
+                        cell.armed = since == "setup_db"
+
+                    def arm_then_run():
+                        cell.armed = True
+                        run_line()
+
+                    runner.setup_db, runner.run_line = setup_then_arm, arm_then_run
+                    raised = None
+                    try:
+                        runner.run()
+                    except BaseException as exc:
+                        raised = exc
+                    finally:
+                        flow.open_log().file.close()
+                        flow._logger = None
+                        cell.close()
+                    summary = json.loads((out / "summary.json").read_text(encoding="utf-8")) if (out / "summary.json").exists() else None
+                    return raised, summary
+
+                # 1) 빈 화면 기준 사진부터 까만 경우: 기존처럼 시작하지 않고 알림
+                with self.subTest(case="inspect_setup_db"), patch.object(flow, "_logger", None):
+                    exc, _ = run_case("blank_inspect_setup", cfg_one, "inspect", "setup_db", None)
+                    self.assertIsInstance(exc, RuntimeError)
+                    self.assertIn("기준 사진", str(exc))
+
+                # 2) 도중부터 계속 까만 손목·검사·위 카메라: CameraDown으로 멈추고 stopped 기록
+                for blank_cam, cfg in (("wrist", cfg_one), ("inspect", cfg_one), ("top", cfg_three)):
+                    with self.subTest(case=f"continuous_{blank_cam}"), patch.object(flow, "_logger", None):
+                        exc, summary = run_case(f"continuous_{blank_cam}", cfg, blank_cam, "run_line", None)
+                        self.assertIsInstance(exc, flow_line.CameraDown)
+                        self.assertEqual(exc.camera, blank_cam)
+                        self.assertIsNotNone(summary)
+                        self.assertEqual(summary["stopped"]["reason"], "camera_down")
+                        self.assertEqual(summary["stopped"]["camera"], blank_cam)
+                        self.assertEqual(summary["stopped"]["failures"], 3)
+                        if blank_cam == "inspect":
+                            self.assertEqual(summary["stopped"]["holding_arms"], ["arm2"])
+                        if blank_cam in ("wrist", "inspect"):
+                            for o in summary["outcomes"]:
+                                self.assertNotIn(o["result"], ("normal", "item_damage"))
+
+                # 3) 한 장 또는 연속 두 장만 까만 경우: 멈추지 않고 끝까지 진행
+                for n_blank in (1, 2):
+                    with self.subTest(case=f"transient_wrist_{n_blank}"), patch.object(flow, "_logger", None):
+                        exc, summary = run_case(f"transient_wrist_{n_blank}", cfg_one, "wrist", "run_line", n_blank)
+                        self.assertIsNone(exc)
+                        self.assertNotIn("stopped", summary)
                         self.assertEqual(summary["stats"]["failed"], 0)
-                        results = [o["result"] for o in summary["outcomes"]]
-                        self.assertTrue(results)
-                        for res in results:
-                            self.assertNotIn(res, ("normal", "item_damage"))
         finally:
             flow.args, flow.OUT, flow_line.args, flow_line.extra = saved
 
