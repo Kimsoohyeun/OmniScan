@@ -1040,8 +1040,12 @@ class CameraManager:
         *,
         flush: bool = True,
         enforce_max_open: bool = True,
+        rectify: bool = True,
     ) -> dict[str, Any]:
-        """이름으로 지정한 카메라에서 한 장 찍어 흐름 코드 형식으로 돌려준다."""
+        """이름으로 지정한 카메라에서 한 장 찍어 흐름 코드 형식으로 돌려준다.
+
+        rectify=False면 기존 내부 보정값이 있더라도 왜곡 보정 없이 원본 영상을 돌려준다(재보정용).
+        """
         cam_cfg = self._cam_cfg(name)
         keep_open = bool(cam_cfg.get("keep_open", False))
         timeout_s = float(cam_cfg.get("timeout_s", self.default_timeout_s))
@@ -1121,8 +1125,8 @@ class CameraManager:
                 shot_warnings.append(msg)
                 self._record_warning(msg)
 
-        # 왜곡 보정 (내부 보정값이 모두 채워져 있으면 이상적 카메라로 펴기)
-        plan = self._get_rect_plan(name, cam_cfg, (w_src, h_src), out_res)
+        # 왜곡 보정 (내부 보정값이 모두 채워져 있고 rectify=True이면 이상적 카메라로 펴기)
+        plan = self._get_rect_plan(name, cam_cfg, (w_src, h_src), out_res) if rectify else None
         if plan is not None:
             rgb = rectify_rgb(rgb, plan)
             if depth_arr is not None:
@@ -1135,10 +1139,11 @@ class CameraManager:
                 depth_arr = _resize_depth(depth_arr, out_res)
             rectified = False
             hfov = float(cam_cfg["hfov"]) if cam_cfg.get("hfov") is not None else None
-            missing_intr = [m for m in missing_fields(self.cfg, name)[name] if m.startswith("intrinsics.")]
-            if missing_intr:
-                msg = f"[{name}] 내부 보정값이 비어 왜곡 보정을 건너뜁니다: {', '.join(missing_intr)}"
-                shot_warnings.append(msg)
+            if rectify:
+                missing_intr = [m for m in missing_fields(self.cfg, name)[name] if m.startswith("intrinsics.")]
+                if missing_intr:
+                    msg = f"[{name}] 내부 보정값이 비어 왜곡 보정을 건너뜁니다: {', '.join(missing_intr)}"
+                    shot_warnings.append(msg)
 
         out: dict[str, Any] = {
             "rgb": rgb,
