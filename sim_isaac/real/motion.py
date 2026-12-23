@@ -427,7 +427,7 @@ def _open_serial_port(port: str, baudrate: int, read_timeout_s: float) -> Any:
             "pyserial이 설치되어 있지 않습니다. 실제 아두이노에 연결하려면 "
             "`pip install pyserial`로 설치하세요."
         ) from exc
-    return serial.Serial(port=port, baudrate=baudrate, timeout=read_timeout_s)
+    return serial.Serial(port=port, baudrate=baudrate, timeout=read_timeout_s, exclusive=True)
 
 
 def _atexit_close(ref: "weakref.ReferenceType[MotionController]") -> None:

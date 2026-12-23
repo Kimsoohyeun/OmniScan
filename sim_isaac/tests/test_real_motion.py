@@ -12,8 +12,10 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 SIM_ISAAC_DIR = Path(__file__).resolve().parents[1]
 if str(SIM_ISAAC_DIR) not in sys.path:
@@ -35,6 +37,7 @@ from real.motion import (
     ProtocolError,
     TurntableConfig,
     WrongDeviceError,
+    _open_serial_port,
     compute_checksum,
     decode_frame,
     encode_frame,
@@ -1026,6 +1029,22 @@ class MotionControllerTest(unittest.TestCase):
             m.stop_all()
             with self.assertRaises(MotionStoppedError):
                 m.turning()
+
+    def test_open_serial_port_uses_exclusive_lock(self) -> None:
+        captured: dict[str, object] = {}
+
+        class FakePySerial:
+            def __init__(self, **kwargs: object) -> None:
+                captured.update(kwargs)
+
+        fake_mod = types.SimpleNamespace(Serial=FakePySerial)
+        with mock.patch.dict(sys.modules, {"serial": fake_mod}):
+            _open_serial_port("/dev/serial/by-id/fake-arduino", 115200, 0.1)
+
+        self.assertEqual(captured.get("port"), "/dev/serial/by-id/fake-arduino")
+        self.assertEqual(captured.get("baudrate"), 115200)
+        self.assertEqual(captured.get("timeout"), 0.1)
+        self.assertIs(captured.get("exclusive"), True)
 
     def test_cli_status_motion_announcements_and_belt_calibration_yaml(self) -> None:
         # 1) frame 하위 명령 (시리얼 연결 불필요)
