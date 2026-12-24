@@ -47,6 +47,53 @@ BARCODE_AXES = {  # 바코드 판이 붙는 면의 법선 (박스 좌표계)
     "end_neg": (-1.0, 0.0, 0.0),
 }
 PARKING_X = 5.0  # 치운 박스를 옮겨 두는 곳(시야 밖)
+# 창에만 보이는 장식(카메라 몸체, 받침대, 상태 등)의 geom 그룹. 인지와 판독에 쓰는 렌더는 기본 설정이라 이 그룹을 그리지 않는다.
+DECOR_GROUP = 3
+
+
+def active_pallets(cfg: Config) -> dict:
+    """벨트 라인의 목적지(팔레트). 설정에서 `null`로 지운 것은 뺀다."""
+    return {name: pallet for name, pallet in (cfg.conveyor.get("pallets") or {}).items() if pallet}
+
+
+def ships_out(cfg: Config) -> bool:
+    """정상품을 벨트 끝으로 내보내는 라인인가(목적지 가운데 `ship`이 참인 것이 있다)."""
+    return any(bool(pallet.get("ship")) for pallet in active_pallets(cfg).values())
+
+
+def camera_rig_names(camera: str) -> tuple[str, str]:
+    """장면 카메라 하나에 붙인 장식의 (몸체 geom 이름, 상태등 geom 이름)."""
+    return f"rig_{camera}_body", f"rig_{camera}_led"
+
+
+def _camera_rig(body, camera: str, pos, look, floor_z: float, mount: str = "post") -> None:
+    """카메라 자리에 몸체, 렌즈, 상태등과 받침대를 그린다. 보이기만 하고 부딪히지 않으며, 카메라 렌더에도 나오지 않는다.
+
+    mount: post(바닥에서 세운 기둥), gantry(팔 뒤쪽에서 벨트 위로 뻗은 받침. 높은 상단 카메라용).
+    """
+    box_type, cylinder, sphere = mujoco.mjtGeom.mjGEOM_BOX, mujoco.mjtGeom.mjGEOM_CYLINDER, mujoco.mjtGeom.mjGEOM_SPHERE
+    pos = np.asarray(pos, dtype=float)
+    look = np.asarray(look, dtype=float) / np.linalg.norm(look)
+    quat = np.zeros(4)
+    mujoco.mju_quatZ2Vec(quat, look)
+    shell, led = camera_rig_names(camera)
+
+    def decor(name, geom_type, at, size, rgba, **extra):
+        body.add_geom(name=name, type=geom_type, pos=[float(v) for v in at], size=size, rgba=rgba, contype=0, conaffinity=0, group=DECOR_GROUP, **extra)
+
+    housing = pos - look * 0.026
+    decor(shell, box_type, housing, [0.015, 0.015, 0.022], [0.12, 0.13, 0.15, 1], quat=list(quat))
+    decor(f"rig_{camera}_lens", cylinder, pos - look * 0.003, [0.009, 0.003], [0.05, 0.25, 0.45, 1], quat=list(quat))
+    decor(led, sphere, pos - look * 0.050, [0.006], [0.35, 0.35, 0.35, 1])
+    top = housing[2] - 0.022 * abs(look[2]) - 0.015 * (1.0 - abs(look[2]))
+    if mount == "gantry":
+        rise = housing[2] + 0.04
+        foot = np.array([housing[0], housing[1] - 0.48, 0.0])  # 팔 뒤쪽(사람이 서는 앞쪽을 가리지 않게)
+        decor(f"rig_{camera}_post", box_type, [foot[0], foot[1], (floor_z + rise) / 2.0], [0.008, 0.008, (rise - floor_z) / 2.0], [0.55, 0.57, 0.6, 1])
+        decor(f"rig_{camera}_beam", box_type, [housing[0], (housing[1] + foot[1]) / 2.0, rise], [0.008, abs(foot[1] - housing[1]) / 2.0 + 0.008, 0.008], [0.55, 0.57, 0.6, 1])
+        decor(f"rig_{camera}_drop", box_type, [housing[0], housing[1], (rise + housing[2]) / 2.0], [0.005, 0.005, (rise - housing[2]) / 2.0], [0.55, 0.57, 0.6, 1])
+    elif top - floor_z > 0.005:
+        decor(f"rig_{camera}_post", box_type, [housing[0], housing[1], (floor_z + top) / 2.0], [0.005, 0.005, (top - floor_z) / 2.0], [0.55, 0.57, 0.6, 1])
 
 # 충돌 비트: 같은 팔의 링크끼리는 부딪히지 않고, 박스·작업면·상대 팔과는 부딪힌다.
 _WORLD_BIT, _ARM_BITS = 1, {"arm1": 2, "arm2": 4}
@@ -382,6 +429,11 @@ def _site_to_body_frames() -> dict[str, tuple[np.ndarray, np.ndarray]]:
 def _prepare_arm(cfg: Config, arm: str, frames) -> mujoco.MjSpec:
     """팔 하나의 모델을 불러 충돌 설정을 바꾸고 손가락 충돌 형상을 붙인다."""
     spec = mujoco.MjSpec.from_file(str(require_so101()))
+    color = cfg.arms[arm].get("color")  # 팔의 색(보이기만 한다). 두 팔을 구별하려고 칠한다. 없으면 SO-101 모델의 노란색
+    if color:
+        for material in spec.materials:
+            if material.rgba[0] > 0.5:  # 노란 몸체만 칠한다. 검은 모터는 그대로 둔다
+                material.rgba = [float(v) for v in color] + [1.0]
     bit = _ARM_BITS[arm]
     affinity = _WORLD_BIT | sum(b for a, b in _ARM_BITS.items() if a != arm)
     for geom in spec.geoms:
@@ -556,6 +608,8 @@ def build_model(cfg: Config, boxes: list[BoxSpec]) -> tuple[mujoco.MjModel, Scen
     cam = cfg.camera
     vfov = math.degrees(2.0 * math.atan(math.tan(math.radians(float(cam.hfov)) / 2.0) * cam.height / cam.width))
     body.add_camera(name=str(cam.name), pos=list(cam.position), fovy=vfov)
+    if moving:
+        _camera_rig(body, str(cam.name), cam.position, [0.0, 0.0, -1.0], table_z, mount="gantry")
     body.add_camera(name="overview", pos=[0.52, -0.50, 0.42], xyaxes=[0.7, 0.7, 0, -0.38, 0.38, 0.84])
 
     # 두 팔과 받침
@@ -773,7 +827,9 @@ def _add_conveyor_line(cfg: Config, body, table_z: float, friction: float) -> No
     visual(body, "tunnel_light", box_type, [tx[1] - 0.004, cy, height - 0.002], [0.002, half_y, 0.002], [0.9, 0.2, 0.2, 1])
 
     # 목적지별 팔레트. 윗면이 벨트 윗면과 같은 높이다.
-    for name, pallet in line.pallets.items():
+    for name, pallet in active_pallets(cfg).items():
+        if pallet.get("ship"):  # 출고: 팔레트를 두지 않는다. 벨트가 실어 내보낸다
+            continue
         px, py = float(pallet.center[0]), float(pallet.center[1])
         hx, hy = float(pallet.size[0]) / 2.0, float(pallet.size[1]) / 2.0
         body.add_geom(
@@ -806,6 +862,7 @@ def _add_conveyor_line(cfg: Config, body, table_z: float, friction: float) -> No
         body.add_camera(name=scan_camera_name(name), pos=[float(v) for v in cam.position], xyaxes=xyaxes, fovy=float(cam.get("fovy") or 45.0))
         marker = np.array([float(v) for v in cam.position]) - look * 0.012
         visual(body, f"scan_marker_{name}", box_type, list(marker), [0.01, 0.01, 0.01], [0.15, 0.15, 0.18, 1])
+        _camera_rig(body, scan_camera_name(name), cam.position, look, table_z)
     pad = scan.get("exception")
     if pad:
         px, py = float(pad.center[0]), float(pad.center[1])
@@ -836,16 +893,18 @@ def _add_conveyor_line(cfg: Config, body, table_z: float, friction: float) -> No
         body.add_geom(name="defect_tray", type=box_type, pos=[px, py, table_z / 2.0], size=[hx, hy, -table_z / 2.0], friction=[friction, 0.005, 0.0001], rgba=[0.45, 0.12, 0.38, 1])
 
     # 놓친 박스 수거함: 벨트 끝 아래. 탁자 위에 낮은 벽을 둘러 떨어진 박스가 흩어지지 않게 한다.
+    # 정상품을 벨트 끝으로 내보내는 라인에서는 출고 자리다(초록).
     bin_cfg = line.reject_bin
+    out = ships_out(cfg)
     bin_start = float(sx[1]) + float(bin_cfg.gap)
     bx, by = (bin_start, bin_start + float(bin_cfg.length)), bin_cfg.y_range
     wall_h, wall_t = float(bin_cfg.wall_height) / 2.0, 0.003
     bcx, bcy, bhx, bhy = sum(bx) / 2.0, sum(by) / 2.0, (bx[1] - bx[0]) / 2.0, (by[1] - by[0]) / 2.0
-    visual(body, "reject_floor", box_type, [bcx, bcy, table_z + 0.0003], [bhx, bhy, 0.0003], [0.45, 0.18, 0.18, 1])
+    visual(body, "reject_floor", box_type, [bcx, bcy, table_z + 0.0003], [bhx, bhy, 0.0003], [0.18, 0.42, 0.24, 1] if out else [0.45, 0.18, 0.18, 1])
     for index, (dx, dy, hx, hy) in enumerate(
         ((bhx + wall_t, 0, wall_t, bhy + 2 * wall_t), (0, bhy + wall_t, bhx, wall_t), (0, -bhy - wall_t, bhx, wall_t))
     ):
-        body.add_geom(name=f"reject_wall{index}", type=box_type, pos=[bcx + dx, bcy + dy, table_z + wall_h], size=[hx, hy, wall_h], rgba=[0.6, 0.25, 0.25, 1])
+        body.add_geom(name=f"reject_wall{index}", type=box_type, pos=[bcx + dx, bcy + dy, table_z + wall_h], size=[hx, hy, wall_h], rgba=[0.25, 0.55, 0.3, 1] if out else [0.6, 0.25, 0.25, 1])
 
 
 def box_at(

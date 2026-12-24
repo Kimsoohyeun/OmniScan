@@ -178,6 +178,10 @@ class PalletStation(ABC):
     def commit(self, slot: PalletSlot, box_id: int) -> None:
         """그 자리에 박스를 놓았다고 기록한다."""
 
+    def ships(self, destination: str | None) -> bool:
+        """그 목적지는 벨트가 실어 내보내는가(팔이 옮기지 않아도 된다). 들어 보인 박스는 벨트에 다시 놓는다."""
+        return False
+
 
 class MovingPicker(ABC):
     """움직이는 벨트 위의 박스를 따라가며 집어서 놓는 기술."""

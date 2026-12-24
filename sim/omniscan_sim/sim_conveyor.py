@@ -30,8 +30,8 @@ from .line_interfaces import DEFECT, EXCEPTION, NEW_PRODUCT, Belt, FlipStation, 
 from .perception_gt import GroundTruthPerception
 from .perception_noise import ErrorParams, NoisyPerception
 from .product_db import ProductDatabase, barcode_of
-from .scene import BARCODE_AXES, BoxSpec, box_at, conveyor_spawn_x, conveyor_tunnel_x, flip_plate, product_catalog, product_skin, scan_camera_name
-from .sim_backend import HIDDEN_GROUP, SimGraspMonitor, SimWorld
+from .scene import BARCODE_AXES, BoxSpec, active_pallets, box_at, conveyor_spawn_x, conveyor_tunnel_x, flip_plate, product_catalog, product_skin, scan_camera_name
+from .sim_backend import HIDDEN_GROUP, Lockstep, SimGraspMonitor, SimWorld
 from .sim_products import SimProductDesk, make_database
 from .sim_surface import ImageDamageSpotter
 from .sim_workcell import make_driver, shared_gripper
@@ -171,7 +171,7 @@ def draw_arrival(rng: np.random.Generator, cfg: Config, size, on_side: bool, fir
     room = (sy[1] - sy[0]) / 2.0 - float(line.edge_margin) - support_extent(half, yaw, np.array([0.0, 1.0]))
     reach = max(0.0, min(float(line.lateral), room))  # 박스가 벨트 밖으로 나가지 않는 범위
     y = (sy[0] + sy[1]) / 2.0 + float(rng.uniform(-reach, reach))
-    names = list(line.pallets.keys())
+    names = list(active_pallets(cfg).keys())
     destination = names[int(rng.integers(0, len(names)))]
     color = tuple(float(v) for v in line.colors[int(rng.integers(0, len(line.colors)))])
     # 간격: 일부는 앞 박스 위에 겹쳐 떨어지고, 일부는 바로 붙어 들어오고, 나머지는 지수분포다.
@@ -263,6 +263,7 @@ class SimConveyor(Belt, Sorter):
         self.destinations = {item.box_id: item.destination for item in self.feed}
         self.fed_at: dict[int, float] = {}  # 벨트에 놓인 시각 (박스 번호별)
         self.fell_at: dict[int, float] = {}  # 벨트나 팔레트 밖으로 떨어진 시각 (박스 번호별)
+        self.exited: dict[int, float] = {}  # 그 가운데 벨트 끝으로 나간 시각. 정상품을 내보내는 라인에서는 출고다
         self.body_of: dict[int, int] = {i: i for i in world.box_ids}  # 박스 번호 → 장면의 몸체
         self.serial_of: dict[int, int] = {i: i for i in world.box_ids}  # 몸체 → 지금 그 몸체가 맡은 박스 번호
         self._rng = np.random.default_rng([9002, int(endless_seed)]) if self.endless else None
@@ -542,6 +543,8 @@ class SimConveyor(Belt, Sorter):
             pos = self.world.box_pos(box_id)
             if serial not in self.fell_at and (self._fell(pos) or self._strayed(box_id, pos, now)):
                 self.fell_at[serial] = now
+                if pos[0] > self.x_hi and self._over_belt(pos):
+                    self.exited[serial] = now
 
 
 class SerialPerception(Perception):
@@ -761,7 +764,13 @@ class SimPalletStation(PalletStation):
         self.max_position = float(line.tolerance.position)
         self.max_yaw = math.radians(float(line.tolerance.yaw))
         self.slots: dict[str, list[PalletSlot]] = {}
-        for name, pallet in line.pallets.items():
+        pallets = active_pallets(world.cfg)
+        self.ship = {name for name, pallet in pallets.items() if pallet.get("ship")}  # 벨트 끝으로 내보내는 목적지
+        self.ship_horizon = 3.0  # 다시 놓을 자리를 고를 때, 벨트 위의 박스가 이 시간(초) 동안 지나갈 자리까지 피한다
+        # 벨트에 다시 놓을 때는 바닥이 벨트에 닿기 전에(이만큼 위에서) 놓는다. 쥔 채로 움직이는 벨트에 닿으면
+        # 바닥만 끌려가 박스가 돌거나 기운다
+        self.ship_drop = 0.008
+        for name, pallet in pallets.items():
             yaw = math.radians(float(pallet.yaw))
             self.slots[name] = [
                 PalletSlot(name, index, PlaceTarget((float(x), float(y)), yaw)) for index, (x, y) in enumerate(pallet.slots)
@@ -773,15 +782,45 @@ class SimPalletStation(PalletStation):
         if tray:  # 겉면이 파손된 박스를 두는 자리. 예외 받침처럼 다음에 쓸 때 사람이 치웠다고 본다
             self.slots[DEFECT] = [PalletSlot(DEFECT, 0, PlaceTarget((float(tray.center[0]), float(tray.center[1])), math.radians(float(tray.yaw))))]
         self.filled: dict[str, dict[int, int]] = {name: {} for name in self.slots}  # 자리 번호 → 박스
-        self.shipped: dict[str, int] = {name: 0 for name in self.slots if name not in (EXCEPTION, DEFECT)}  # 바꿔 나간 팔레트에 실린 박스 수
+        self.shipped: dict[str, int] = {name: 0 for name in self.slots if name not in (EXCEPTION, DEFECT) and name not in self.ship}  # 바꿔 나간 팔레트에 실린 박스 수
         self.exchanges = 0
         self.exceptions_cleared = 0  # 예외 받침에서 치운 박스 수
         self.defects_cleared = 0  # 불량 받침에서 치운 박스 수
+
+    def ships(self, destination: str | None) -> bool:
+        return destination in self.ship
+
+    def _free_spot(self, destination: str) -> PalletSlot:
+        """벨트 위에 다시 놓을 자리 가운데, 벨트 위의 다른 박스와 앞으로 `ship_horizon`초 동안 가장 멀리 떨어지는 곳.
+
+        상단 카메라가 벨트를 본다고 보고 박스의 자리를 정답으로 쓴다. 들려 있는 박스(놓으려는 박스)는 뺀다.
+        거리는 두 박스의 바닥을 감싸는 원 사이의 틈으로 잰다. 놓을 박스는 가장 큰 박스로 본다.
+        """
+        world = self.world
+        speed = float(world.belt_speed)
+        others = []
+        for i in world.active_boxes():
+            pos = world.box_pos(i)
+            if FALL_Z < pos[2] < CARRY_Z:
+                size = world.specs[i].size
+                others.append((pos, 0.5 * math.hypot(max(size), sorted(size)[1])))
+        mine = max((0.5 * math.hypot(max(spec.size), sorted(spec.size)[1]) for spec in world.specs.values()), default=0.045)
+        times = np.linspace(0.0, self.ship_horizon, 7)
+
+        def clearance(slot: PalletSlot) -> float:
+            center = np.array(slot.target.center)
+            gaps = [float(np.min(np.hypot(pos[0] + speed * times - center[0], pos[1] - center[1]))) - radius - mine for pos, radius in others]
+            return min(gaps, default=1.0)
+
+        best = max(self.slots[destination], key=clearance)
+        return replace(best, target=replace(best.target, surface_height=best.target.surface_height + self.ship_drop))
 
     def next_slot(self, destination: str) -> PalletSlot | None:
         slots = self.slots.get(destination)
         if slots is None:
             return None
+        if destination in self.ship:
+            return self._free_spot(destination)
         filled = self.filled[destination]
         if len(filled) >= len(slots):  # 가득 찼다. 새 팔레트로 바꾼다
             for box_id in filled.values():
@@ -815,6 +854,8 @@ class SimPalletStation(PalletStation):
         problems = []
         if pos[2] < FALL_Z or tilt > math.radians(15.0):
             problems.append("normal")
+        if slot.destination in self.ship:  # 벨트에 다시 놓았다. 벨트가 실어 가므로 자리는 따지지 않는다
+            return PlacementJudgement(not problems, tilt, position_error, yaw_error, ",".join(problems))
         if position_error > self.max_position:
             problems.append("position")
         if yaw_error > self.max_yaw:
@@ -822,21 +863,26 @@ class SimPalletStation(PalletStation):
         return PlacementJudgement(not problems, tilt, position_error, yaw_error, ",".join(problems))
 
     def commit(self, slot: PalletSlot, box_id: int) -> None:
+        if slot.destination in self.ship:
+            return  # 벨트가 실어 간다. 자리를 채우지 않는다
         self.filled[slot.destination][slot.index] = self._body(box_id)  # 팔레트를 바꿀 때 치울 몸체
 
     def on_pallets(self) -> int:
         return sum(len(filled) for filled in self.filled.values())
 
 
-def make_line(world: SimWorld, feed: list[FeedItem], endless_seed: int | None = None, seed: int = 0) -> tuple[LineCell, SimConveyor, SimPalletStation]:
+def make_line(
+    world: SimWorld, feed: list[FeedItem], endless_seed: int | None = None, seed: int = 0, arm: str = "arm1",
+) -> tuple[LineCell, SimConveyor, SimPalletStation]:
     """시뮬레이션 세계를 컨베이어 라인의 작업 논리가 쓰는 `LineCell`로 묶는다.
 
     `endless_seed`를 주면 `feed` 대신 박스가 끝없이 들어온다(장면의 박스 몸체를 돌려 쓴다).
     설정에 인지 오차(`conveyor.perception_error`)가 켜져 있으면 인지 결과에 오차를 씌운다. `seed`는 그 오차의 시드다.
+    `arm`은 집고 들어 보이는 팔이다(두 팔 라인에서는 하류의 arm2).
     """
     conveyor = SimConveyor(world, feed, endless_seed)
     perception: Perception = GroundTruthPerception(world)
-    monitor: GraspMonitor = SimGraspMonitor(world)
+    monitor: GraspMonitor = SimGraspMonitor(world, arm if len(world.arms) > 1 else None)
     pallets = SimPalletStation(world, conveyor.body_of if conveyor.endless else None)
     conveyor.is_placed = lambda body: any(body in filled.values() for filled in pallets.filled.values())
     if conveyor.endless:
@@ -873,7 +919,7 @@ def make_line(world: SimWorld, feed: list[FeedItem], endless_seed: int | None = 
         reader = scanner if scanner is not None else flip.scanner if flip is not None else None
         cameras = tuple(reader.cameras) if reader is not None else ()
         desk = SimProductDesk(world, conveyor, conveyor.database, cameras, int(world.cfg.conveyor.products.min_photos))
-    driver = make_driver(world, "arm1")  # 한 팔이 밀기와 집기를 모두 한다. 구동기를 함께 쓴다
+    driver = make_driver(world, arm)  # 한 팔이 밀기와 집기를 모두 한다. 구동기를 함께 쓴다
     picker = (FlippingPicker if flip is not None else TrackingPicker)(driver, world.clock, world.cfg, monitor, shared_gripper())
     pusher = TrackingPusher(driver, world.clock, world.cfg)
     cell = LineCell(
@@ -881,3 +927,47 @@ def make_line(world: SimWorld, feed: list[FeedItem], endless_seed: int | None = 
         scanner=scanner, station=station, flip=flip, flipper=picker if flip is not None else None, products=desk,
     )
     return cell, conveyor, pallets
+
+
+def is_dual(cfg) -> bool:
+    """두 팔 라인의 설정인가(Arm 1이 떼어 놓고 Arm 2가 읽는다)."""
+    return bool(cfg.conveyor.get("dual")) and bool(cfg.arms.get("arm2"))
+
+
+def make_dual_line(
+    world: SimWorld, feed: list[FeedItem], endless_seed: int | None = None, seed: int = 0,
+) -> tuple[LineCell, LineCell, SimConveyor, SimPalletStation]:
+    """두 팔 라인: (Arm 1의 셀, Arm 2의 셀, 벨트, 팔레트). 두 셀은 벨트, 인지, 판정을 함께 쓰고 팔만 다르다."""
+    cell2, conveyor, pallets = make_line(world, feed, endless_seed, seed, arm="arm2")
+    monitor: GraspMonitor = SimGraspMonitor(world, "arm1")
+    if conveyor.endless:
+        monitor = SerialGraspMonitor(monitor, conveyor)
+    driver = make_driver(world, "arm1")
+    cell1 = LineCell(
+        clock=world.clock, perception=cell2.perception, belt=conveyor, sorter=conveyor, pallets=pallets,
+        picker=TrackingPicker(driver, world.clock, world.cfg, monitor, shared_gripper()), pusher=TrackingPusher(driver, world.clock, world.cfg),
+    )
+    return cell1, cell2, conveyor, pallets
+
+
+def run_dual(world: SimWorld, cell1: LineCell, cell2: LineCell, on_event=None, policy=None):
+    """두 팔을 함께 돌린다(`Lockstep`). (Arm 2의 LineResult, Arm 1의 SingulateResult)를 돌려준다.
+
+    Arm 2가 끝나면(들어올 박스가 없고 벨트가 비었다) Arm 1도 멈춘다. Arm 1이 박스를 들고 있는 동안은 Arm 2가 끝내지 않는다.
+    """
+    from .conveyor_task import LineParams, SingulateParams, run_line, run_singulator  # noqa: PLC0415
+
+    cfg = world.cfg
+    finished, busy = [False], [False]
+
+    def arm2():
+        try:
+            return run_line(cell2, LineParams.from_config(cfg), on_event, others_busy=lambda: busy[0])
+        finally:
+            finished[0] = True
+
+    def arm1():
+        return run_singulator(cell1, SingulateParams.from_config(cfg), lambda: finished[0], on_event, policy, busy)
+
+    result1, result2 = Lockstep(world).run([arm1, arm2])
+    return result2, result1
