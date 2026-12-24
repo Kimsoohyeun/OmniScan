@@ -136,6 +136,9 @@ class FakeStage2Cell:
     def box(self, name: str) -> Box:
         return self._box
 
+    def placed_pose(self) -> Box:
+        return self._box
+
     def prescan(self, name: str) -> dict[str, PrescanFaceResult]:
         self.prescan_calls += 1
         up = face_toward(self._box, (0, 0, 1))

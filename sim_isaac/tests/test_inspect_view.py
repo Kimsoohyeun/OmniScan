@@ -94,6 +94,7 @@ class InspectViewFlowTests(unittest.TestCase):
                                             "up": [0, 1, 0], "hfov": 66, "res": (320, 240)}),
             meta={"scan": {"size": self.scan_box.size, "product": 3, "barcode": "top"}},
             box=self.boxes.__getitem__, pile=lambda: [self.scan_box],
+            confirm=Mock(return_value=module.Verdict(module.Check.YES, "시험 확인")),
             shoot=Mock(side_effect=lambda *a, **kw: {"rgb": self.current}),
         )
 
@@ -254,7 +255,7 @@ class InspectViewFlowTests(unittest.TestCase):
         self.line.cfg["belt"] = {}
         self.line.baseline = self.line.stage1_only = False
         self.line.push_lookahead = 0
-        self.line.cell.has_camera = lambda name: name == "inspect"
+        self.line.cell.has_camera = lambda name: name in ("inspect", "overview")
         calls = []
         self.line.setup_db = Mock(side_effect=lambda: calls.append("DB 캐시"))
         self.line.empty_turntable = Mock()

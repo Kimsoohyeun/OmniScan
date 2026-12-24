@@ -16,6 +16,7 @@ if _HERE not in sys.path:
 
 from arm_motion import ArmMotion
 from box_model import barcode_scale
+from ground_truth_cell import GroundTruthConfirmation
 from cell_logic import Box, _sep_axis_overlap
 from config import box_size, known_products, product_size
 from incline import belt_center, desk_z, geometry, input_area, resting_z
@@ -136,7 +137,7 @@ class MockArm(ArmMotion):
                 if p[0] in ("pad", "jaw_pad")] + self._blade
 
 
-class MockCell:
+class MockCell(GroundTruthConfirmation):
     """60Hz 제어 시계, 기하 접촉, 규칙 기반 안착."""
 
     parking_yaw = 90.0
@@ -662,18 +663,23 @@ def main(argv=None):
             # 매 실행의 등록 촬영도 명령 기록에 포함하고 Isaac 캐시와 분리한다.
             return flow.OUT / "reference_photos.pkl"
 
+        def wrist_mask_path(self):
+            # 매 실행의 손목 마스크도 출력 폴더에 저장하고 Isaac 캐시와 분리한다.
+            return flow.OUT / f"{flow_line.wrist_mask_key(self.wrist, flow.CLOSED, (self.finger_trim, self.finger_thickness))}.png"
+
     flow.log("실행 환경", MODE, cell=MODE)
     try:
         MockLineFlow(cfg, cell=cell).run()
-        path = flow.OUT / "summary.json"
-        summary = json.loads(path.read_text(encoding="utf-8"))
-        summary["cell"] = MODE
-        for i, fault in enumerate(cell._faults):
-            if i not in cell._fired:
-                flow.log("실패 넣기", f"일어나지 않음: {fault}", fired=False)
-        summary["mock_faults_fired"] = [i in cell._fired for i in range(len(cell._faults))]
-        path.write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
     finally:
+        path = flow.OUT / "summary.json"
+        if path.exists():
+            summary = json.loads(path.read_text(encoding="utf-8"))
+            summary["cell"] = MODE
+            for i, fault in enumerate(cell._faults):
+                if i not in cell._fired:
+                    flow.log("실패 넣기", f"일어나지 않음: {fault}", fired=False)
+            summary["mock_faults_fired"] = [i in cell._fired for i in range(len(cell._faults))]
+            path.write_text(json.dumps(summary, ensure_ascii=False, indent=1), encoding="utf-8")
         (flow.OUT / "commands.json").write_text(
             json.dumps(dict(cell=MODE, commands=cell.commands), ensure_ascii=False, indent=1), encoding="utf-8")
         flow.open_log().file.close()

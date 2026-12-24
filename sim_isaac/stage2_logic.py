@@ -434,10 +434,12 @@ def run_find_barcode(
                     ready = True
                     if target == near0:
                         ready = bool(ops.turn_around(name))
-                    if ready and face_toward(ops.box(name), (0, -1, 0)) == target:
+                    positioned = ops.placed_pose() if target == near0 and ready else b0
+                    if ready and (positioned is None or face_toward(positioned, (0, -1, 0)) == target):
                         rolled += 1
                         ok = ops.roll_up(name, target)
-                        if ok and face_toward(ops.box(name), (0, 0, 1)) == target:
+                        placed = ops.placed_pose()
+                        if ok and (placed is None or face_toward(placed, (0, 0, 1)) == target):
                             code, feature = ops.scan(name)
                             seen[target] = code
                             shown.append(_shown_entry(target, code, rolled, "hint"))
@@ -446,7 +448,7 @@ def run_find_barcode(
                                 ops.inspect_far(name, code)
                                 return code, feature, shown, code_on_top
                             rescan = False
-                        elif not ok and face_toward(ops.box(name), (0, 0, 1)) == up0:
+                        elif not ok and placed is not None and face_toward(placed, (0, 0, 1)) == up0:
                             # 굴림이 실패해 제자리로 돌아왔으면 이미 먼 쪽에 있는 예상 면을 손목으로 읽어 중복 굴림을 막는다.
                             got, flat, _ = ops.wrist_read(name, "far")
                             if flat is not None or is_unusable(name, target):
@@ -481,16 +483,23 @@ def run_find_barcode(
                         else far0
                     )
                     if _can_roll_box(ops, b0, roll_margin):
-                        if first == near0 and not ops.turn_around(name):
-                            first = far0
-                        if face_toward(ops.box(name), (0, -1, 0)) == first:
+                        positioned = b0
+                        if first == near0:
+                            if ops.turn_around(name):
+                                positioned = ops.placed_pose()
+                            else:
+                                first = far0
+                                positioned = ops.box(name)  # 다음에 굴릴 면을 계획한다.
+                        if positioned is None or face_toward(positioned, (0, -1, 0)) == first:
                             rolled += 1
                             ok1 = ops.roll_up(name, first)
-                            b1 = ops.box(name)
+                            placed = ops.placed_pose()
+                            b1 = placed if placed is not None else ops.box(name)
                             if ok1 and face_toward(b1, (0, -1, 0)) == target and _can_roll_box(ops, b1, roll_margin):
                                 rolled += 1
                                 ok2 = ops.roll_up(name, target)
-                                if ok2 and face_toward(ops.box(name), (0, 0, 1)) == target:
+                                positioned = ops.placed_pose()
+                                if ok2 and (positioned is None or face_toward(positioned, (0, 0, 1)) == target):
                                     code, feature = ops.scan(name)
                                     seen[target] = code
                                     shown.append(_shown_entry(target, code, rolled, "hint"))
@@ -638,20 +647,20 @@ def run_find_barcode(
         )
         rolled += 1
         if not ops.roll_up(name, far):
+            placed = ops.placed_pose()
+            now_up = face_toward(placed, (0, 0, 1)) if placed is not None else None
             if known:
-                now_up = face_toward(ops.box(name), (0, 0, 1))
-                if now_up != up:
+                if now_up is not None and now_up != up:
                     code, feature = ops.scan(name)
                     shown.append(_shown_entry(now_up, code, rolled))
                     if code:
                         code_on_top = True
                         return code, feature, shown, code_on_top
                 return known, feature, shown, code_on_top
-            if face_toward(ops.box(name), (0, 0, 1)) == up:
+            if now_up == up:
                 if turned:
-                    now = ops.box(name)
-                    ends = [face for face in FACES if face not in seen and face not in rollable_faces(now)]
-                    if ends and abs(float(now.dims[0] - now.dims[1])) < 3 and not quartered:
+                    ends = [face for face in FACES if face not in seen and face not in rollable_faces(placed)]
+                    if ends and abs(float(placed.dims[0] - placed.dims[1])) < 3 and not quartered:
                         ops.log_stage2(
                             name,
                             f"{name}: 반대로도 넘어가지 않았다. 길이와 폭이 같은 박스라 제자리에서 90도 돌려 벨트 방향 끝의 면 "

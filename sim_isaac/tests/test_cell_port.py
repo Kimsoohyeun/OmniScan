@@ -11,6 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from sim_isaac import flow_line
+from ground_truth_cell import GroundTruthConfirmation
 
 
 class ImportTests(unittest.TestCase):
@@ -41,7 +42,8 @@ class ImportTests(unittest.TestCase):
                 # Arm 1은 슬롯에 닿고 Arm 2는 굴림 자세에 닿지 않는 장비를 넣는다.
                 kin1 = SimpleNamespace(solve_down=lambda *args: [0.0] * 5)
                 kin2 = SimpleNamespace(base=np.eye(4), solve=lambda *args, **kwargs: None)
-                cell = SimpleNamespace(arms={"arm1": SimpleNamespace(kin=kin1), "arm2": SimpleNamespace(kin=kin2)})
+                cell = SimpleNamespace(arms={"arm1": SimpleNamespace(kin=kin1), "arm2": SimpleNamespace(kin=kin2)},
+                                       loaded_boxes=lambda: [])
                 with patch.object(module.flow, "OUT", Path.cwd() / module.__name__), \
                      patch.object(module.flow, "Features", return_value=object()):
                     assert not module.flow.OUT.exists()
@@ -59,7 +61,7 @@ class ImportTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
 
 
-class FakeBeltCell:
+class FakeBeltCell(GroundTruthConfirmation):
     def __init__(self):
         self.events = []
         self.direction = 0

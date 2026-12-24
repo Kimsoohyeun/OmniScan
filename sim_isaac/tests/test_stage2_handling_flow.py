@@ -120,6 +120,9 @@ class FakeHandlingStage2Ops:
     def box(self, name: str) -> Box:
         return self._box
 
+    def placed_pose(self) -> Box:
+        return self._box
+
     def prescan(self, name: str) -> dict[str, PrescanFaceResult]:
         self.events.append(("prescan", name))
         up = face_toward(self._box, (0, 0, 1))

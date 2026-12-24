@@ -69,6 +69,7 @@ class TrayEmptyFlowTests(unittest.TestCase):
             arms={"arm1": driver(), "arm2": driver()},
             ticks=0,
             box=self.boxes.__getitem__,
+            confirm=Mock(return_value=self.module.Verdict(self.module.Check.YES, "시험 확인")),
             pile=lambda: [],
             camera_model=Mock(return_value={
                 "eye": np.array([280.0, 30.0, -45.0]), "look": np.array([0.0, 0.0, 1.0]),
@@ -116,7 +117,7 @@ class TrayEmptyFlowTests(unittest.TestCase):
         line.grasp_box = Mock(side_effect=lambda arm, name, *a, **kw: (self.events.append(("grasp", name)) or np.eye(4)))
         line.lift_to_carry = Mock(side_effect=lambda arm, z, name, *a: self.events.append(("lift", name)))
         line.place = Mock(side_effect=lambda arm, name, *a, **kw: self.events.append(("place", name)))
-        line.move_box = Mock(side_effect=lambda arm_name, name, xy: self.events.append(("move_box", name, tuple(xy))))
+        line.move_box = Mock(side_effect=lambda arm_name, name, xy, **kw: self.events.append(("move_box", name, tuple(xy))))
         line.check_hold = Mock(return_value=0)
         line.release_attach = Mock()
         line.jaw_angle = Mock(return_value=0.0)

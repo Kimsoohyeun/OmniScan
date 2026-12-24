@@ -8,13 +8,14 @@ from unittest.mock import Mock, patch
 import numpy as np
 
 from test_reference_photos import load_flow_line
+from ground_truth_cell import GroundTruthConfirmation
 
 
 def make_box(module, name: str, x: float, y: float, z: float, size=(60.0, 40.0, 40.0)):
     return module.Box(name, 0, np.array([x, y, z], float), np.eye(3), size)
 
 
-class FakeLineCell:
+class FakeLineCell(GroundTruthConfirmation):
     def __init__(self, boxes: list):
         self._boxes = {b.id: b for b in boxes}
         self.meta = {b.id: {"product": 0, "size": b.size} for b in boxes}
