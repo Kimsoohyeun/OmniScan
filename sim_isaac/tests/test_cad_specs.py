@@ -5,6 +5,7 @@ from math import hypot, radians, tan
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 from zipfile import ZipFile
 
 import yaml
@@ -216,11 +217,33 @@ class CadGeometryTests(unittest.TestCase):
             "가이드와 뒤집기 받침 (길이 방향 5 mm 간격)",
             "17 mm 크래들과 측면 나사 머리", "40 mm 크래들과 측면 나사 머리",
             "낮은 쪽 크래들과 아래 날개",
+            "상판 고정 M3 접시머리 x=7 한 바퀴와 ONE022 센서 다리",
+            "감지편 가로 M3×16 볼트 한 바퀴와 하우징", "감지편 가로 M3 너트 한 바퀴와 하우징",
         }.issubset(names))
         self.assertEqual([check for check in checks if not check["passed"]], [])
         for upstream in specs.CRADLE_LIFT:
             for count in specs.MAST_PLATE_COUNTS:
                 self.assertIn(f"배치 상류 {upstream} mm 높이판 {count}장 벨트 × 기둥 높이판 {count}", names)
+
+    def test_longer_flag_bolt_hits_housing(self):
+        from sim_isaac.cad import assembly, turntable
+
+        housing = turntable.housing(0).shape
+        platter = turntable.platter(0).shape.translate((0, 0, specs.TABLE_BOTTOM))
+
+        def failures():
+            found = []
+
+            def clearance(name, first, second):
+                if assembly._overlap_volume(first, second) >= 0.02:
+                    found.append(name)
+
+            assembly._check_home_sensor(clearance, lambda *_: None, lambda *_: None, housing, platter)
+            return found
+
+        self.assertEqual(failures(), [])
+        with patch.object(specs, "FLAG_SIDE_BOLT", 20):
+            self.assertEqual(failures(), ["감지편 가로 M3×20 볼트 한 바퀴와 하우징"])
 
     def test_guide_ramps_tape_recess_and_chamfer(self):
         from sim_isaac.cad.conveyor import guide

@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from math import sqrt
 
-from build123d import Align, Axis, Box, Cylinder, Face, Pos, RegularPolygon, Wire, extrude
+from build123d import Align, Axis, Box, Cone, Cylinder, Face, Pos, RegularPolygon, Wire, extrude
 
 from .specs import CLEARANCE
 
@@ -18,6 +18,12 @@ def box(width, depth, height, x=0, y=0, z=0):
 def cylinder(diameter, height, x=0, y=0, z=0):
     return Pos(x, y, z) * Cylinder(diameter / 2, height,
                                     align=(Align.CENTER, Align.CENTER, Align.MIN))
+
+
+def cone(bottom, top, height, x=0, y=0, z=0):
+    """아래·위 지름으로 원뿔대를 세운다."""
+    return Pos(x, y, z) * Cone(bottom / 2, top / 2, height,
+                               align=(Align.CENTER, Align.CENTER, Align.MIN))
 
 
 def axial_cylinder(diameter, length, x, y, z, axis):

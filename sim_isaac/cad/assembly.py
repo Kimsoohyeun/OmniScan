@@ -6,7 +6,7 @@ from math import hypot, sqrt
 from build123d import Axis
 
 from . import arms, cameras, conveyor, specs, turntable
-from .geometry import axial_cylinder, box, cylinder, double_d, hex_prism, prism, slot
+from .geometry import axial_cylinder, box, cone, cylinder, double_d, hex_prism, prism, slot
 
 
 def verify_assembly(*, arm_stands=None):
@@ -262,6 +262,43 @@ def _check_bearings(clearance, height, minimum, housing, platter, lower_ring, up
         clearance(f"M8 강재 육각볼트와 {label}", bolt, shape)
 
 
+def flag_fasteners():
+    """감지편 고정 볼트·머리·너트의 (이름, 솔리드, 회전 포락체 안팎 반지름, 바닥·윗면 Z). 턴테이블 중심 좌표."""
+    parts = []
+    block_z = specs.TABLE_BOTTOM - specs.FLAG_MOUNT_HEIGHT
+    y = specs.FLAG_MOUNT_Y
+    # 상판 고정 M3 접시머리. 머리는 90° 원뿔 홈에 앉는다.
+    head_d = specs.M3_FLAT_HEAD_D
+    sink, straight = specs.M3_SINK
+    face = block_z + straight + (sink - head_d) / 2
+    nut_z = specs.TABLE_BOTTOM + 6
+    for x in (-7, 7):
+        reach = hypot(x, y)
+        head = cone(head_d, 3, (head_d - 3) / 2, x, y, face)
+        shank = cylinder(3, specs.FLAG_PLATE_BOLT, x, y, face)
+        nut = hex_prism(5.5, 2.4, nut_z).translate((x, y, 0)) - cylinder(3, 2.6, x, y, nut_z - 0.1)
+        corner = 5.5 / sqrt(3)
+        parts += [(f"상판 고정 M3 접시머리 x={x}", head, reach - head_d / 2, reach + head_d / 2,
+                   face, face + (head_d - 3) / 2),
+                  (f"상판 고정 M3×{specs.FLAG_PLATE_BOLT} 볼트 x={x}", shank, reach - 1.5, reach + 1.5,
+                   face, face + specs.FLAG_PLATE_BOLT),
+                  (f"상판 고정 M3 너트 x={x}", nut, reach - corner, reach + corner, nut_z, nut_z + 2.4)]
+    # 감지편을 끝까지 조인 가로 M3 볼트. 너트는 체결블록 바깥 면에 닿는다.
+    z = block_z + specs.FLAG_MOUNT_BOLT_Z
+    seat = y - specs.FLAG_MOUNT_DEPTH / 2 - 4
+    outside = y + specs.FLAG_MOUNT_DEPTH / 2
+    end = seat + specs.FLAG_SIDE_BOLT
+    corner = 5.5 / sqrt(3)
+    nut = (hex_prism(5.5, 2.4).rotate(Axis.X, -90).translate((0, outside, z))
+           - axial_cylinder(3, 2.6, 0, outside - 0.1, z, "y"))
+    parts += [("감지편 가로 M3 머리", axial_cylinder(5.5, 3, 0, seat - 3, z, "y"),
+               seat - 3, hypot(seat, 2.75), z - 2.75, z + 2.75),
+              (f"감지편 가로 M3×{specs.FLAG_SIDE_BOLT} 볼트", axial_cylinder(3, specs.FLAG_SIDE_BOLT, 0, seat, z, "y"),
+               seat, hypot(end, 1.5), z - 1.5, z + 1.5),
+              ("감지편 가로 M3 너트", nut, outside, hypot(outside + 2.4, corner), z - corner, z + corner)]
+    return parts
+
+
 def _check_home_sensor(clearance, height, minimum, housing, platter):
     sensor_y, sensor_z = specs.SENSOR_Y, specs.SENSOR_Z
     bracket = turntable.sensor(0).shape.translate((0, sensor_y, sensor_z))
@@ -285,7 +322,7 @@ def _check_home_sensor(clearance, height, minimum, housing, platter):
     clearance("감지편과 체결블록", flag, block)
     clearance("감지편과 회전 상판", flag, platter)
     clearance("감지편 체결블록과 회전 상판", block, platter)
-    flag_bolt = axial_cylinder(3, 12, 0, flag_y - 4, block_z + specs.FLAG_MOUNT_BOLT_Z, "y")
+    flag_bolt = axial_cylinder(3, specs.FLAG_SIDE_BOLT, 0, flag_y - 4, block_z + specs.FLAG_MOUNT_BOLT_Z, "y")
     clearance("감지편과 조절 M3 볼트", flag, flag_bolt)
     clearance("감지편 체결블록과 조절 M3 볼트", block, flag_bolt)
     for x in (-15, 15):
@@ -309,6 +346,15 @@ def _check_home_sensor(clearance, height, minimum, housing, platter):
                          ("감지편 블록", block_sweep)):
         for other_label, other_shape in fixed:
             clearance(f"{label} 한 바퀴와 {other_label}", swept, other_shape)
+    for name, shape, near, far, low, high in flag_fasteners():
+        for other_label, other_shape in (("회전 상판", platter), ("감지편 체결블록", block), ("감지편", flag)):
+            clearance(f"{name}와 {other_label}", shape, other_shape)
+        for other_label, other_shape in fixed:
+            clearance(f"{name} 한 바퀴와 {other_label}", bore_sweep(near, far, low, high), other_shape)
+        if "접시머리" in name:
+            minimum(f"{name}가 블록 바닥 안으로 묻힌 깊이", low - block_z, 0.2)
+        elif "가로" in name and "볼트" in name:
+            minimum(f"{name}의 너트 밖 나사산", specs.FLAG_SIDE_BOLT - 4 - specs.FLAG_MOUNT_DEPTH - 2.4, 1)
     for offset in (-specs.FLAG_TRAVEL, specs.FLAG_TRAVEL):
         shifted = flag.translate((0, 0, offset))
         tag = f"감지편 ({offset:+.1f} mm)"

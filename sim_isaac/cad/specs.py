@@ -113,6 +113,10 @@ FLAG_MOUNT_Y = 53
 FLAG_MOUNT_DEPTH = 8
 FLAG_MOUNT_HEIGHT = 7.5
 FLAG_MOUNT_BOLT_Z = 4
+FLAG_PLATE_BOLT = 20  # 상판 고정 M3 접시머리 전체 길이. 머리는 센서 쪽, 너트는 상판 안쪽
+FLAG_SIDE_BOLT = 16  # 감지편 가로 M3 목 아래 길이. 머리는 축 쪽, 너트는 바깥쪽
+M3_FLAT_HEAD_D = 6.0  # DIN 7991 머리 지름
+M3_SINK = (6.2, 0.3)  # 접시머리 홈 지름과 원뿔 앞 곧은 구간. 머리가 0.4 mm 묻힌다.
 FLAG_HEIGHT = 12.5
 FLAG_TOP_EXTEND = 2.0
 FLAG_TRAVEL = 1.0
@@ -245,7 +249,8 @@ PARTS = (
     Part("15", "sensor", "ONE022_센서브래킷", (38, 27, 16), material="PLA",
          notes="PCB를 위로 향하게 삽입. 5 mm 홈 중심 반경 48 mm, 접선은 X축."),
     Part("15", "flag_mount", "감지편_체결블록", (22, FLAG_MOUNT_DEPTH, FLAG_MOUNT_HEIGHT), material="PLA", small=True,
-         notes="회전판 아랫면에 M3 두 개로 고정. −Y 면에서 가로 M3 볼트로 감지편 고정."),
+         notes="회전판 아랫면에 M3×20 접시머리 볼트 두 개로 고정. 바닥 쪽 접시머리 홈 Ø6.2(90°)은 서포트 없이 출력. "
+               "−Y 면에서 가로 M3×16 볼트로 감지편 고정."),
     Part("15", "flag", "홈센서_감지편", (20, 4, FLAG_HEIGHT + FLAG_TOP_EXTEND), material="PLA", orientation=INVERTED,
          small=True, notes="M3 가로 볼트와 와셔로 높이 ±1 mm 조절. 5 mm 홈 가운데로 지나가게 조절."),
     Part("16", "flip", "뒤집기_경사받침", (190, 125, FLIP_FAR_Z), supports=True,
