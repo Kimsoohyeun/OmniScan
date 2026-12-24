@@ -245,6 +245,33 @@ class CadGeometryTests(unittest.TestCase):
         with patch.object(specs, "FLAG_SIDE_BOLT", 20):
             self.assertEqual(failures(), ["감지편 가로 M3×20 볼트 한 바퀴와 하우징"])
 
+    def test_flip_stand_is_light_and_prints_with_little_support(self):
+        import numpy as np
+        import trimesh
+
+        from sim_isaac.cad.conveyor import flip
+        from sim_isaac.cad.weight import filament_grams, printability
+
+        part = next(part for part in specs.PARTS if part.key == "flip")
+        shape = flip(0).shape
+        vertices, faces = shape.tessellate(0.05, 0.1)
+        mesh = trimesh.Trimesh(np.array([tuple(vertex) for vertex in vertices]), faces)
+        self.assertLess(filament_grams(mesh, part.fill / 100, part.perimeters, part.material), 260)
+        checks = printability(mesh)
+        gaps = [right - left - specs.FLIP_RIB for left, right in zip(specs.FLIP_RIBS, specs.FLIP_RIBS[1:])]
+        self.assertLessEqual(max(gaps), 44.5)
+        self.assertLessEqual(checks["longest_bridge_mm"], 44.5)
+        self.assertLess(checks["support_volume_cm3"], 15)
+        self.assertEqual((checks["floating_islands"], checks["closed_void_mm3"]), (0, 0))
+        # 윗면, 립과 크래들 릴리프는 그대로다.
+        for x in (-94, 0, 94):
+            for y, top in ((-24, 75), (-1, 75), (50, 75 + 50 * tan(radians(12))), (99, 75 + 99 * tan(radians(12)))):
+                self.assertTrue(shape.is_inside((x, y, top - 0.1)))
+                self.assertFalse(shape.is_inside((x, y, top + 0.1)))
+            self.assertTrue(shape.is_inside((x, -22.5, 62.1)))
+        for x, y, z in ((-94, -8, 1), (-64, -19, 55), (-94, -8, 55)):
+            self.assertFalse(shape.is_inside((x, y, z)))
+
     def test_guide_ramps_tape_recess_and_chamfer(self):
         from sim_isaac.cad.conveyor import guide
 

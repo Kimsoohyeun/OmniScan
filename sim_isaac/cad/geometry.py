@@ -52,6 +52,16 @@ def slot(diameter, length, x, y, z, height):
             + cylinder(diameter, height, x + half_travel, y, z))
 
 
+def arch(first, last, bottom, top, thickness, foot=8):
+    """XZ 평면의 창을 Y로 뚫는 기둥. 위는 45° 지붕, 아래 모서리도 45°라 서포트 없이 찍힌다."""
+    half = (last - first) / 2
+    side = -thickness / 2
+    return prism([(first + foot, side, bottom), (last - foot, side, bottom),
+                  (last, side, bottom + foot), (last, side, top - half),
+                  (first + half, side, top), (first, side, top - half),
+                  (first, side, bottom + foot)], thickness, (0, 1, 0))
+
+
 def double_d(flat, height, x=0, y=0, z=0, diameter=5.2):
     return cylinder(diameter, height, x, y, z) & box(6, flat, height + 0.2, x, y, z - 0.1)
 

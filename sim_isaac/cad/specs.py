@@ -133,6 +133,11 @@ FLIP_RUNOUT = 25
 FLIP_NOTCH = (-63, -7, 56)  # 형상 로컬 X 상한, Y 상한, 수직 릴리프 높이
 FLIP_MOVED_M4 = (-82, 5)
 FLIP_ANGLE = 12
+FLIP_PLATE = 4  # 경사판과 평탄부 두께
+FLIP_RIB = 3
+FLIP_RIBS = (-93.5, -46.75, 0, 46.75, 93.5)  # 사이 간격 43.75 mm를 브리지로 잇는다.
+FLIP_CROSS_Y = (22, 82.5)  # 가로벽. 뒤쪽은 M4 너트 자리 앞에 둔다.
+FLIP_RIB_WINDOWS = ((-11, 16), (28, 76))  # 리브 창의 Y 구간
 FLIP_FAR_Z = BELT_Z + FLIP_LENGTH * tan(radians(FLIP_ANGLE))
 FLIP_ORIGIN = (ARM_AXES_X[1], -FRAME_WIDTH / 2 - FLIP_RUNOUT)
 
@@ -253,8 +258,10 @@ PARTS = (
                "−Y 면에서 가로 M3×16 볼트로 감지편 고정."),
     Part("15", "flag", "홈센서_감지편", (20, 4, FLAG_HEIGHT + FLAG_TOP_EXTEND), material="PLA", orientation=INVERTED,
          small=True, notes="M3 가로 볼트와 와셔로 높이 ±1 mm 조절. 5 mm 홈 가운데로 지나가게 조절."),
-    Part("16", "flip", "뒤집기_경사받침", (190, 125, FLIP_FAR_Z), supports=True,
-         notes="25 mm 평탄부를 벨트 쪽에 설치. 하류 크래들 쪽 릴리프를 맞춤. M4 나사발 또는 심으로 높이 조절."),
+    Part("16", "flip", "뒤집기_경사받침", (190, 125, FLIP_FAR_Z), fill=20, supports=True,
+         notes="25 mm 평탄부를 벨트 쪽에 설치. 하류 크래들 쪽 릴리프를 맞춤. M4 나사발 또는 심으로 높이 조절. "
+               "리브 창은 45° 지붕, 리브 사이 천장은 최대 43.75 mm 브리지로 서포트 없이 출력. "
+               "크래들 릴리프 위로 튀어나온 앞턱(약 47×5 mm)만 서포트."),
     Part("17", "tray", "격리_트레이", (108, 68, 20), qty=3, material="PLA", color="서로다른3색",
          notes="내부 100×60 mm. 3가지 색을 각각 한 개씩."),
     Part("18", "guide", "벨트_가장자리가이드", (GUIDE_LENGTH, GUIDE_THICKNESS, GUIDE_HEIGHT),

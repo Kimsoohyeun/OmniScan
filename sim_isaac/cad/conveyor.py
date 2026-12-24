@@ -1,22 +1,44 @@
 """벨트 정렬, 뒤집기와 프레임 부품."""
 
+from build123d import Axis
+
 from . import specs
-from .geometry import Hole, Model, box, cylinder, hex_prism, prism
+from .geometry import Hole, Model, arch, box, cylinder, hex_prism, prism
 from .specs import BELT_Z, FLIP_FAR_Z, FLIP_LENGTH, FLIP_RUNOUT
 
 
 def flip(_):
-    near, far = 0, FLIP_LENGTH
-    ramp = prism([(-95, near, BELT_Z - 5), (-95, far, FLIP_FAR_Z - 5),
-                  (-95, far, FLIP_FAR_Z), (-95, near, BELT_Z)], 190, (1, 0, 0))
-    shape = ramp + box(190, FLIP_RUNOUT + 0.1, 5, y=-FLIP_RUNOUT / 2 + 0.05, z=BELT_Z-5)
+    far, plate = FLIP_LENGTH, specs.FLIP_PLATE
+    slope = (FLIP_FAR_Z - BELT_Z) / far
+    ramp = prism([(-95, 0, BELT_Z - plate), (-95, far, FLIP_FAR_Z - plate),
+                  (-95, far, FLIP_FAR_Z), (-95, 0, BELT_Z)], 190, (1, 0, 0))
+    shape = ramp + box(190, FLIP_RUNOUT + 0.1, plate, y=-FLIP_RUNOUT / 2 + 0.05, z=BELT_Z - plate)
     shape += box(190, 5, 13, y=-22.5, z=62)
-    for x in (-93, -62, -31, 0, 31, 62, 93):
-        shape += prism([(x-2, -20, 4), (x-2, 100, 4), (x-2, 100, FLIP_FAR_Z-4),
-                        (x-2, 0, BELT_Z-4), (x-2, -20, BELT_Z-4)], 4, (1, 0, 0))
-    shape += box(190, 120, 5, y=40)
-    # 립 뒤의 상판을 보존하고, 잘린 리브는 45°로 다시 이어 붙인다.
     x_cut, y_cut, z_cut = specs.FLIP_NOTCH
+    # 세로 리브. 창 위 지붕이 경사판을 받치고, 앞쪽은 45°로 나와 립 체결면 밑을 받친다.
+    half = specs.FLIP_RIB / 2
+    for x in specs.FLIP_RIBS:
+        notched = x < x_cut
+        rib = prism([(x - half, -20, 0), (x - half, far, 0), (x - half, far, FLIP_FAR_Z - 1),
+                     (x - half, 0, BELT_Z - 1), (x - half, -20 if notched else -25, BELT_Z - 1),
+                     *(() if notched else ((x - half, -25, 62), (x - half, -20, 57)))],
+                    specs.FLIP_RIB, (1, 0, 0))
+        for first, last in specs.FLIP_RIB_WINDOWS:
+            if notched and first < 0:
+                continue
+            top = BELT_Z - plate - 5 + slope * (first + last) / 2
+            rib -= arch(first, last, 5, top, 10).rotate(Axis.Z, 90).translate((x, 0, 0))
+        shape += rib
+    # 가로벽 두 장이 네 M4 자리 사이를 잇고 리브가 옆으로 눕는 것을 막는다.
+    for y in specs.FLIP_CROSS_Y:
+        wall_top = BELT_Z + slope * y
+        wall = box(188, specs.FLIP_RIB, wall_top - 2, y=y)
+        for left, right in zip(specs.FLIP_RIBS, specs.FLIP_RIBS[1:]):
+            wall -= arch(left + 7, right - 7, 8, wall_top - plate - 5, 10).translate((0, y, 0))
+        shape += wall
+    # 바닥은 M4 자리와 리브 끝을 잇는 띠만 남긴다.
+    shape += box(190, 18, 5, y=-11) + box(190, 17, 5, y=91.5) + box(50, 21, 5, x=-70, y=3.5)
+    # 크래들 자리를 비우고, 잘린 리브는 45°로 다시 이어 붙인다.
     shape -= prism([(-96, -20, -1), (-96, y_cut, -1), (-96, y_cut, z_cut),
                     (-96, -20, z_cut + 13)],
                    x_cut + 96, (1, 0, 0))
