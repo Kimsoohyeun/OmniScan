@@ -125,7 +125,7 @@ Isaac Sim 없이 돌아갑니다. PR을 올리면 같은 시험이 자동으로 
 
 ```bash
 python -m pip install -r sim_isaac/requirements-ci.txt
-python -m unittest discover -s sim_isaac/tests -v
+python sim_isaac/tests/run_parallel.py         # 단위 시험. 파일마다 나눠 동시에 돌린다
 python sim_isaac/cell_logic.py                  # 밀기·집기 판단 자체 시험
 python sim_isaac/trials.py selftest-density     # 더미 생성 자체 시험
 ```
