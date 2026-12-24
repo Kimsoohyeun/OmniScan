@@ -222,7 +222,7 @@ PARTS = (
            orientation=SIDE, value=d, notes="얇은 케이블타이로 평면 받침에 고정.") for d in (4, 5, 6, 8)),
     Part("10", "assist", "보조카메라_브래킷", (45, 43, 40.36), supports=True,
          notes="40° 하향. Ø2.6 mm M2/M2.5 여유 홀. 레일이나 2020 지주에 달아 높이 조정."),
-    Part("11", "inspection", "검사카메라_하우징", (81, 81, 65), supports=True,
+    Part("11", "inspection", "검사카메라_하우징", (81, 81, 65), fill=20, supports=True,
          notes="70×70×3 mm 아크릴 별도. 좌우 Z15~30, Y±9 USB 관통 홈. OV5640은 폼테이프와 케이블타이로 고정해 렌즈 Z30 조절."),
     Part("12", "astra", "AstraS_직각어댑터", (176, 66, 50), supports=True,
          notes="M6×12 이하 볼트 사용, 나사 깊이 7.2 mm 주의. 클립 내폭 168 mm. 밴드 2개와 기둥 별도."),
@@ -230,7 +230,7 @@ PARTS = (
          notes="출력물 높이 247 mm. Z 조형 높이 250 mm 이상인 장비 사용. 세워 출력할 수 없으면 눕혀 출력하고 알려 주세요. "
                "M4 힌지 1개, 밑면 높이판 2~4장을 M4 4곳으로 체결(기본 3장)."),
     Part("12a", "mast_plate", "턴테이블카메라_높이판", (*MAST_FOOTPRINT, MAST_PLATE_THICKNESS),
-         qty=4, fill=100, notes="M4 관통 홀 4개(36×34 mm). 2/3/4장으로 20/30/40 mm를 맞춤."),
+         qty=4, notes="M4 관통 홀 4개(36×34 mm). 2/3/4장으로 20/30/40 mm를 맞춤."),
     Part("12a", "camera_tray", "턴테이블카메라_힌지받침", (68, 43, 14), supports=True,
          notes="OV5640을 폼테이프·케이블타이로 고정. 수평에서 아래로 57° 조정."),
     *(Part("13", "platter", f"턴테이블_상판_{color}", (120, 120, 20), orientation=INVERTED,
@@ -276,7 +276,7 @@ PARTS = (
          notes="홈 없는 바깥면을 출력 바닥에 놓음. 19 mm 폭 × 약 1 mm 두께 아크릴 양면 폼테이프를 "
                "100 mm 길이로 잘라 홈에 부착. 바닥은 날개 윗면에 얹고 벨트 위 +8±1.5 mm 확인. 뒤집기 받침 구간 제외."),
     *(Part("20", "cradle", f"벨트_{side}_크래들",
-           (CRADLE_INNER_WIDTH + 2 * CRADLE_WALL, depth, lift + CRADLE_RIM), value=lift,
+           (CRADLE_INNER_WIDTH + 2 * CRADLE_WALL, depth, lift + CRADLE_RIM), value=lift, fill=20,
            notes="안쪽 폭 112 mm. 턱마다 약 6 mm 폼 스트립을 나사·날개가 없는 위치에 붙여 유격 제거. "
                  "받침 위 심으로 벨트 윗면을 75 mm에 맞춤. M4 고정홀 2개.")
       for side, depth, lift in zip(("높은쪽", "낮은쪽"), CRADLE_DEPTH, CRADLE_LIFT)),

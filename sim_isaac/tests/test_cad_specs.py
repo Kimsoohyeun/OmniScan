@@ -104,7 +104,7 @@ class CadSpecsTests(unittest.TestCase):
         self.assertNotIn("짧은손가락_패드28도", table)
         self.assertNotIn("뒤집기_탈착립", table)
         plate = next(part for part in specs.PARTS if part.key == "mast_plate")
-        self.assertEqual((plate.bounds, plate.qty, plate.material, plate.fill), ((50, 48, 10), 4, "PETG", 100))
+        self.assertEqual((plate.bounds, plate.qty, plate.material, plate.fill), ((50, 48, 10), 4, "PETG", 35))
         for row, part in zip(table.splitlines()[8:8 + len(ORDERED)], ORDERED, strict=True):
             self.assertIn("| 0.25 mm |" if part.key == "shim" else "| 0.2 mm |", row)
             self.assertEqual("브림 권장" in row, part.small)
