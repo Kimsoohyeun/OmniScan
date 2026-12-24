@@ -10,8 +10,10 @@ from zipfile import ZipFile
 import yaml
 
 from sim_isaac.cad import specs
-from sim_isaac.cad.order import ORDER_FILENAME, ZIP_FILENAME, order_table, write_order
+from sim_isaac.cad.order import (ORDER_FILENAME, README_FILENAME, STEP_FOLDER, ZIP_FILENAME, condition, folders,
+                                 order_table, part_path, verify_order, write_order)
 
+ORDERED = [part for part in specs.PARTS if part.ordered]
 HAS_CAD = all(importlib.util.find_spec(module) for module in ("build123d", "trimesh", "rtree"))
 
 
@@ -83,6 +85,8 @@ class CadSpecsTests(unittest.TestCase):
     def test_order_metadata_and_zip(self):
         files = [name for part in specs.PARTS for name in part.files]
         self.assertEqual((len(specs.PARTS), sum(part.qty for part in specs.PARTS)), (41, 67))
+        self.assertEqual((len(ORDERED), sum(part.qty for part in ORDERED)), (39, 65))
+        self.assertEqual([part.key for part in specs.PARTS if not part.ordered], ["arm1", "arm2"])
         self.assertFalse({"02", "19"} & {part.number for part in specs.PARTS})
         self.assertEqual(len(files), len(set(files)))
         for part in specs.PARTS:
@@ -91,8 +95,8 @@ class CadSpecsTests(unittest.TestCase):
             for name in part.files:
                 self.assertTrue(name.startswith(f"{part.number}_"))
                 self.assertIn(f"_{part.qty}ea_{part.orientation}.", name)
-        table = order_table(specs.PARTS, "세트 발주 보류")
-        self.assertIn("발주 41종, 총 67개 (STL 41개, STEP 41개).", table)
+        table = order_table(ORDERED, "세트 발주 보류")
+        self.assertIn("발주 39종, 총 65개 (STL 39개, STEP 39개).", table)
         self.assertIn("STL은 출력 방향으로 놓여 있다. 회전하지 않고 그대로 출력한다.", table)
         self.assertIn("04번 28° 패드 6개", table)
         self.assertIn("16번 탈착 립 3종", table)
@@ -100,19 +104,20 @@ class CadSpecsTests(unittest.TestCase):
         self.assertNotIn("뒤집기_탈착립", table)
         plate = next(part for part in specs.PARTS if part.key == "mast_plate")
         self.assertEqual((plate.bounds, plate.qty, plate.material, plate.fill), ((50, 48, 10), 4, "PETG", 100))
-        for row, part in zip(table.splitlines()[8:8 + len(specs.PARTS)], specs.PARTS, strict=True):
+        for row, part in zip(table.splitlines()[8:8 + len(ORDERED)], ORDERED, strict=True):
             self.assertIn("| 0.25 mm |" if part.key == "shim" else "| 0.2 mm |", row)
             self.assertEqual("브림 권장" in row, part.small)
         self.assertIn("02번 푸셔 4종 제외", table)
         self.assertIn("19번 날개 돌출 4~5 mm", table)
         self.assertIn("M6×12 이하 볼트 사용, 나사 깊이 7.2 mm 주의", table)
         self.assertIn("TPU 95A", table)
-        arm_rows = [row for row in table.splitlines() if row.startswith("| 05 |")]
-        self.assertEqual(len(arm_rows), 2)
-        for row, fastener in zip(arm_rows, ("M4×30", "M4×35"), strict=True):
-            self.assertIn(fastener, row)
-            self.assertIn("| 30% | 0.2 mm | 4겹 이상 |", row)
-            self.assertIn("안쪽 칸 천장은 서포트 없이 브리지로 출력, 바깥 돌출부만 서포트", row)
+        # 두 팔 받침은 합판으로 만들어 발주하지 않는다. 출력용 조건은 예비안으로 남긴다.
+        self.assertNotIn("| 05 |", table)
+        self.assertIn("05번 두 팔 받침은 사용자가 12 mm 합판으로", table)
+        for part, fastener in zip([part for part in specs.PARTS if part.number == "05"], ("M4×30", "M4×35"), strict=True):
+            self.assertIn(fastener, part.notes)
+            self.assertEqual((part.fill, part.perimeters), (30, 4))
+            self.assertIn("안쪽 칸 천장은 서포트 없이 브리지로 출력, 바깥 돌출부만 서포트", part.notes)
         self.assertIn("0.2 mm", table)
         self.assertIn("07–09", table)
         platters = [part for part in specs.PARTS if part.number == "13"]
@@ -127,16 +132,60 @@ class CadSpecsTests(unittest.TestCase):
         self.assertIn("무광 민트", table)
         self.assertIn("무광 하늘색(80, 180, 220), 그다음 무광 연두(140, 200, 60)", table)
         self.assertIn("무채색으로 대체 불가", table)
+
+    def _write_empty_order(self, path):
+        for part in ORDERED:
+            for suffix in ("stl", "step"):
+                target = part_path(path, part, suffix)
+                target.parent.mkdir(exist_ok=True)
+                target.touch()
+        write_order(path, ORDERED, "세트 발주 보류")
+
+    def test_order_zip_groups_files_by_print_condition(self):
         with TemporaryDirectory() as directory:
             path = Path(directory)
-            parts = specs.PARTS[:2]
-            for part in parts:
-                for filename in part.files:
-                    (path / filename).touch()
-            write_order(path, parts, "세트 발주 보류")
+            self._write_empty_order(path)
             with ZipFile(path / ZIP_FILENAME) as archive:
-                self.assertIsNone(archive.testzip())
-                self.assertCountEqual(archive.namelist(), [ORDER_FILENAME, *files[:4]])
+                names = archive.namelist()
+                note = archive.read(README_FILENAME).decode("utf-8-sig")
+            self.assertEqual(names[:2], [README_FILENAME, ORDER_FILENAME])
+            self.assertEqual(len(names), 2 + 2 * len(ORDERED))
+            self.assertFalse([name for name in names if "팔_받침" in name])
+            self.assertIn("전체: 파일 39개, 출력 65개", note)
+            self.assertIn("TPU 95A 패드 4개", note)
+            self.assertIn("무광 검정 1개, 무광 민트 1개", note)
+            for part in ORDERED:
+                folder = folders()[condition(part)]
+                self.assertIn(f"{folder}/{part.files[0]}", names)
+                self.assertIn(f"{STEP_FOLDER}/{part.files[1]}", names)
+                self.assertIn(f"채움{part.fill}_벽{part.perimeters}겹", folder)
+            self.assertEqual([check for check in verify_order(path / ZIP_FILENAME) if not check["passed"]], [])
+
+    def test_order_check_catches_mismatched_zip(self):
+        def failed(change):
+            with TemporaryDirectory() as directory:
+                path = Path(directory)
+                self._write_empty_order(path)
+                broken = path / "broken.zip"
+                with ZipFile(path / ZIP_FILENAME) as source, ZipFile(broken, "w") as target:
+                    for name in source.namelist():
+                        new_name, data = change(name, source.read(name))
+                        if new_name:
+                            target.writestr(new_name, data)
+                return [check["check"] for check in verify_order(broken) if not check["passed"]]
+
+        self.assertEqual(failed(lambda name, data: (name, data)), [])
+        tray = "17_격리_트레이_PLA_3ea_바닥면.stl"
+        for label, change in {
+            "폴더 채움": lambda name, data: (name.replace("서로다른3색_채움35", "서로다른3색_채움10"), data),
+            "표 수량": lambda name, data: (name, data.replace("| 3 | 바닥면 |".encode(), "| 1 | 바닥면 |".encode())
+                                         if name == ORDER_FILENAME else data),
+            "안내문 수량": lambda name, data: (name, data.replace("출력 65개".encode(), "출력 39개".encode())),
+            "안내문 재료": lambda name, data: (name, data.replace("재료 TPU 95A".encode(), "재료 PLA".encode())),
+            "빠진 파일": lambda name, data: (None if name.endswith(tray) else name, data),
+        }.items():
+            with self.subTest(label):
+                self.assertTrue(failed(change))
 
 
 @unittest.skipUnless(HAS_CAD, "CAD 전용 설치 환경에서 실행")

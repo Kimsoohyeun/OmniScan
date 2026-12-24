@@ -151,6 +151,7 @@ PRINT_ANGLES = {FLAT: 0, SIDE: 90, INVERTED: 180, BACK: -90}
 OMITTED = {
     "02": "푸셔 4종 제외. 손가락을 세우면 미는 판이 바닥을 향하고 집는 쪽으로 약 8 mm 돌출. 흰색 팔의 두 손가락을 벌려 포크처럼 밀기.",
     "04": "28° 패드 6개는 보류 중인 03번 단축 손가락 전용이므로 제외. 공식 손가락용 20° 패드 4개를 발주.",
+    "05": "두 팔 받침은 사용자가 12 mm 합판으로 직접 만들기로 해 제외 (2026-12-24). 출력용 설계는 예비안으로 코드에 보관.",
     "05a": "높이 비교용 선택품. 125 mm 기준 적용",
     "06": "실측에서 기존 32 mm 손목 카메라와 거치대 장착 확인. 장착 인터페이스 확인 전 예비품 생략",
     "07–09": "실측표와 출력 요청 목록에 배정된 부품 없음",
@@ -176,6 +177,8 @@ class Part:
     supports: bool = False
     layer_height: float = 0.2
     perimeters: int = 3
+    color: str = "아무색"
+    ordered: bool = True  # False는 코드에 남긴 예비안. 발주 ZIP에 넣지 않는다.
 
     @property
     def stem(self):
@@ -195,10 +198,10 @@ PARTS = (
     Part("01", "hole_gauge", "볼트_홀게이지", (48, 14, 4), material="PLA"),
     Part("04", "pad", "공식손가락_패드20도", (13, 18, 8), qty=4,
          material="TPU 95A", fill=100, small=True, value=20),
-    Part("05", "arm1", "흰색팔_받침", (174, 204, 125), fill=30, perimeters=4,
+    Part("05", "arm1", "흰색팔_받침", (174, 204, 125), fill=30, perimeters=4, ordered=False,
          notes="45° 방향 원호 장공 4개. M4×30·Ø12 큰 와셔·너트 4세트, "
                "책상에 고정하기 전에 바닥에서 Ø14 소켓으로 조임. 바닥판 M5 육각구멍붙이 볼트 ×4. " + ARM_STAND_PRINT_NOTES),
-    Part("05", "arm2", "검은색팔_받침", (157, 172, 129), fill=30, perimeters=4,
+    Part("05", "arm2", "검은색팔_받침", (157, 172, 129), fill=30, perimeters=4, ordered=False,
          notes="좌우·뒤 위치결정 턱, Ø5.5 관통 홀 4개. M4×35 접시머리·와셔·너트 4세트, "
                "책상에 고정하기 전에 바닥에서 Ø14 소켓으로 조임. 바닥판 M5 육각구멍붙이 볼트 ×4. " + ARM_STAND_PRINT_NOTES),
     *(Part("06a", "clip", f"케이블_클립{d}", (d + 14, 12, d/2 + 3 + ((d/2 + 2)**2 - (d*0.315)**2)**0.5), qty=2, small=True,
@@ -217,7 +220,7 @@ PARTS = (
     Part("12a", "camera_tray", "턴테이블카메라_힌지받침", (68, 43, 14), supports=True,
          notes="OV5640을 폼테이프·케이블타이로 고정. 수평에서 아래로 57° 조정."),
     *(Part("13", "platter", f"턴테이블_상판_{color}", (120, 120, 20), orientation=INVERTED,
-           supports=True, notes=f"{finish} M8×50 mm 강재 육각볼트와 M8 너트 사용(명목 물림 5.5 mm). "
+           supports=True, color=f"무광{color}", notes=f"{finish} M8×50 mm 강재 육각볼트와 M8 너트 사용(명목 물림 5.5 mm). "
                                 "작은 육각 홈에만 필요한 서포트 적용.")
       for color, finish in (
           ("검정", "무광 검정으로 출력."),
@@ -247,7 +250,7 @@ PARTS = (
          small=True, notes="M3 가로 볼트와 와셔로 높이 ±1 mm 조절. 5 mm 홈 가운데로 지나가게 조절."),
     Part("16", "flip", "뒤집기_경사받침", (190, 125, FLIP_FAR_Z), supports=True,
          notes="25 mm 평탄부를 벨트 쪽에 설치. 하류 크래들 쪽 릴리프를 맞춤. M4 나사발 또는 심으로 높이 조절."),
-    Part("17", "tray", "격리_트레이", (108, 68, 20), qty=3, material="PLA",
+    Part("17", "tray", "격리_트레이", (108, 68, 20), qty=3, material="PLA", color="서로다른3색",
          notes="내부 100×60 mm. 3가지 색을 각각 한 개씩."),
     Part("18", "guide", "벨트_가장자리가이드", (GUIDE_LENGTH, GUIDE_THICKNESS, GUIDE_HEIGHT),
          qty=2, material="PLA", orientation=BACK,
