@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
+from enum import Enum
 from typing import TYPE_CHECKING, Callable, ContextManager, Protocol
 
 import numpy as np
@@ -9,6 +11,40 @@ import numpy as np
 if TYPE_CHECKING:
     from cell_logic import Box
     from so101 import So101
+
+
+class Ask(Enum):
+    LIFTED = "lifted"
+    HELD = "held"
+    PLACED = "placed"
+    ARRIVED = "arrived"
+    ROLLED = "rolled"
+    EXITED = "exited"
+
+
+class Check(Enum):
+    YES = "yes"
+    NO = "no"
+    UNKNOWN = "unknown"
+
+    def __bool__(self):
+        raise TypeError("Check는 YES, NO, UNKNOWN 중 하나와 명시적으로 비교하세요.")
+
+
+@dataclass(frozen=True)
+class Verdict:
+    check: Check
+    reason: str
+    neighbors: tuple[str, ...] = ()  # NO면 함께 사라진 이웃, YES면 움직여서 다시 볼 이웃
+    pose: Box | None = None  # 확인에 사용한 새 관측
+
+
+class Unconfirmed(RuntimeError):
+    """확인하지 못한 상자는 공정의 사람 호출 경로로 보낸다."""
+
+    def __init__(self, ask: Ask, name: str, verdict: Verdict):
+        self.ask, self.name, self.verdict = ask, name, verdict
+        super().__init__(f"{name} {ask.value} 확인 {verdict.check.value} ({verdict.reason})")
 
 
 class ArmPort(Protocol):
@@ -76,6 +112,30 @@ class CellPort(Protocol):
 
     def pile(self) -> list[Box]:
         """입력 구역 위 박스들의 현재 상태를 읽는다. Isaac은 물리 정답을 쓴다."""
+        ...
+
+    def confirm(self, ask: Ask, name: str, *, arm: ArmPort | None = None) -> Verdict:
+        """움직인 뒤 새로 본 것으로 결과를 답한다. box()의 자세는 계획용이라 근거로 쓰지 않는다."""
+        ...
+
+    def gripping(self, arm: ArmPort, name: str) -> None:
+        """name을 집으려고 손가락을 닫기 직전에 알린다."""
+        ...
+
+    def gripped(self, arm: ArmPort, name: str, box_in_grip: np.ndarray) -> None:
+        """쥔 뒤 알린다. box_in_grip은 잡는 점 좌표계에서 본 박스 자세(4x4, mm)의 추정값이다."""
+        ...
+
+    def placed(self, arm: ArmPort, name: str, goal: Box, zone: str) -> None:
+        """손가락을 연 직후 놓으려던 자세를 알린다. zone은 belt, table, storage, plate 중 하나다."""
+        ...
+
+    def touched(self, names: tuple[str, ...]) -> None:
+        """손끝이 밀거나 막아서 자리가 달라질 수 있는 박스를 알린다."""
+        ...
+
+    def look(self) -> None:
+        """차례를 시작할 때 새로 본다. 팔은 비켜 있다."""
         ...
 
     def parking(self, k: int) -> tuple[float, float, float]:

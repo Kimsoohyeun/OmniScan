@@ -41,7 +41,7 @@ import numpy as np
 from arm_motion import Unreachable
 from box_model import ean13
 from cell_logic import WALL_MARGIN, Box, Gallery, Tray, _blocked, decide, face_frame, grasps, grip_depth, judge, project, rect, show_pose
-from cell_port import ArmPort, CellPort
+from cell_port import ArmPort, Ask, CellPort, Check, Unconfirmed, Verdict
 from config import HERE, KNOWN, OUT as OUT_ROOT, known_products, load_config
 from place_path import CLEAR_ABOVE, arc_points, high_place_candidates, release_offset
 from scan_geometry import flatten_top
@@ -329,15 +329,31 @@ class Flow:
     def let_go(self, name: str) -> None:
         self.held.pop(name, None)
 
-    def lift_rise(self, name: str, z_before: float) -> float:
-        return float(self.cell.box(name).center[2] - z_before)
+    def confirmed_pose(self, ask: Ask, name: str, *, arm: ArmPort | None = None) -> Box | None:
+        verdict = self.cell.confirm(ask, name, arm=arm)
+        if verdict.check is not Check.YES:
+            raise Unconfirmed(ask, name, verdict)
+        return verdict.pose
+
+    @staticmethod
+    def lift_result(verdict: Verdict, z_before: float) -> float | Check:
+        if verdict.check is Check.YES and verdict.pose is not None:
+            return float(verdict.pose.center[2] - z_before)
+        return verdict.check
+
+    def lift_rise(self, name: str, z_before: float, *, arm: ArmPort | None = None) -> float | Check:
+        verdict = self.cell.confirm(Ask.LIFTED, name, arm=arm)
+        if verdict.check is Check.UNKNOWN:
+            raise Unconfirmed(Ask.LIFTED, name, verdict)
+        self._rejected_lift = verdict if verdict.check is Check.NO else None
+        return self.lift_result(verdict, z_before)
 
     def before_test_lift(self, arm, name: str) -> None:
         """시험 들림 전 관측을 추가할 때만 재정의한다."""
 
-    def test_lift_rise(self, arm, name: str, z_before: float) -> float | None:
-        """들림 높이 또는 이미 운반을 중단한 경우 None."""
-        return self.lift_rise(name, z_before)
+    def test_lift_rise(self, arm, name: str, z_before: float) -> float | Check | None:
+        """관측한 들림 높이, 높이 없는 확인 응답, 또는 이미 중단한 경우 None."""
+        return self.lift_rise(name, z_before, arm=arm)
 
     def grasp_box(self, arm: ArmPort, name: str, options, record: bool, refresh=None, *, attempts: int = 4) -> np.ndarray | None:
         """박스를 집어 30mm 든다. 성공하면 잡는 점 좌표계에서 본 박스 자세 (4, 4). 네 번까지 해 본다.
@@ -345,6 +361,7 @@ class Flow:
         refresh: 실패한 뒤 박스 자세를 다시 보고 집기 후보를 새로 내는 함수. 내려가다 막히면 닫지 않고 다음 후보로 간다.
         """
         self.let_go(name)
+        self._rejected_lift = None
         tried: set = set()
         options = list(options)
         for attempt in range(attempts):
@@ -384,20 +401,29 @@ class Flow:
             else:
                 hold = lambda p: arm.kin.solve_down(p, g.finger_yaw, tcp_hold)  # noqa: E731
                 arm.line(hold, at - f * FIXED_GAP, at, 20)  # 고정 손가락을 박스 면에 붙인다
+                self.cell.gripping(arm, name)
                 arm.gripper(CLOSED, 0.6)
                 arm.wait(0.3)
                 self.last_grasp_point = at.copy()
                 self.before_test_lift(arm, name)
                 arm.line(hold, at, at + [0, 0, 30], 40)
-                rise = self.test_lift_rise(arm, name, z_before)
+                try:
+                    rise = self.test_lift_rise(arm, name, z_before)
+                except Unconfirmed:
+                    self.cell.recorder = None
+                    if recorder:
+                        recorder.save(False, f"pick {name}")
+                        self.episodes += 1
+                    raise
                 if rise is None:
                     if recorder:
                         self.cell.recorder = None
                         recorder.save(False, f"pick {name}")
                         self.episodes += 1
                     return None
-                ok = bool(rise > LIFT_OK)
-                log("집기", f"{arm.name}가 {name} 집기 {'성공' if ok else '실패'}: {rise:.0f}mm 따라 올라옴, "
+                ok = rise is Check.YES if isinstance(rise, Check) else bool(rise > LIFT_OK)
+                evidence = f"확인 {rise.value}" if isinstance(rise, Check) else f"{rise:.0f}mm 따라 올라옴"
+                log("집기", f"{arm.name}가 {name} 집기 {'성공' if ok else '실패'}: {evidence}, "
                            f"그리퍼 {math.degrees(arm.joints()[5]):.1f}도, 가운데에서 {g.shift:+.0f}mm",
                     box=name, success=ok, rise=rise, attempt=attempt)
             if recorder:
@@ -414,7 +440,12 @@ class Flow:
                     box_in_grip = np.linalg.inv(arm.kin.grip(q_at, tcp_hold)) @ t_box
                 else:
                     self.held[name] = (width, float(at[2] - bottom_before))
-                    box_in_grip = self.measure_grip(arm, name)
+                    q_at = arm.kin.solve_down(at, g.finger_yaw, tcp_hold)
+                    hand = arm.kin.grip(q_at, tcp_hold)
+                    estimate = np.eye(4)
+                    estimate[:3, :3], estimate[:3, 3] = before.rot, before.center
+                    box_in_grip = self.measure_grip(arm, name, np.linalg.inv(hand) @ estimate)
+                self.cell.gripped(arm, name, box_in_grip)
                 log("쥠", f"{name}을 잡은 자세: 잡는 점에서 박스 가운데까지 {np.round(box_in_grip[:3, 3], 1).tolist()}mm, "
                          f"박스가 기운 각 {math.degrees(math.acos(np.clip(box_in_grip[2, 2], -1, 1))):.1f}도", box=name)
                 return box_in_grip
@@ -425,18 +456,39 @@ class Flow:
             self.cell.wait(0.5)
             if refresh is not None and attempt + 1 < attempts:
                 options = refresh()
+        if self._rejected_lift is not None:
+            raise Unconfirmed(Ask.LIFTED, name, self._rejected_lift)
         return None
 
-    def measure_grip(self, arm: ArmPort, name: str) -> np.ndarray:
-        """손 안의 박스 자세를 정답값으로 잰다 (잡는 점 좌표계, 4x4). 실물에서는 손목 카메라로 재는 단계에 해당."""
-        b = self.cell.box(name)
+    def held_verdict(self, arm: ArmPort, name: str, phase: str) -> Verdict:
+        verdict = self.cell.confirm(Ask.HELD, name, arm=arm)
+        if verdict.check is Check.UNKNOWN:
+            log("쥠", f"{name} {phase}에 쥠을 확인할 수 없음: {verdict.reason}", box=name,
+                phase=phase, check=verdict.check.value)
+        return verdict
+
+    def measure_grip(self, arm: ArmPort, name: str, estimate: np.ndarray) -> np.ndarray:
+        """확인 자세가 있으면 잡는 점 좌표계에서 손 안의 박스 자세를 다시 잰다."""
+        verdict = self.held_verdict(arm, name, "쥠 자세 측정")
+        if verdict.check is Check.NO:
+            raise Unconfirmed(Ask.HELD, name, verdict)
+        b = verdict.pose
+        if verdict.check is Check.UNKNOWN or b is None:
+            return estimate
         t_box = np.block([[b.rot, b.center[:, None]], [np.zeros((1, 3)), np.ones((1, 1))]])
         return np.linalg.inv(arm.kin.grip(arm.joints()[:-1], self.tcp_of(name))) @ t_box
 
-    def check_hold(self, arm: ArmPort, name: str, box_in_grip: np.ndarray, phase: str) -> float:
+    def check_hold(self, arm: ArmPort, name: str, box_in_grip: np.ndarray, phase: str, *, required: bool = False) -> float:
         """박스가 손 안에서 얼마나 밀렸는지 (정답 자세와 팔 관절값으로 계산한 자세의 차이). 위치 차이(mm)를 돌려준다."""
+        verdict = self.held_verdict(arm, name, phase)
+        if verdict.check is Check.NO:
+            if required:
+                raise Unconfirmed(Ask.HELD, name, verdict)
+            return math.inf
+        b = verdict.pose
+        if verdict.check is Check.UNKNOWN or b is None:
+            return 0.0
         t = arm.kin.grip(arm.joints()[:-1], self.tcp_of(name)) @ box_in_grip
-        b = self.cell.box(name)
         dp = float(np.linalg.norm(b.center - t[:3, 3]))
         dr = math.degrees(math.acos(np.clip((np.trace(t[:3, :3].T @ b.rot) - 1) / 2, -1, 1)))
         self.holds.append({"box": name, "phase": phase, "mm": round(dp, 1), "deg": round(dr, 1)})
@@ -472,7 +524,7 @@ class Flow:
         return release_offset(arm.kin, self.grip_offset, np.asarray(point, float), finger_yaw, width)
 
     def place(self, arm: ArmPort, name: str, box_in_grip: np.ndarray, center_xy, yaw: float, surface: float,
-              turns=None, prefer_high: bool = False, release_gap: float = OPEN_GAP) -> None:
+              turns=None, prefer_high: bool = False, release_gap: float = OPEN_GAP, *, zone: str = "belt") -> None:
         """든 박스를 center_xy에 길이 방향 yaw로 내려놓고 팔을 뺀다. turns: 받아들이는 추가 회전 (기본은 180도, 끝면으로 선 박스는 90도마다).
         prefer_high: True면 호 경로 전체가 풀리며 운반 높이가 가장 높은 손가락 방향을 먼저 고른다 (Stage 1 벨트 위 2층 더미 넘기기)."""
         tcp = self.tcp_of(name)
@@ -510,12 +562,14 @@ class Flow:
                 candidates.append((finger_yaw, point, release_tcp, solve, lift, above, 0.0))
         for finger_yaw, point, release_tcp, solve, lift, above, _ in candidates:
             carry = float(above[2])
+            release_in_grip = box_in_grip
             try:
                 arm.move(solve(lift), 0.6)
                 arm.through(solve, arc_points(arm.kin, lift, above), 120)
-                if name not in self._plan_box and self.check_hold(arm, name, box_in_grip, "놓기 직전") > 2:
+                slip = self.check_hold(arm, name, box_in_grip, "놓기 직전", required=True)
+                if name not in self._plan_box and slip > 2:
                     # 옮기는 동안 손 안에서 밀렸다: 다시 잰 자세로 놓을 자리와 손가락 방향을 고친다
-                    now = self.measure_grip(arm, name)
+                    now = self.measure_grip(arm, name, box_in_grip)
                     held_now = math.atan2(now[1, axis], now[0, axis])
                     fy = min((math.remainder(yaw - held_now + turn, 2 * math.pi) for turn in turns),
                              key=lambda v: abs(math.remainder(v - finger_yaw, 2 * math.pi)))
@@ -524,12 +578,15 @@ class Flow:
                     if fix([*fixed[:2], carry]) is not None and fix(fixed) is not None:
                         arm.move(fix([*fixed[:2], carry]), 0.4)
                         finger_yaw, point, solve, above = fy, fixed, fix, np.array([*fixed[:2], carry])
+                        release_in_grip = now
                 arm.line(solve, above, point, 50)
             except Unreachable as error:
                 log("경로", f"{arm.name} {error}. 다른 손가락 방향으로 다시 계산", box=name)
                 continue
             self.release_attach(name)
             arm.gripper(self.jaw_angle(release_gap), 0.4)
+            self.cell.placed(arm, name, Box(name, box.product, goal, rot_z(finger_yaw) @ release_in_grip[:3, :3],
+                                            box.size, box.barcode), zone)
             release = lambda p, tcp_r=release_tcp: arm.kin.solve_down(p, finger_yaw, tcp_r)  # noqa: E731
             # 손가락이 박스 윗면 위로 빠져나오면 된다. 먼 자리에 키 큰 박스를 놓으면 50mm가 닿지 않아 닿는 만큼만 뺀다
             rise = next((up for up in range(50, 24, -5) if release(point + [0, 0, up]) is not None), 25)
@@ -550,7 +607,7 @@ class Flow:
             goal[2] -= 5
         arm.line(lambda p: arm.kin.solve_down(p, yaw, tcp), now[:3, 3], goal, 80)
         if box_in_grip is not None:
-            self.check_hold(arm, exclude, box_in_grip, "운반 높이로 들어 올린 뒤")
+            self.check_hold(arm, exclude, box_in_grip, "운반 높이로 들어 올린 뒤", required=True)
 
     # -- Stage 1 --
     def _push_back_poly(self, p) -> np.ndarray:
@@ -604,6 +661,7 @@ class Flow:
         arm.gripper(self.push_jaw(p), 0.2 if p.fork_gap is None else 0.4)
         arm.move(solve(start + [0, 0, 70]))
         arm.line(solve, start + [0, 0, 70], start, 80)
+        self.cell.touched((p.box_id,))
         arm.line(solve, start, end, 40, on_tick=capture_contact if stack_push else None)
         back = end - np.array([*p.direction, 0]) * 8
         arm.line(solve, end, back, 40)
@@ -736,7 +794,7 @@ class Flow:
             return None, shown, True, box_in_grip
         arm.move(hub_q, 0.5)
         lost = self.check_hold(arm, name, box_in_grip, "Stage 2 끝") > 40
-        return found, shown, lost, self.measure_grip(arm, name)
+        return found, shown, lost, box_in_grip if lost else self.measure_grip(arm, name, box_in_grip)
 
     def show_keep_out(self, name: str) -> list:
         """Stage 2에서 든 박스가 들어가면 안 되는 원기둥 (가운데, 반지름, 윗면): 턴테이블과 트레이"""
@@ -780,8 +838,9 @@ class Flow:
         x0 = self.cell.box(name).center[0]
         self.cell.wait(3.0)
         self.cell.belt_stop()
-        moved = self.cell.box(name).center[0] - x0
-        log("벨트", f"{name}을 벨트로 내보냄 ({moved:.0f}mm 이동)", box=name, moved=moved)
+        pose = self.confirmed_pose(Ask.EXITED, name)
+        moved = float(pose.center[0] - x0) if pose is not None else None
+        log("벨트", f"{name}을 벨트로 내보냄" + (f" ({moved:.0f}mm 이동)" if moved is not None else ""), box=name, moved=moved)
         self.cell.put_away(name)
 
     # -- Stage 3 --
@@ -793,7 +852,8 @@ class Flow:
         if box_in_grip is None:
             raise RuntimeError(f"Arm 1이 스캔 슬롯의 {name}을 집지 못했다")
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
-        self.place(arm, name, box_in_grip, self.cfg["turntable"]["center_xy"], 0.0, self.z0)
+        self.place(arm, name, box_in_grip, self.cfg["turntable"]["center_xy"], 0.0, self.z0, zone="table")
+        self.confirmed_pose(Ask.PLACED, name, arm=arm)
         log("Stage 3", f"Arm 1이 {name}을 턴테이블로 옮김", box=name)
 
     def rotate_turntable(self, degrees: float) -> None:
@@ -887,6 +947,7 @@ class Flow:
             raise RuntimeError(f"Arm 2가 턴테이블의 {name}을 집지 못했다")
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
         self.place(arm, name, box_in_grip, self.cfg["scan_slot_xy"], self.scan_yaw, self.z0)
+        self.confirmed_pose(Ask.PLACED, name, arm=arm)
 
     def isolate(self, name: str, kind: str) -> None:
         arm = self.cell.arms["arm2"]
@@ -897,7 +958,8 @@ class Flow:
             raise RuntimeError(f"Arm 2가 턴테이블의 {name}을 집지 못했다")
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
         tray = next(t for t in self.cfg["isolation"]["trays"] if t["name"] == TRAYS[kind])
-        self.place(arm, name, box_in_grip, tray["xy"], 0.0, self.z0)
+        self.place(arm, name, box_in_grip, tray["xy"], 0.0, self.z0, zone="storage")
+        self.confirmed_pose(Ask.PLACED, name, arm=arm)
         log("격리", f"Arm 2가 {name}을 {tray['name']} 트레이로 옮김", box=name, tray=tray["name"])
 
     def recognize_hidden(self, before: Gallery) -> None:
@@ -958,6 +1020,7 @@ class Flow:
         self.setup_db()
         picked, pushes_in_row = 0, 0
         while picked < args.boxes:
+            self.cell.look()
             pile = self.cell.pile()
             d = decide(pile, self.tray, self.depth, GRIP_DEPTH, self.blade[:2], self.z0 + 10)
             chosen_push = self.choose_push(d.options, pile) if d.kind == "push" else None
@@ -977,20 +1040,20 @@ class Flow:
             pushes_in_row = 0
             name = d.grasp.box_id
             arm = self.cell.arms["arm2"]
-            box_in_grip = self.grasp_box(arm, name, d.options, record=True, refresh=lambda n=name: grasps(
-                self.cell.box(n), self.cell.pile(), self.tray, self.depth, GRIP_DEPTH))
-            if box_in_grip is None:  # 재시도까지 실패: 임시로 붙인다
-                g = d.options[0]
-                arm.gripper(jaw_angle(OPEN_GAP), 0.3)
-                tcp = self.tcp_of(name)
-                arm.line(lambda p: arm.kin.solve_down(p, g.finger_yaw, tcp), g.point + [0, 0, 60], g.point, 40)
-                arm.gripper(CLOSED, 0.5)
-                self.attach(arm, name)
-                b = self.cell.box(name)
-                t_box = np.block([[b.rot, b.center[:, None]], [np.zeros((1, 3)), np.ones((1, 1))]])
-                box_in_grip = np.linalg.inv(arm.kin.grip(arm.joints()[:-1], tcp)) @ t_box
             picked += 1
             try:
+                box_in_grip = self.grasp_box(arm, name, d.options, record=True, refresh=lambda n=name: grasps(
+                    self.cell.box(n), self.cell.pile(), self.tray, self.depth, GRIP_DEPTH))
+                if box_in_grip is None:  # 재시도까지 실패: 임시로 붙인다
+                    g = d.options[0]
+                    arm.gripper(jaw_angle(OPEN_GAP), 0.3)
+                    tcp = self.tcp_of(name)
+                    arm.line(lambda p: arm.kin.solve_down(p, g.finger_yaw, tcp), g.point + [0, 0, 60], g.point, 40)
+                    arm.gripper(CLOSED, 0.5)
+                    self.attach(arm, name)
+                    b = self.cell.box(name)
+                    t_box = np.block([[b.rot, b.center[:, None]], [np.zeros((1, 3)), np.ones((1, 1))]])
+                    box_in_grip = np.linalg.inv(arm.kin.grip(arm.joints()[:-1], tcp)) @ t_box
                 self.process(name, box_in_grip)
             except (Unreachable, RuntimeError) as error:
                 self.stats["failed"] += 1
@@ -1012,7 +1075,15 @@ class Flow:
         sx, sy = self.cfg["scan_slot_xy"]
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
         self.place(arm, name, box_in_grip, (sx, sy), self.scan_yaw, self.z0)
-        b = self.cell.box(name)
+        verdict = self.cell.confirm(Ask.PLACED, name, arm=arm)
+        if verdict.check is Check.UNKNOWN:
+            raise Unconfirmed(Ask.PLACED, name, verdict)
+        b = verdict.pose
+        if verdict.check is Check.NO:
+            self.dropped(name, "스캔 슬롯으로 옮기는 중")
+            return False
+        if b is None:
+            return True
         off = float(np.linalg.norm(b.center[:2] - [sx, sy]))
         log("놓기", f"{name}을 {self.slot_name}에 놓음: 가운데에서 {off:.1f}mm, "
                    f"길이 방향 {math.degrees(b.yaw):.0f}도 (목표 {math.degrees(self.scan_yaw):.0f}, 180도 돌아도 됨)",

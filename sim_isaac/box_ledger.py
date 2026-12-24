@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from enum import Enum
 from functools import lru_cache
 from math import hypot
 from typing import Literal
@@ -12,6 +11,7 @@ import cv2
 import numpy as np
 
 from cell_logic import Box
+from cell_port import Check, Verdict
 
 MATCH_MM = 35.0  # 기존 상부 인지 추적의 기본 대응 거리. 실측 필요.
 TOUCH_MM = 55.0  # 밀거나 쓰러진 상자의 추가 위치 불확실성. 실측 필요.
@@ -32,22 +32,6 @@ FOOTPRINT_MARGIN_MM = 5.0  # 상부 인지의 상자 가장자리 위치 오차 
 MIN_PIXELS = 9  # 투영 영역의 최소 유효 픽셀 수. 실측 필요.
 
 Zone = Literal["belt", "table", "storage"]
-
-
-class Check(Enum):
-    YES = "yes"
-    NO = "no"
-    UNKNOWN = "unknown"
-
-    def __bool__(self):
-        raise TypeError("Check는 YES, NO, UNKNOWN 중 하나와 명시적으로 비교하세요.")
-
-
-@dataclass(frozen=True)
-class Verdict:
-    check: Check
-    reason: str
-    neighbors: tuple[str, ...] = ()  # NO면 함께 사라진 이웃, YES면 움직여서 다시 볼 이웃
 
 
 @dataclass(frozen=True)

@@ -74,6 +74,15 @@ def _run_pick(module, *, record: bool):
         def box(self, name: str):
             return module.Box(name, 0, np.array([0.0, 0.0, self.box_z]), np.eye(3), (80.0, 40.0, 30.0), "top")
 
+        def confirm(self, ask, name, *, arm=None):
+            return module.Verdict(module.Check.YES, "시험 자세", pose=self.box(name))
+
+        def gripping(self, arm, name):
+            pass
+
+        def gripped(self, arm, name, box_in_grip):
+            pass
+
         def shoot(self, cam: str, depth: bool = False, segment: bool = False, subframes: int = 16, res=None) -> dict:
             self.shoot_calls.append((cam, segment, subframes))
             rgb = np.full((8, 8, 3), 120, np.uint8)

@@ -94,6 +94,7 @@ class InspectViewFlowTests(unittest.TestCase):
                                             "up": [0, 1, 0], "hfov": 66, "res": (320, 240)}),
             meta={"scan": {"size": self.scan_box.size, "product": 3, "barcode": "top"}},
             box=self.boxes.__getitem__, pile=lambda: [self.scan_box],
+            confirm=Mock(return_value=module.Verdict(module.Check.YES, "시험 확인")),
             shoot=Mock(side_effect=lambda *a, **kw: {"rgb": self.current}),
         )
 

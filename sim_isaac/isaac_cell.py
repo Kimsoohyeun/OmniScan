@@ -14,6 +14,7 @@ import numpy as np
 import omni.replicator.core as rep
 from arms import ArmDriver
 from box_model import barcode_scale, matrix_to_wxyz, sample_content, wxyz_to_matrix
+from ground_truth_cell import GroundTruthConfirmation
 from cell_logic import Box
 from cell_port import ArmPort, TickListener
 from config import known_products
@@ -22,7 +23,7 @@ from isaacsim.core.experimental.prims import RigidPrim
 from pxr import Gf, PhysxSchema, UsdPhysics
 
 
-class Cell:
+class Cell(GroundTruthConfirmation):
     """장면, 팔 두 대, 카메라, 벨트, 턴테이블."""
 
     recorder: TickListener | None
