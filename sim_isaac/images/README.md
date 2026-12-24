@@ -62,3 +62,5 @@
 | [mock_cell_vs_isaac.png](mock_cell_vs_isaac.png) | 같은 더미를 Isaac Sim과 모의 셀의 위 카메라로 본 모습. 모의 셀은 물리 없이 규칙과 그림만으로 흐름을 확인한다 (시뮬레이션) | Isaac Sim 6.2와 `mock_cell.py`, 무작위 더미 302번 | 이 변경 | 2026-12-23 | 220 KB |
 | [wrist_mask_mock.jpg](wrist_mask_mock.jpg) | 손목 카메라에서 닫은 손가락이 가리는 자리를, 정답 없이 자세가 다른 사진 여러 장으로 찾은 결과. 초록은 정답과 일치, 노랑은 여유로 더 넣은 자리 (모의 셀) | `mock_cell.py` 사진과 `real/wrist_mask.py` | 이 변경 | 2026-12-23 | 109 KB |
 | [unreadable_torn_box.png](unreadable_torn_box.png) | 바코드가 없는 상자의 찢긴 윗면과, 정상 사진과 달라진 자리. 넓이 0.75%로 기준 0.5%를 넘어 상품 파손으로 보냄 (시뮬레이션) | Isaac Sim 6.2, 무작위 더미 302번에서 상자 하나를 바꾼 확인 실행 | 이 변경 | 2026-12-23 | 152 KB |
+| [plywood_stand_white.png](plywood_stand_white.png) | 12 mm 합판 흰 팔 받침을 벌려 놓은 조립 그림. 조각 치수, 안쪽 각재, 꺾쇠 자리 | `cad/plywood_drawings.py` | 이 변경 | 2026-12-24 | 192 KB |
+| [plywood_stand_black.png](plywood_stand_black.png) | 12 mm 합판 검은 팔 받침을 벌려 놓은 조립 그림. 조각 치수, 안쪽 각재, 꺾쇠 자리 | `cad/plywood_drawings.py` | 이 변경 | 2026-12-24 | 176 KB |
