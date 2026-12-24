@@ -116,7 +116,7 @@ from stage2_logic import (  # noqa: E402
     run_one_grip_flow,
     update_handling_cards,
 )
-from surface_check import EDGE_PX, EDGE_PX_SIDE, area_limit, damage_score, is_damaged, summarize_faces_damage  # noqa: E402
+from surface_check import EDGE_PX, EDGE_PX_SIDE, area_limit, damage_score, is_damaged, is_unusable_image, summarize_faces_damage  # noqa: E402
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[1])
 if _REPO_ROOT not in sys.path:
@@ -362,6 +362,9 @@ class LineFlow(Stage1Planning, flow.Flow):
                        "end_reads": 0, "unrollable": 0, "replaced": 0, "handed_off": 0, "tray_emptied": 0, "tray_emptied_boxes": []}
         self._inspect_dirty = False
         self._inspect_blocked = False
+        self._inspect_view_unusable = False
+        self._unusable_faces: tuple[str, set[str]] | None = None
+        self._last_wrist_unusable = False
         if "inspect" in cfg["cameras"]:
             self.stats |= {"inspect_checks": 0, "inspect_blocked": 0, "inspect_cleared": 0, "inspect_check_s": 0.0}
         self.belt_start = cfg["belt"]["center_x"] - cfg["belt"]["length"] / 2
@@ -764,8 +767,24 @@ class LineFlow(Stage1Planning, flow.Flow):
                                         hidden=self.hidden(), own=self.own, step=(5, 15) if fine else (10, 30))
         return face, self.views[key]
 
+    def _camera_color_mode(self, cam: str) -> str:
+        if cam == "wrist":
+            return normalize_camera_mode(getattr(self, "wrist_color_mode", "color")) or "color"
+        cfg_cam = (self.cfg.get("cameras") or {}).get(cam, {})
+        return normalize_camera_mode(cfg_cam.get("color_mode", "color")) or "color"
+
+    def _mark_unusable_face(self, name: str, face: str) -> None:
+        unusable = getattr(self, "_unusable_faces", None)
+        if unusable is not None and unusable[0] == name:
+            unusable[1].add(face)
+
+    def _is_unusable_face(self, name: str, face: str) -> bool:
+        unusable = getattr(self, "_unusable_faces", None)
+        return bool(unusable is not None and unusable[0] == name and face in unusable[1])
+
     def wrist_read(self, name: str, which: str) -> tuple[str | None, np.ndarray | None, str]:
         """손목 카메라로 면 하나를 찍어 알고 있는 박스 자세로 펴고 바코드를 읽는다. 반환: (바코드, 편 영상, 면 이름)"""
+        self._last_wrist_unusable = False
         arm = self.cell.arms["arm2"]
         b = self.cell.box(name)
         face, pose = self.wrist_look(b, which)
@@ -775,7 +794,15 @@ class LineFlow(Stage1Planning, flow.Flow):
         arm.gripper(CLOSED, 0.3)  # 손가락을 오므려 화면을 덜 가린다
         arm.move(pose.q, 0.7)
         arm.wait(0.4)
-        rgb = self.cell.shoot("wrist", subframes=24)["rgb"]
+        shot, usable = self._shoot_usable("wrist", subframes=24)
+        if not usable:
+            self._last_wrist_unusable = True
+            self._mark_unusable_face(name, face)
+            self.stats["wrist_shots"] += 1
+            log("손목 카메라", f"{name} {FACE_KO[face]}({face}) 영상이 비어 있어 보지 못함",
+                box=name, face=face, reason="unusable_photo")
+            return None, None, face
+        rgb = shot["rgb"]
         if self.wrist_color_mode == "mono":
             rgb = to_grayscale_rgb(rgb)
         cam = self.cell.camera_model("wrist")
@@ -1424,7 +1451,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         흑백 면(0.5%)과 컬러 면(1%)이 섞일 수 있으므로 면마다 자기 기준으로 파손 여부를 정하고,
         대표 면은 기준 대비 비율(score / 기준)이 가장 큰 면으로 고른다."""
         faces_checked: list[str] = []
-        scored: list[tuple[str, float, np.ndarray]] = []
+        scored: list[tuple[str, float, np.ndarray, bool]] = []
         barcode_faces = {f for f, _, _, hb in flats if hb}
         for face, view, flat, _ in flats:
             # 끝까지 못 읽었으면 바코드가 있는 등록 사진에서 라벨 자리를 찾아 제외한다.
@@ -1432,16 +1459,18 @@ class LineFlow(Stage1Planning, flow.Flow):
             refs = self._refs_for(product_id, view, flat.shape[:2], want_bar)
             if not refs:
                 continue
-            score, dmask = damage_score(flat, refs, EDGE_PX_SIDE if view == "side" else EDGE_PX, unreadable=unreadable)
+            mono = self._camera_color_mode("inspect" if view == "inspect" else "wrist") == "mono"
+            score, dmask = damage_score(flat, refs, EDGE_PX_SIDE if view == "side" else EDGE_PX,
+                                        unreadable=unreadable, mono=mono)
             if dmask is None:
                 continue
-            limit = area_limit(flat)
+            limit = area_limit(flat, mono=mono)
             faces_checked.append(f"{face}/{view} {score:.1%}")
             if save_imgs and score > limit / 4:
                 shown_damage = flat.copy()
                 shown_damage[dmask] = (0.4 * shown_damage[dmask] + [153, 0, 0]).astype(np.uint8)
                 save(f"damage/{name}_{self.stats['scanned']:02d}_{face}_{view}.png", shown_damage)
-            scored.append((face, score, flat))
+            scored.append((face, score, flat, mono))
         damage, damage_face, damaged = summarize_faces_damage(scored)
         return damage, faces_checked, damage_face, damaged
 
@@ -1476,7 +1505,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             moved = True
         if moved:
             self.cell.wait(0.2)  # 관절이 목표각에 안착할 시간을 준다.
-        return self.cell.shoot("inspect", subframes=24)["rgb"]
+        shot, _ = self._shoot_usable("inspect", subframes=24)
+        return shot["rgb"]
 
     def _inspect_removal_candidates(self) -> list[Box]:
         """정답 자세는 사람 역할이 치울 격리 상자를 고르는 데만 쓴다."""
@@ -1498,16 +1528,25 @@ class LineFlow(Stage1Planning, flow.Flow):
         return sorted(candidates, key=lambda box: np.linalg.norm(box.center - eye))
 
     def _inspect_view_clear(self) -> bool:
+        self._inspect_view_unusable = False
         if not (self._inspect_dirty or self._inspect_blocked):
             return True
 
         start = self.cell.ticks
 
-        def compare() -> float:
+        def compare() -> float | None:
             self.stats["inspect_checks"] += 1
-            return inspect_blockage(self._inspect_empty, self._shoot_empty_inspect())
+            current = self._shoot_empty_inspect()
+            if is_unusable_image(current):
+                self._inspect_view_unusable = True
+                log("검사 카메라", "빈 화면 확인 촬영이 비어 있어 보지 못함으로 보류", reason="unusable_photo")
+                return None
+            return inspect_blockage(self._inspect_empty, current)
 
         changed = compare()
+        if changed is None:
+            self.stats["inspect_check_s"] += (self.cell.ticks - start) / 60
+            return False
         if changed >= BLOCKED_AREA:
             self.stats["inspect_blocked"] += not self._inspect_blocked  # 이어지는 가림은 한 번으로 센다
             log("검사 카메라", f"빈 화면과 비교해 가려짐 ({changed:.1%})", changed=changed, reason="inspect_blocked")
@@ -1520,6 +1559,9 @@ class LineFlow(Stage1Planning, flow.Flow):
                     self.stats["inspect_cleared_boxes"] = [*self.stats.get("inspect_cleared_boxes", []), victim.id]
                     log("사람 개입", f"사람이 검사 카메라 앞의 격리 상자 {victim.id}을 치움", box=victim.id, reason="inspect_blocked")
                     changed = compare()
+                    if changed is None:
+                        self.stats["inspect_check_s"] += (self.cell.ticks - start) / 60
+                        return False
                     if changed < BLOCKED_AREA:
                         self.stats["inspect_cleared"] += 1
                         log("검사 카메라", f"사람이 치운 뒤 시야 회복 ({changed:.1%})", changed=changed)
@@ -1544,11 +1586,19 @@ class LineFlow(Stage1Planning, flow.Flow):
         seen |= self._inspect_attempted
         bot = face_toward(b, (0, 0, -1))
         ends = [f for f in FACES if f not in rollable_faces(b)]
-        unseen = [f for f in (bot, *ends) if f not in seen]
+        is_cube = max(b.size) - min(b.size) < 1
+        if is_cube:
+            up = face_toward(b, (0, 0, 1))
+            unseen = [f for f in (bot, *(f for f in FACES if f not in (up, bot))) if f not in seen]
+        else:
+            unseen = [f for f in (bot, *ends) if f not in seen]
         if not unseen:
             return (None, None, [], False, None) if keep_held else (None, None, [], False)
         if not self._inspect_view_clear():
-            skipped = [{"face": "inspect", "result": "가려짐", "reason": "inspect_blocked"}]
+            if getattr(self, "_inspect_view_unusable", False):
+                skipped = [{"face": "inspect", "result": "보지 못함", "reason": "unusable_photo"}]
+            else:
+                skipped = [{"face": "inspect", "result": "가려짐", "reason": "inspect_blocked"}]
             return (None, None, skipped, False, None) if keep_held else (None, None, skipped, False)
         t0 = self.cell.ticks
         mono_wrist = self.wrist_color_mode == "mono"
@@ -1567,6 +1617,17 @@ class LineFlow(Stage1Planning, flow.Flow):
                 self._inspect_capture_s = (self._inspect_capture_s or 0.0) + (self.cell.ticks - t0) / 60
             log("검사 카메라", f"Arm 2가 {name}을 검사 카메라에 보이려고 집지 못했다. 건너뛴다", box=name)
             return (None, None, [], False, None) if keep_held else (None, None, [], False)
+        if is_cube:
+            revealed = [
+                f for f in (bot, *(x for x in FACES if x != bot))
+                if abs((box_in_grip[:3, :3] @ face_frame(f, b.size)[1])[0]) <= 0.7
+                and (box_in_grip[:3, :3] @ face_frame(f, b.size)[1])[2] <= 0.7
+            ]
+            unseen = [f for f in revealed if f not in seen]
+            if not unseen:
+                if not keep_held:
+                    self._place_held_at_scan(name, box_in_grip, yaw0, turns)
+                return (None, None, [], False, (box_in_grip, yaw0, turns)) if keep_held else (None, None, [], False)
         found_ref = [known_code]
 
         def should_stop(face: str, read_code: str | None, flat: np.ndarray) -> bool:
@@ -1594,7 +1655,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             cropped = flat[FLAT_MARGIN:-FLAT_MARGIN, FLAT_MARGIN:-FLAT_MARGIN]
             want_bar = True if read_code is not None else (False if found_ref[0] is not None else None)
             refs = self._refs_for(pid, "inspect", cropped.shape[:2], want_bar)
-            if refs and is_damaged(damage_score(cropped, refs, EDGE_PX)[0], cropped):
+            ins_mono = self._camera_color_mode("inspect") == "mono"
+            if refs and is_damaged(damage_score(cropped, refs, EDGE_PX, mono=ins_mono)[0], cropped, mono=ins_mono):
                 return True  # 이 면에서 이미 파손 확인
             if known_code is None and read_code is not None and self.seen_flats and self.seen_flats[0] == name:
                 _, _, _, seen_damaged = self.check_flats_damage(name, pid, self.seen_flats[1], save_imgs=False)
@@ -1637,6 +1699,9 @@ class LineFlow(Stage1Planning, flow.Flow):
         """
         code, flat, _ = self.wrist_read(name, "up")
         if flat is None:
+            if getattr(self, "_last_wrist_unusable", False):
+                self.last_flat = None
+                return None, None
             raise RuntimeError(f"손목 카메라로 {name} 윗면을 볼 자세가 없다")
         self.last_flat = flat[FLAT_MARGIN:-FLAT_MARGIN, FLAT_MARGIN:-FLAT_MARGIN].copy()
         if self.wrist_color_mode == "mono":
@@ -1732,7 +1797,10 @@ class LineFlow(Stage1Planning, flow.Flow):
                     rot = r_down @ np.column_stack([u, v, n]).T
                     self.cell.teleport_pose(name, face_at - rot @ c, rot)
                     self.cell.tick()  # 1/60초 동안 약 1.4mm 내려오며 렌더 자세가 반영된다
-                    rgb = self.cell.shoot("inspect", subframes=24)["rgb"]
+                    shot, usable = self._shoot_usable("inspect", subframes=24)
+                    if not usable:
+                        raise RuntimeError(f"setup_db: 검사 카메라가 {name}의 등록 사진을 찍지 못했다")
+                    rgb = shot["rgb"]
                     b = self.cell.box(name)
                     if np.linalg.norm(b.center[:2] - cam["eye"][:2]) > 10:
                         raise RuntimeError(f"setup_db: {name}이 검사 카메라 위로 옮겨지지 않았다 ({b.center})")
@@ -1855,10 +1923,18 @@ class LineFlow(Stage1Planning, flow.Flow):
 
     def table_shot(self, name: str, k: int, height: float, radius: float | None = None) -> dict:
         """턴테이블 카메라로 한 각도를 찍고 자동 라벨(색 차이)을 만든다. 정답 분할과의 IoU, 비교용 깊이 차이 라벨의 IoU를 함께 잰다."""
-        shot = self.cell.shoot("table", depth=True, segment=True)
+        shot, usable = self._shoot_usable("table", depth=True, segment=True)
         cam = self.cell.camera_model("table")
         bg = self.backgrounds[k % 12]
         rgb = shot["rgb"]
+        if not usable:
+            empty_mask = np.zeros(rgb.shape[:2], dtype=bool)
+            small = cv2.resize(rgb, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA)
+            img = save(f"stage3/{name}/view{k:02d}.jpg", small)
+            cv2.imwrite(str(flow.OUT / f"stage3/{name}/view{k:02d}_mask.png"),
+                        cv2.resize(empty_mask.astype(np.uint8) * 255, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_NEAREST))
+            return {"angle": 30 * k, "image": img, "bbox": None, "iou": 0.0, "iou_depth": 0.0,
+                    "code": None, "rgb": rgb, "mask": empty_mask, "unusable": True}
         roi = self.table_roi(cam, rgb.shape, height, radius)
         by_color = self.solid((np.abs(rgb.astype(int) - bg["rgb"].astype(int)).sum(axis=2) > 45) & ~self.shadow(rgb, bg["rgb"]) & roi)
         tt = np.array(self.cfg["turntable"]["center_xy"], float)
@@ -1921,7 +1997,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             self.cell.movies.remove(job.movie)
         name, verdict, views = job.name, job.verdict, job.views
         inspect_blocked = verdict.get("reason") == "inspect_blocked"
-        reason = "검사 카메라 가려짐으로 보류. " if inspect_blocked else ""
+        unusable_photo = verdict.get("reason") == "unusable_photo"
+        reason = "검사 카메라 가려짐으로 보류. " if inspect_blocked else ("촬영 영상 비어 있음으로 보류. " if unusable_photo else "")
         size = self.cell.meta[name]["size"]
         want_code = ean13(self.cell.meta[name]["product"])[0]
         if any(v["code"] == want_code for v in views):
@@ -1941,7 +2018,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             picks=self.stats["picks"] - job.picks0, scanned=self.stats["scanned"] - job.scanned0)
         self.stats["table_wait_s"] += job.waited / 60
         product = verdict.get("product")
-        if verdict["result"] == "barcode_damage" and not inspect_blocked and not read and product is not None:
+        if verdict["result"] == "barcode_damage" and not inspect_blocked and not unusable_photo and not read and product is not None:
             dmg, checked, dface, damaged = self.check_flats_damage(name, product, job.flats, unreadable=True)
             if checked:
                 self.stats["damage_checked"] += 1
@@ -1957,6 +2034,8 @@ class LineFlow(Stage1Planning, flow.Flow):
                  "labeler": "턴테이블 고정 RGB 카메라, 같은 각도의 빈 턴테이블과의 색 차이 (Grounding DINO, SAM 2 아님)"}
         if inspect_blocked:
             label["reason"] = "inspect_blocked"
+        elif unusable_photo:
+            label["reason"] = "unusable_photo"
         (flow.OUT / f"stage3/{name}/label.json").write_text(__import__("json").dumps(label, ensure_ascii=False, indent=1), encoding="utf-8")
         if verdict["result"] == "new_product":
             new_id = 100 + len(self.db)
@@ -1996,7 +2075,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             return
         codes = {v["code"] for v in views if v["code"]}
         known = [c for c in codes if c in self.db and self.db[c] == verdict.get("product")]
-        if verdict["result"] in ("barcode_damage", "hold") and known:
+        if verdict["result"] in ("barcode_damage", "hold") and not unusable_photo and known:
             # 턴테이블에서 바코드를 읽어 상품을 알았으니, 첫 판정 때 못 했던 파손 검사를 먼저 돌린다 (seed 5 pile4)
             dmg, checked, dface, damaged = self.check_flats_damage(name, self.db[known[0]], job.flats)
             if damaged:
@@ -2118,7 +2197,10 @@ class LineFlow(Stage1Planning, flow.Flow):
         dims = self.cell.box(name).dims
         radius = math.hypot(*dims[:2]) / 2
         gap = abs(self.cfg["turntable"]["center_xy"][0] - self.riser[0][0]) - 56  # 턴테이블 가운데에서 베이스 받침 옆면까지
-        reason = "검사 카메라 가려짐으로 보류. " if verdict.get("reason") == "inspect_blocked" else ""
+        reason = (
+            "검사 카메라 가려짐으로 보류. " if verdict.get("reason") == "inspect_blocked"
+            else ("촬영 영상 비어 있음으로 보류. " if verdict.get("reason") == "unusable_photo" else "")
+        )
         if radius > gap - 5:
             # 긴 박스(150mm)는 두 팔의 받침 사이(138mm)에서 돌지 못하고, 옮기다 받침에 부딪혀 떨어졌다
             log("Stage 3", f"{name}은 돌 때 반지름이 {radius:.0f}mm라 턴테이블에서 돌릴 수 없다 (받침까지 {gap:.0f}mm). 사람 호출", box=name, verdict=verdict)
@@ -2724,18 +2806,24 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.stats["prescan_calls"] += 1
         k = self.stats["prescan_calls"]
         b = self.cell.box(name)
-        top_rgb = self.cell.shoot(self.prescan_cam_name, subframes=24)["rgb"]
+        top_shot, top_usable = self._shoot_usable(self.prescan_cam_name, subframes=24)
+        if not top_usable:
+            log("사전 스캔", f"{name}: {self.prescan_cam_name} 영상이 비어 있어 사전 스캔 건너뜀", box=name, reason="unusable_photo")
+            return {}
+        top_rgb = top_shot["rgb"]
         top_cam = self.cell.camera_model(self.prescan_cam_name)
         save(f"prescan/{k:02d}_{name}_top.jpg", cv2.resize(top_rgb, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA))
         top_roi = PrescanROI(flip_x=False, cam=top_cam)
         mirror_roi = None
         if self.prescan_mirror_cam_name and self.prescan_mirror_cam_name in self.cfg["cameras"]:
-            raw_mirror = self.cell.shoot(self.prescan_mirror_cam_name, subframes=24)["rgb"]
-            mirror_cam = self.cell.camera_model(self.prescan_mirror_cam_name)
-            # 시뮬레이션 가상 카메라는 정상 상을 찍으므로, 실물 거울처럼 좌우를 뒤집어 저장하고 같은 판독 경로에 넣는다.
-            mirror_rgb = np.ascontiguousarray(raw_mirror[:, ::-1]) if self.prescan_mirror_flip_x else raw_mirror
-            save(f"prescan/{k:02d}_{name}_mirror.jpg", cv2.resize(mirror_rgb, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA))
-            mirror_roi = PrescanROI(flip_x=self.prescan_mirror_flip_x, cam=mirror_cam, image=mirror_rgb)
+            mirror_shot, mirror_usable = self._shoot_usable(self.prescan_mirror_cam_name, subframes=24)
+            if mirror_usable:
+                raw_mirror = mirror_shot["rgb"]
+                mirror_cam = self.cell.camera_model(self.prescan_mirror_cam_name)
+                # 시뮬레이션 가상 카메라는 정상 상을 찍으므로, 실물 거울처럼 좌우를 뒤집어 저장하고 같은 판독 경로에 넣는다.
+                mirror_rgb = np.ascontiguousarray(raw_mirror[:, ::-1]) if self.prescan_mirror_flip_x else raw_mirror
+                save(f"prescan/{k:02d}_{name}_mirror.jpg", cv2.resize(mirror_rgb, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA))
+                mirror_roi = PrescanROI(flip_x=self.prescan_mirror_flip_x, cam=mirror_cam, image=mirror_rgb)
         results = run_prescan(top_rgb, b, top_roi, mirror_roi, min_px_per_bar=self.prescan_min_px)
         hits = {f: r.code for f, r in results.items() if r.code is not None}
         if hits:
@@ -2754,8 +2842,9 @@ class LineFlow(Stage1Planning, flow.Flow):
         if "top" not in self.cfg["cameras"] or self.features is None:
             return None, None, None
         top_mode = normalize_camera_mode(self.cfg["cameras"]["top"].get("color_mode", "color"))
-        rgb = self.cell.shoot("top")["rgb"]
-        if is_monochrome(rgb, camera_mode=top_mode):
+        shot, usable = self._shoot_usable("top")
+        rgb = shot["rgb"]
+        if not usable or is_monochrome(rgb, camera_mode=top_mode):
             return None, rgb, None
         # 정답 자세 사용: 위 top 카메라 화면에서 상자 8개 꼭짓점을 투영해 자른다.
         b = self.cell.box(name)
@@ -2783,7 +2872,11 @@ class LineFlow(Stage1Planning, flow.Flow):
         class _FindBarcodeOps:
             def reset_seen_flats(inner, n: str) -> None:
                 self.seen_flats = (n, [])
+                self._unusable_faces = (n, set())
                 self._inspect_attempted = set()
+
+            def is_unusable_face(inner, n: str, face: str) -> bool:
+                return self._is_unusable_face(n, face)
 
             def box(inner, n: str) -> Box:
                 return self.cell.box(n)
@@ -2864,6 +2957,12 @@ class LineFlow(Stage1Planning, flow.Flow):
         m = self.cell.meta[name]
         damage, faces_checked, damage_face, damaged = 0.0, [], None, False
         seen_for_table = list(self.seen_flats[1]) if self.seen_flats is not None and self.seen_flats[0] == name else []
+        unusable_rec = getattr(self, "_unusable_faces", None)
+        unusable_faces = sorted(
+            (unusable_rec[1] if unusable_rec is not None and unusable_rec[0] == name else set())
+            | {str(item["face"]) for item in shown if item.get("reason") == "unusable_photo" and item.get("face") in FACES}
+        )
+        unusable_photo = bool(unusable_faces) or any(item.get("reason") == "unusable_photo" for item in shown)
         inspect_blocked = any(item.get("reason") == "inspect_blocked" for item in shown)
         if inspect_blocked:
             appearance = (None, None)
@@ -2907,6 +3006,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                 self.stats["damage_faces"] += len(faces_checked)
             note += f" 파손 검사: {', '.join(faces_checked) if faces_checked else '같은 크기의 등록 사진이 없다'}"
         self.seen_flats = None
+        self._unusable_faces = None
         want_code = ean13(m["product"])[0]
         if code == want_code:
             self.final_barcode_reads[name] = True
@@ -2924,6 +3024,12 @@ class LineFlow(Stage1Planning, flow.Flow):
                 damaged,
                 appearance_unavailable=appearance_unavailable,
             )
+            if unusable_photo and verdict["result"] in ("normal", "barcode_damage", "hold"):
+                verdict = {"result": "hold", "product": self.db.get(code), "reason": "unusable_photo"}
+                if unusable_faces:
+                    note += f" 촬영 영상 비어 보지 못한 면({', '.join(unusable_faces)})으로 보류"
+                else:
+                    note += " 촬영 영상 비어 있음으로 보류"
         hurt = f"파손 {m['damage']}({m['damage_face']})" if m.get("damage") else "파손 없음"
         app_txt = f"{appearance[0]} ({appearance[1]:.3f})" if appearance[1] is not None else "판정 불가"
         extra_log = {"appearance_unavailable": True} if appearance_unavailable else {}
@@ -3097,6 +3203,8 @@ class LineFlow(Stage1Planning, flow.Flow):
         self._box_top_feature = None
         self._stage2_dropped = False
         self._inspect_attempted = set()
+        self._unusable_faces = (name, set())
+        self._last_wrist_unusable = False
         self._inspect_capture_s = None
         m = self.cell.meta[name]
         handling_plan = None
@@ -3396,7 +3504,10 @@ class LineFlow(Stage1Planning, flow.Flow):
                 continue
             if not any(x_span(b)[1] >= sx - 140.0 and x_span(b)[0] <= sx + 140.0 for b in active):
                 continue
-            shot = self.cell.shoot(cam_name, segment=True, subframes=16)
+            shot, usable = self._shoot_usable(cam_name, segment=True, subframes=16)
+            if not usable:
+                frame_i += 1
+                continue
             rgb = shot["rgb"]
             cam_now = cam_model if cam_mode == "fixed_fallback" else self.cell.camera_model("wrist")
             decoded = self._decode_all_barcodes(rgb)
@@ -3472,6 +3583,9 @@ class LineFlow(Stage1Planning, flow.Flow):
             if "inspect" in self.cfg["cameras"]:
                 start = self.cell.ticks
                 self._inspect_empty = self._shoot_empty_inspect()
+                if is_unusable_image(self._inspect_empty):
+                    # 나중 사진을 기준으로 삼으면 가려진 화면이 빈 화면으로 굳는다
+                    raise RuntimeError("검사 카메라의 빈 화면 기준 사진을 찍지 못했다. 카메라를 확인하고 다시 시작한다")
                 self.stats["inspect_check_s"] += (self.cell.ticks - start) / 60
                 save("inspect_empty.png", self._inspect_empty)
         with self.film("overview", "movie_wide", 45):

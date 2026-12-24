@@ -19,6 +19,35 @@ EDGE_PX = 12  # 면 가장자리(모서리 선, 펼 때 어긋나는 곳)는 보
 EDGE_PX_SIDE = 32  # 비스듬히(42도) 본 옆면은 가장자리 4mm를 뺀다. 그늘과 펼 때의 어긋남이 가장자리에 몰려 정상 면을 2%로 잰 일이 있었다
 MIN_AREA = 0.01  # 바뀐 자리가 면의 이 비율을 넘으면 파손으로 본다. 작은 면은 바코드가 대부분을 덮어 파손이 보이는 자리가 좁다
 MIN_AREA_MONO = 0.005  # 흑백 면의 기준. 찢겨 드러난 골판지와 노란 바탕이 비슷한 회색이라 줄무늬 자리만 0.7%로 잡혀 1%를 못 넘은 일이 있었다. 그린 파손으로 흔든 시험(mono_damage_study)에서 정상 오검 5/1600, 파손 검출 95% (1%일 때 0/1600, 93%). 시뮬레이션 값이라 실물 사진으로 다시 정한다
+UNUSABLE_STD = 2.0  # 채널별 표준편차 최댓값이 이보다 작고
+UNUSABLE_SPAN = 6.0  # 채널별 상위 1% - 하위 1% 범위 최댓값이 이보다 작으면 거의 한 가지 값만 있는 쓸 수 없는 사진으로 본다
+
+
+def is_unusable_image(img: np.ndarray | None) -> bool:
+    """거의 한 가지 값만 있는 쓸 수 없는 사진(까만 영상, 포화, 단색 프리징 등)인지 판별한다."""
+    if img is None:
+        return True
+    arr = np.asarray(img)
+    if arr.size == 0 or arr.ndim not in (2, 3):
+        return True
+    h, w = arr.shape[:2]
+    if h == 0 or w == 0:
+        return True
+    step = max(1, min(h, w) // 160)
+    sub = arr[::step, ::step]
+    if sub.ndim == 2:
+        chans = (sub,)
+    elif sub.shape[2] >= 1:
+        chans = tuple(sub[..., c] for c in range(min(3, sub.shape[2])))
+    else:
+        return True
+    if all(int(c.max()) == int(c.min()) for c in chans):
+        return True
+    max_std = max(float(c.std()) for c in chans)
+    if max_std >= UNUSABLE_STD:
+        return False
+    max_span = max(float(np.subtract(*np.percentile(c, [99, 1]))) for c in chans)
+    return max_span < UNUSABLE_SPAN
 
 
 def _is_monochrome(img: np.ndarray) -> bool:
@@ -30,28 +59,34 @@ def _is_monochrome(img: np.ndarray) -> bool:
     raise ValueError(f"영상 형식이 올바르지 않습니다: shape={img.shape}")
 
 
-def area_limit(img: np.ndarray) -> float:
+def area_limit(img: np.ndarray, *, mono: bool | None = None) -> float:
     """면 영상이 흑백이면 MIN_AREA_MONO(0.5%), 컬러이면 MIN_AREA(1%)를 돌려준다."""
-    return MIN_AREA_MONO if _is_monochrome(img) else MIN_AREA
+    is_mono = _is_monochrome(img) if mono is None else bool(mono)
+    return MIN_AREA_MONO if is_mono else MIN_AREA
 
 
-def is_damaged(score: float, img: np.ndarray) -> bool:
+def is_damaged(score: float, img: np.ndarray, *, mono: bool | None = None) -> bool:
     """면 하나의 바뀐 자리 비율(score)이 그 면의 기준(흑백 0.5%, 컬러 1%)을 넘는지 판정한다."""
-    return bool(score > area_limit(img))
+    return bool(score > area_limit(img, mono=mono))
 
 
 def summarize_faces_damage(
-    results: list[tuple[str, float, np.ndarray]],
+    results: list[tuple[str, float, np.ndarray]] | list[tuple[str, float, np.ndarray, bool | None]],
 ) -> tuple[float, str | None, bool]:
-    """면별 (면 이름, score, 면 영상) 목록을 면별 기준으로 합쳐 (대표 비율, 대표 면, 파손 여부)를 돌려준다.
+    """면별 (면 이름, score, 면 영상[, mono]) 목록을 면별 기준으로 합쳐 (대표 비율, 대표 면, 파손 여부)를 돌려준다.
 
     흑백 면(0.5%)과 컬러 면(1%)이 섞일 수 있으므로 면마다 자기 기준과 비교해 파손 여부를 정하고,
     대표 면은 기준 대비 비율(score / 기준)이 가장 큰 면으로 고른다.
     """
     damage, damage_face, damaged = 0.0, None, False
     best_ratio = 0.0
-    for face, score, flat in results:
-        limit = area_limit(flat)
+    for item in results:
+        if len(item) == 4:
+            face, score, flat, mono = item
+        else:
+            face, score, flat = item
+            mono = None
+        limit = area_limit(flat, mono=mono)
         if score > limit:
             damaged = True
         ratio = score / limit
@@ -78,17 +113,22 @@ def _lab(img: np.ndarray) -> np.ndarray:
 
 
 def changed_mask(flat: np.ndarray, ref: np.ndarray, edge: int = EDGE_PX, *,
-                 exclude: np.ndarray | None = None) -> np.ndarray:
+                 exclude: np.ndarray | None = None, mono: bool | None = None) -> np.ndarray:
     """ref와 비교해 바뀐 자리 (flat 크기의 bool). 두 영상은 같은 면을 같은 방향으로 편 것이어야 한다.
 
     exclude를 받으면 바코드 밖의 밝기를 맞추고 그 자리만 비교한다.
-    질의와 등록 사진이 모두 흑백일 때만 DIFF_LAB_MONO(18)를 쓰고, 둘 다 컬러이면 기존 DIFF_LAB(28)
-    경로를 그대로 탄다. 한쪽만 흑백이면 카메라 설정 불일치나 캐시 혼입을 숨기지 않도록 ValueError를 낸다.
+    mono가 주어지면 카메라 설정을 그대로 따르고(무채색 컬러 면을 흑백으로 오판하지 않음),
+    mono가 None이면 화소로 판별해 한쪽만 흑백일 때 ValueError를 낸다.
     """
-    flat_mono, ref_mono = _is_monochrome(flat), _is_monochrome(ref)
-    if flat_mono != ref_mono:
-        raise ValueError("파손 검사는 질의와 등록 사진이 모두 컬러이거나 모두 흑백이어야 합니다.")
-    both_mono = flat_mono and ref_mono
+    if mono is None:
+        flat_mono, ref_mono = _is_monochrome(flat), _is_monochrome(ref)
+        if flat_mono != ref_mono:
+            raise ValueError("파손 검사는 질의와 등록 사진이 모두 컬러이거나 모두 흑백이어야 합니다.")
+        both_mono = flat_mono and ref_mono
+    else:
+        both_mono = bool(mono)
+        if not both_mono and (flat.ndim != 3 or flat.shape[2] < 3 or ref.ndim != 3 or ref.shape[2] < 3):
+            raise ValueError("컬러 파손 검사에는 3채널 영상이 필요합니다.")
     diff_thr = DIFF_LAB_MONO if both_mono else DIFF_LAB
     if both_mono:
         flat = _as_3ch_gray(flat)
@@ -130,7 +170,7 @@ def changed_mask(flat: np.ndarray, ref: np.ndarray, edge: int = EDGE_PX, *,
 
 
 def damage_score(flat: np.ndarray, refs: list[np.ndarray], edge: int = EDGE_PX, *,
-                 unreadable: bool = False) -> tuple[float, np.ndarray | None]:
+                 unreadable: bool = False, mono: bool | None = None) -> tuple[float, np.ndarray | None]:
     """등록 사진 중 가장 잘 맞는 것(180도 돌린 것 포함, 정사각형 면은 90도도)과 비교해 바뀐 자리의 비율과 그 자리를 돌려준다.
     unreadable이면 바코드 라벨 위치를 알 수 있는 등록 사진의 라벨 밖만 본다.
     비교할 사진이 없으면 (0, None)."""
@@ -140,14 +180,16 @@ def damage_score(flat: np.ndarray, refs: list[np.ndarray], edge: int = EDGE_PX, 
     for ref in refs:
         exclude = None
         if unreadable:
-            if _is_monochrome(flat) != _is_monochrome(ref):
+            if mono is None and _is_monochrome(flat) != _is_monochrome(ref):
+                continue
+            if mono is False and (ref.ndim != 3 or ref.shape[2] < 3):
                 continue
             exclude = _barcode_region(ref)
             if exclude is None:
                 continue
         for k in turns:
             region = None if exclude is None else np.rot90(exclude, k)
-            mask = changed_mask(flat, np.rot90(ref, k), edge, exclude=region)
+            mask = changed_mask(flat, np.rot90(ref, k), edge, exclude=region, mono=mono)
             score = float(mask.mean())
             if best is None or score < best:
                 best, best_mask = score, mask

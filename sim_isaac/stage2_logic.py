@@ -36,7 +36,7 @@ from sim_isaac.vision.unknown import UNAVAILABLE_MONOCHROME, AppearanceMatcher, 
 
 SIDE_VIEWS = ("far", "near", "plus_x", "minus_x")
 INSPECT_MATCH_THRESHOLD = 0.8  # 시뮬레이션 저장 사진 35장 × 밝기 3단계: 같은 상품 최저 0.883, 크기가 맞는 다른 상품 최고 0.726. 실물 사진으로 다시 정한다
-_INSPECT_SKIP_RESULTS = ("집게가 닿아 가려짐", "그리퍼 쪽이라 보여 줄 수 없음", "보여 줄 자세 없음", "촬영 실패", "떨어뜨림")
+_INSPECT_SKIP_RESULTS = ("집게가 닿아 가려짐", "그리퍼 쪽이라 보여 줄 수 없음", "보여 줄 자세 없음", "촬영 실패", "보지 못함", "떨어뜨림")
 
 
 @dataclass(frozen=True)
@@ -320,6 +320,21 @@ def run_find_barcode(
     반환: (바코드, 외관 특징, 본 면 목록, code_on_top)
     """
     ops.reset_seen_flats(name)
+    is_unusable = getattr(ops, "is_unusable_face", lambda _n, _f: False)
+
+    def _shown_entry(face: str, read_code: str | None, rolls: int, view: str | None = None) -> dict:
+        entry: dict = {"face": face, "rolls": rolls}
+        if read_code:
+            entry["result"] = read_code
+        elif is_unusable(name, face):
+            entry["result"] = "보지 못함"
+            entry["reason"] = "unusable_photo"
+        else:
+            entry["result"] = "못 읽음"
+        if view is not None:
+            entry["view"] = view
+        return entry
+
     seen: dict[str, str | None] = {}
     shown: list[dict] = []
     known: str | None = None
@@ -402,7 +417,7 @@ def run_find_barcode(
             scanned_once = True
             ops.record_first_pass(name, code)
             seen[up0] = code
-            shown.append({"face": up0, "rolls": rolled, "result": code or "못 읽음"})
+            shown.append(_shown_entry(up0, code, rolled))
             rescan = False
             if code:
                 code_on_top = True
@@ -425,7 +440,7 @@ def run_find_barcode(
                         if ok and face_toward(ops.box(name), (0, 0, 1)) == target:
                             code, feature = ops.scan(name)
                             seen[target] = code
-                            shown.append({"face": target, "rolls": rolled, "result": code or "못 읽음", "view": "hint"})
+                            shown.append(_shown_entry(target, code, rolled, "hint"))
                             if code:
                                 code_on_top = True
                                 ops.inspect_far(name, code)
@@ -434,17 +449,17 @@ def run_find_barcode(
                         elif not ok and face_toward(ops.box(name), (0, 0, 1)) == up0:
                             # 굴림이 실패해 제자리로 돌아왔으면 이미 먼 쪽에 있는 예상 면을 손목으로 읽어 중복 굴림을 막는다.
                             got, flat, _ = ops.wrist_read(name, "far")
-                            if flat is not None:
+                            if flat is not None or is_unusable(name, target):
                                 seen[target] = got
-                                shown.append({"face": target, "rolls": rolled, "result": got or "못 읽음", "view": "hint_far"})
+                                shown.append(_shown_entry(target, got, rolled, "hint_far"))
                                 if got:
                                     return got, feature, shown, False
                 elif target == far0:
                     if face_toward(ops.box(name), (0, -1, 0)) == target:
                         got, flat, _ = ops.wrist_read(name, "far")
-                        if flat is not None:
+                        if flat is not None or is_unusable(name, target):
                             seen[target] = got
-                            shown.append({"face": target, "rolls": rolled, "result": got or "못 읽음", "view": "hint_far"})
+                            shown.append(_shown_entry(target, got, rolled, "hint_far"))
                             if got:
                                 known, known_face = got, target
                 # target == near0이고 굴릴 수 없으면(roll_limit 부족) 180도 돌리기 전에 먼 옆면(far0)을
@@ -453,9 +468,9 @@ def run_find_barcode(
                 far_code = None
                 if far0 not in seen:
                     got, flat, _ = ops.wrist_read(name, "far")
-                    if flat is not None:
+                    if flat is not None or is_unusable(name, far0):
                         seen[far0] = got
-                        shown.append({"face": far0, "rolls": rolled, "result": got or "못 읽음", "view": "far"})
+                        shown.append(_shown_entry(far0, got, rolled, "far"))
                         if got:
                             far_code = got
                             known, known_face = got, far0
@@ -478,7 +493,7 @@ def run_find_barcode(
                                 if ok2 and face_toward(ops.box(name), (0, 0, 1)) == target:
                                     code, feature = ops.scan(name)
                                     seen[target] = code
-                                    shown.append({"face": target, "rolls": rolled, "result": code or "못 읽음", "view": "hint"})
+                                    shown.append(_shown_entry(target, code, rolled, "hint"))
                                     if code:
                                         code_on_top = True
                                         ops.inspect_far(name, code)
@@ -488,9 +503,9 @@ def run_find_barcode(
                 far_code = None
                 if far0 not in seen:
                     got, flat, _ = ops.wrist_read(name, "far")
-                    if flat is not None:
+                    if flat is not None or is_unusable(name, far0):
                         seen[far0] = got
-                        shown.append({"face": far0, "rolls": rolled, "result": got or "못 읽음", "view": "far"})
+                        shown.append(_shown_entry(far0, got, rolled, "far"))
                         if got:
                             far_code = got
                             known, known_face = got, far0
@@ -531,7 +546,7 @@ def run_find_barcode(
             if is_first_shot:
                 ops.record_first_pass(name, code)
             seen[up] = code
-            shown.append({"face": up, "rolls": rolled, "result": code or "못 읽음"})
+            shown.append(_shown_entry(up, code, rolled))
         else:
             code = seen[up]
         rescan = True
@@ -550,10 +565,10 @@ def run_find_barcode(
                 if face in seen:
                     continue
                 got, flat, _ = ops.wrist_read(name, which)
-                if flat is None:
+                if flat is None and not is_unusable(name, face):
                     continue
                 seen[face] = got
-                shown.append({"face": face, "rolls": rolled, "result": got or "못 읽음", "view": which})
+                shown.append(_shown_entry(face, got, rolled, which))
                 if got:
                     known, known_face = got, face
                     break
@@ -627,7 +642,7 @@ def run_find_barcode(
                 now_up = face_toward(ops.box(name), (0, 0, 1))
                 if now_up != up:
                     code, feature = ops.scan(name)
-                    shown.append({"face": now_up, "rolls": rolled, "result": code or "못 읽음"})
+                    shown.append(_shown_entry(now_up, code, rolled))
                     if code:
                         code_on_top = True
                         return code, feature, shown, code_on_top
