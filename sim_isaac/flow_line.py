@@ -470,7 +470,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.human_remove = bool(extra.human_remove)
         self.stage1_only = bool(extra.stage1_only)
         self.baseline = bool(extra.baseline)
-        self.input_boxes = [f"pile{i}" for i in range(len(cfg["pile"]))]
+        self.input_boxes = list(self.cell.loaded_boxes())
         self.box_pick_fails: dict[str, int] = {}
         self.human_removed_boxes: list[str] = []
         self.stage1_lined: set[str] = set()
@@ -1984,7 +1984,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             img = save(f"stage3/{name}/view{k:02d}.jpg", small)
             cv2.imwrite(str(flow.OUT / f"stage3/{name}/view{k:02d}_mask.png"),
                         cv2.resize(empty_mask.astype(np.uint8) * 255, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_NEAREST))
-            return {"angle": 30 * k, "image": img, "bbox": None, "iou": 0.0, "iou_depth": 0.0,
+            iou = 0.0 if shot.get("seg") is not None else None
+            return {"angle": 30 * k, "image": img, "bbox": None, "iou": iou, "iou_depth": iou,
                     "code": None, "rgb": rgb, "mask": empty_mask, "unusable": True}
         roi = self.table_roi(cam, rgb.shape, height, radius)
         by_color = self.solid((np.abs(rgb.astype(int) - bg["rgb"].astype(int)).sum(axis=2) > 45) & ~self.shadow(rgb, bg["rgb"]) & roi)
@@ -1995,11 +1996,14 @@ class LineFlow(Stage1Planning, flow.Flow):
         above = (np.hypot(pts[..., 0] - tt[0], pts[..., 1] - tt[1]) < self.cfg["turntable"]["diameter"] / 2 + 15) & \
                 (pts[..., 2] > self.z0 + 1.5) & (pts[..., 2] < self.z0 + 150)
         by_depth = self.largest(closer & above & np.isfinite(shot["depth"]))
-        ids, labels = shot["seg"]
-        truth = np.isin(ids, [i for i, v in labels.items() if f"/Boxes/{name}/" in v])
-
-        def iou(m):
-            return float((m & truth).sum() / max(1, (m | truth).sum()))
+        seg = shot.get("seg")
+        if seg is not None:
+            ids, labels = seg
+            truth = np.isin(ids, [i for i, v in labels.items() if f"/Boxes/{name}/" in v])
+            iou_color = round(float((by_color & truth).sum() / max(1, (by_color | truth).sum())), 3)
+            iou_depth = round(float((by_depth & truth).sum() / max(1, (by_depth | truth).sum())), 3)
+        else:
+            iou_color = iou_depth = None
 
         ys, xs = np.nonzero(by_color)
         bbox = [int(xs.min()), int(ys.min()), int(xs.max()), int(ys.max())] if len(xs) else None
@@ -2017,7 +2021,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         img = save(f"stage3/{name}/view{k:02d}.jpg", small)
         cv2.imwrite(str(flow.OUT / f"stage3/{name}/view{k:02d}_mask.png"),
                     cv2.resize(by_color.astype(np.uint8) * 255, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_NEAREST))
-        return {"angle": 30 * k, "image": img, "bbox": bbox, "iou": round(iou(by_color), 3), "iou_depth": round(iou(by_depth), 3),
+        return {"angle": 30 * k, "image": img, "bbox": bbox, "iou": iou_color, "iou_depth": iou_depth,
                 "code": code, "rgb": rgb, "mask": by_color}
 
     def start_table_job(self, name: str, verdict: dict, feature: np.ndarray, flats: list) -> None:
@@ -2050,21 +2054,25 @@ class LineFlow(Stage1Planning, flow.Flow):
         inspect_blocked = verdict.get("reason") == "inspect_blocked"
         unusable_photo = verdict.get("reason") == "unusable_photo"
         reason = "검사 카메라 가려짐으로 보류. " if inspect_blocked else ("촬영 영상 비어 있음으로 보류. " if unusable_photo else "")
-        size = self.cell.meta[name]["size"]
-        want_code = ean13(self.cell.meta[name]["product"])[0]
-        if any(v["code"] == want_code for v in views):
-            self.final_barcode_reads[name] = True
+        size = self.cell.box(name).size
+        ans = self.answer(name)
+        if ans is not None and "product" in ans:
+            want_code = ean13(ans["product"])[0]
+            if any(v["code"] == want_code for v in views):
+                self.final_barcode_reads[name] = True
         unknown = sorted({v["code"] for v in views if v["code"] and v["code"] not in self.db})
         if verdict["result"] == "hold" and unknown:
             # 스캔 지점에서 바코드가 보이지 않던 신상품(바코드가 끝면): 턴테이블에서 DB에 없는 바코드를 읽었다
             log("판정", f"{name}: 턴테이블에서 DB에 없는 바코드 {unknown[0]}를 읽음. hold → new_product로 정정", box=name, code=unknown[0])
             verdict = {"result": "new_product", "product": None, "code": unknown[0]}
-        ious, depth_ious = [v["iou"] for v in views], [v["iou_depth"] for v in views]
+        ious = [v["iou"] for v in views if v.get("iou") is not None]
+        depth_ious = [v["iou_depth"] for v in views if v.get("iou_depth") is not None]
         read = [v["angle"] for v in views if v["code"]]
+        iou_text = (f"자동 라벨(색 차이) IoU 평균 {np.mean(ious):.3f}, 최소 {min(ious):.3f}. 비교용 깊이 차이 {np.mean(depth_ious):.3f}. "
+                    if ious and depth_ious else "")
         log("Stage 3", f"{name} 12방향 촬영 끝: {job.seconds:.1f}초 걸림 (팔이 화면을 가려 기다린 시간 {job.waited / 60:.1f}초). "
                       f"그동안 팔이 한 일: 집기 {self.stats['picks'] - job.picks0}번, 판정 {self.stats['scanned'] - job.scanned0}개. "
-                      f"자동 라벨(색 차이) IoU 평균 {np.mean(ious):.3f}, 최소 {min(ious):.3f}. 비교용 깊이 차이 {np.mean(depth_ious):.3f}. "
-                      f"바코드를 읽은 방향 {read}",
+                      f"{iou_text}바코드를 읽은 방향 {read}",
             box=name, seconds=job.seconds, waited=job.waited / 60, ious=ious, ious_depth=depth_ious, codes=[v["code"] for v in views],
             picks=self.stats["picks"] - job.picks0, scanned=self.stats["scanned"] - job.scanned0)
         self.stats["table_wait_s"] += job.waited / 60
@@ -2091,7 +2099,8 @@ class LineFlow(Stage1Planning, flow.Flow):
         if verdict["result"] == "new_product":
             new_id = 100 + len(self.db)
             self.db[verdict["code"]] = new_id
-            self.registered[self.cell.meta[name]["product"]] = new_id
+            if ans is not None and "product" in ans:
+                self.registered[ans["product"]] = new_id
             for view in views:
                 if view["bbox"]:
                     self.gallery.add(self.features(view["rgb"], view["mask"]), new_id, size)
@@ -2326,8 +2335,22 @@ class LineFlow(Stage1Planning, flow.Flow):
         log("벨트", f"{reason}: {moved:.0f}mm 이동", moved=moved)
         return moved
 
+    def _remember_boxes(self, boxes: list[Box]) -> None:
+        known = getattr(self, "input_boxes", None)
+        if known is None:
+            return
+        changed = False
+        for b in boxes:
+            if b.id not in known:
+                known.append(b.id)
+                changed = True
+        if changed and hasattr(self, "stats") and "input_boxes" in self.stats:
+            self.stats["input_boxes"] = len(known)
+
     def belt_boxes(self) -> list[Box]:
-        return [b for b in self.cell.pile() if b.id not in self.finished]
+        boxes = [b for b in self.cell.pile() if b.id not in self.finished]
+        self._remember_boxes(boxes)
+        return boxes
 
     # -- Stage 1: Arm 1이 한 줄로 늘어놓기 --
     def loose_front(self, boxes: list[Box]) -> Box | None:
@@ -2422,8 +2445,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             tt = np.array(self.cfg["turntable"]["center_xy"], float)
             spots.append((tt, np.full(2, self.cfg["turntable"]["diameter"] / 2 + 15.0)))
         spots += [(np.array(t["xy"], float), np.array(self.cfg["isolation"]["size"], float) / 2 + 30) for t in self.cfg["isolation"]["trays"]]
-        for name in self.cell.meta:
-            if not name.startswith("pile") or name in on_belt or name in self.finished or name in self.done or name in self.attached:
+        for name in list(self.input_boxes):
+            if name in on_belt or name in self.finished or name in self.done or name in self.attached:
                 continue
             c = self.cell.box(name).center
             def outside(pose):
@@ -2986,8 +3009,10 @@ class LineFlow(Stage1Planning, flow.Flow):
 
             def record_first_pass(inner, n: str, read_code: str | None) -> None:
                 if n not in self.first_pass_reads:
-                    want_code = ean13(self.cell.meta[n]["product"])[0]
-                    self.first_pass_reads[n] = (read_code == want_code)
+                    ans = self.answer(n)
+                    if ans is not None and "product" in ans:
+                        want_code = ean13(ans["product"])[0]
+                        self.first_pass_reads[n] = (read_code == want_code)
 
             def inspect_far(inner, n: str, c: str) -> None:
                 self.inspect_far(n, c)
@@ -3051,7 +3076,8 @@ class LineFlow(Stage1Planning, flow.Flow):
     def _evaluate_and_record(self, name: str, code: str | None, appearance: tuple[int | None, float | None],
                              shown: list[dict], note: str) -> tuple[dict, list]:
         """최종 파손 검사, 판정, 통계·판정 로그 기록을 수행한다 (기존 경로와 one-grip 경로 공용)."""
-        m = self.cell.meta[name]
+        ans = flow.box_answer(self.cell, name)
+        size = self.cell.box(name).size
         damage, faces_checked, damage_face, damaged = 0.0, [], None, False
         seen_for_table = list(self.seen_flats[1]) if self.seen_flats is not None and self.seen_flats[0] == name else []
         unusable_rec = getattr(self, "_unusable_faces", None)
@@ -3077,7 +3103,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             resolved = resolve_color_appearance(
                 color_candidates,
                 self.gallery,
-                m["size"],
+                size,
                 feature_fn=self.features,
                 top_guesser=self.top_guesser,
                 top_feature=self._box_top_feature,
@@ -3104,11 +3130,12 @@ class LineFlow(Stage1Planning, flow.Flow):
             note += f" 파손 검사: {', '.join(faces_checked) if faces_checked else '같은 크기의 등록 사진이 없다'}"
         self.seen_flats = None
         self._unusable_faces = None
-        want_code = ean13(m["product"])[0]
-        if code == want_code:
-            self.final_barcode_reads[name] = True
-        else:
-            self.final_barcode_reads.setdefault(name, False)
+        if ans is not None and "product" in ans:
+            want_code = ean13(ans["product"])[0]
+            if code == want_code:
+                self.final_barcode_reads[name] = True
+            else:
+                self.final_barcode_reads.setdefault(name, False)
         appearance_threshold = INSPECT_MATCH_THRESHOLD if appearance_source == "inspect" else MATCH_THRESHOLD
         if inspect_blocked:
             verdict = {"result": "hold", "product": self.db.get(code), "reason": "inspect_blocked"}
@@ -3127,10 +3154,14 @@ class LineFlow(Stage1Planning, flow.Flow):
                     note += f" 촬영 영상 비어 보지 못한 면({', '.join(unusable_faces)})으로 보류"
                 else:
                     note += " 촬영 영상 비어 있음으로 보류"
-        hurt = f"파손 {m['damage']}({m['damage_face']})" if m.get("damage") else "파손 없음"
+        if ans is not None and "product" in ans and "barcode" in ans:
+            hurt = f"파손 {ans['damage']}({ans['damage_face']})" if ans.get("damage") else "파손 없음"
+            who = f"{name}(상품 {ans['product']}, 바코드 {ans['barcode']}, {hurt})"
+        else:
+            who = name
         app_txt = f"{appearance[0]} ({appearance[1]:.3f})" if appearance[1] is not None else "판정 불가"
         extra_log = {"appearance_unavailable": True} if appearance_unavailable else {}
-        log("판정", f"{name}(상품 {m['product']}, 바코드 {m['barcode']}, {hurt}): "
+        log("판정", f"{who}: "
                    f"{[s['face'] + ' ' + s['result'] for s in shown]}, 외관 {app_txt} "
                    f"(카메라 {appearance_source or '없음'}, 기준 {appearance_threshold:.2f}), "
                    f"바뀐 자리 {damage:.1%} → {verdict['result']}" + (f" ({note.strip()})" if note else ""),
@@ -3165,7 +3196,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                 self.top_guesser.add_normal(
                     self._box_top_feature,
                     card_product,
-                    m["size"],
+                    size,
                     camera="top",
                     camera_mode=top_mode,
                     verdict="normal",
@@ -3193,13 +3224,14 @@ class LineFlow(Stage1Planning, flow.Flow):
         return verdict, seen_for_table
 
     def _finish_normal_on_belt(self, name: str) -> None:
-        m = self.cell.meta[name]
+        ans = self.answer(name)
         self.discharge(name)
         up = face_toward(self.cell.box(name), (0, 0, 1))
         again = " 다시 올린 뒤" if self.reinducted.get(name) else ""
         # 판정 순서는 유지하고, 실제 배출을 확인한 뒤에만 정상 완료로 바꾼다.
         self._pending_exits[name] = len(self.outcomes)
-        self.outcome(name, "배출 대기", f"{again} 벨트 끝으로 내보냄 (위를 보는 면 {up}, 바코드 면 {m['barcode']})".strip())
+        bar = f", 바코드 면 {ans['barcode']}" if ans is not None and "barcode" in ans else ""
+        self.outcome(name, "배출 대기", f"{again} 벨트 끝으로 내보냄 (위를 보는 면 {up}{bar})".strip())
 
     def _exit_spot_for_held(self, name: str, box_in_grip: np.ndarray, yaw0: float,
                             turns: tuple[float, ...]) -> tuple[float, float] | None:
@@ -3306,13 +3338,13 @@ class LineFlow(Stage1Planning, flow.Flow):
         self._unusable_faces = (name, set())
         self._last_wrist_unusable = False
         self._inspect_capture_s = None
-        m = self.cell.meta[name]
+        size = self.cell.box(name).size
         handling_plan = None
         if self.handling_cards_enabled and self.top_guesser is not None:
             top_feat, _, _ = self._top_box_crop_feature(name)
             self._box_top_feature = top_feat
             top_mode = normalize_camera_mode(self.cfg["cameras"]["top"].get("color_mode", "color"))
-            guess = self.top_guesser.guess(top_feat, m["size"], camera="top", camera_mode=top_mode)
+            guess = self.top_guesser.guess(top_feat, size, camera="top", camera_mode=top_mode)
             # 정답 자세 사용: 상자의 현재 자세는 시뮬레이션 정답 회전 행렬로 계산한다.
             pose = BoxPose.from_rot(self.cell.box(name).rot)
             card = self.handling_cards.get(guess.product) if guess.accepted else None
@@ -3335,8 +3367,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             if barcode_read_face(shown, code) == handling_plan.target_face:
                 self.stats["handling_hint_hits"] += 1
         appearance: tuple[int | None, float | None] = (
-            self.gallery.nearest(feature, m["size"]) if feature is not None else (None, None)
-        )  # 위 카메라로 잰 크기가 맞는 상품끼리 (크기는 정답값). 흑백 손목이면 None(판정 불가)
+            self.gallery.nearest(feature, size) if feature is not None else (None, None)
+        )  # 위 카메라로 잰 크기가 맞는 상품끼리. 흑백 손목이면 None(판정 불가)
         note = ""
         if code is None and name in self.tracked:
             code, note = self.tracked[name], f"바코드는 턴테이블 판정에서 확정한 {self.tracked[name]}"
@@ -3445,6 +3477,7 @@ class LineFlow(Stage1Planning, flow.Flow):
     def only(self, name: str) -> None:
         """--only: Stage 1 없이 그 박스를 스캔 지점에 놓고 Arm 2 동작만 본다. 다른 더미 박스는 치운다."""
         for b in self.cell.pile():
+            self._remember_boxes([b])
             if b.id != name:
                 self.finish(b.id)
         b = self.cell.box(name)
@@ -3649,9 +3682,11 @@ class LineFlow(Stage1Planning, flow.Flow):
 
     # -- 전체 --
     def run(self) -> None:
+        initial_pile = self.cell.pile()
+        self._remember_boxes(initial_pile)
         if self.cfg["belt"].get("measure_drift"):
             # 초기 안정화 1초 뒤부터 측정한다. 벨트에서 벗어난 박스도 추적한다.
-            names = [f"pile{i}" for i in range(len(self.cfg["pile"]))]
+            names = list(self.input_boxes)
             initial = {name: self.cell.box(name).center.copy() for name in names}
             self.cell.wait(2.0)
             delta = {name: self.cell.box(name).center - initial[name] for name in names}
@@ -3659,7 +3694,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                 dx_mm={name: float(d[0]) for name, d in delta.items()},
                 dz_mm={name: float(d[2]) for name, d in delta.items()},
                 off_belt=sorted(set(names) - {b.id for b in self.cell.pile()}))
-        log("시작", f"벨트 위 더미 {len(self.cell.pile())}개, 준비 밀기 탐색 {self.push_lookahead}수",
+        log("시작", f"벨트 위 더미 {len(initial_pile)}개, 준비 밀기 탐색 {self.push_lookahead}수",
             push_lookahead=self.push_lookahead)
         if self.cfg.get("advance_for_room"):
             # 초기 안착이 끝난 물리 자세는 시험 확인용 기록으로만 남긴다.
@@ -4030,26 +4065,31 @@ class LineFlow(Stage1Planning, flow.Flow):
             return
         sx, sy = self.scan_xy
         for name in self.cell.hidden_names:
-            m = self.cell.meta[name]
-            answer = self.registered.get(m["product"], m["product"])
-            self.cell.teleport(name, (sx, sy, self.z0 + m["size"][2] / 2 + 1), self.scan_yaw + 0.3)
+            size = self.cell.box(name).size
+            ans = self.answer(name)
+            answer_id = self.registered.get(ans["product"], ans["product"]) if ans is not None and "product" in ans else None
+            self.cell.teleport(name, (sx, sy, self.z0 + size[2] / 2 + 1), self.scan_yaw + 0.3)
             self.cell.wait(0.5)
             _, f = self.scan(name)
             if f is None:
-                log("재인식", f"바코드를 가린 {name}(상품 {m['product']}): 손목 카메라가 흑백이라 외관 판정 불가",
-                    box=name, answer=answer, appearance_unavailable=True)
+                who = f"{name}(상품 {ans['product']})" if ans is not None and "product" in ans else name
+                log("재인식", f"바코드를 가린 {who}: 손목 카메라가 흑백이라 외관 판정 불가",
+                    box=name, answer=answer_id, appearance_unavailable=True)
             else:
+                who = f"{name}(상품 {ans['product']}, DB 번호 {answer_id})" if ans is not None and "product" in ans else name
                 for tag, gallery in (("처음 DB", self.gallery_start), ("끝난 뒤 DB", self.gallery)):
-                    product, score = gallery.nearest(f, m["size"])
+                    product, score = gallery.nearest(f, size)
                     found = product if score >= MATCH_THRESHOLD else None
-                    log("재인식", f"바코드를 가린 {name}(상품 {m['product']}, DB 번호 {answer}), {tag}: 가장 비슷한 상품 {product} "
+                    log("재인식", f"바코드를 가린 {who}, {tag}: 가장 비슷한 상품 {product} "
                                  f"(유사도 {score:.3f}) → {'상품 ' + str(found) if found is not None else '모름'}",
-                        box=name, stage=tag, nearest=product, score=score, answer=answer, correct=found == answer)
+                        box=name, stage=tag, nearest=product, score=score, answer=answer_id,
+                        correct=(found == answer_id) if answer_id is not None else None)
             self.cell.teleport(name, self.cell.parking(self.cell.park_slot[name]), math.radians(self.cell.parking_yaw))
             self.cell.wait(0.3)
         self.cell.arms["arm2"].park()
 
     def finish_run(self) -> None:
+        self.stats["input_boxes"] = len(self.input_boxes)
         self.stats["sim_s"] = round(getattr(self.cell, "ticks", 0) / 60, 1)  # 셀이 일한 시간 (시뮬레이션 시계)
         self.stats["lined_up_boxes"] = len(self.stage1_lined)
         self.stats["stage1_sim_s"] = round(self._stage1_ticks / 60, 1)

@@ -92,7 +92,10 @@ class ReferencePhotoTests(unittest.TestCase):
         ):
             with self.subTest(source=source, score=score, nearest=nearest):
                 line = SimpleNamespace(
-                    cell=SimpleNamespace(meta={"box": {"product": 1, "barcode": "top", "size": (80, 40, 30)}}),
+                    cell=SimpleNamespace(
+                        meta={"box": {"product": 1, "barcode": "top", "size": (80, 40, 30)}},
+                        box=lambda name: SimpleNamespace(size=(80, 40, 30)),
+                    ),
                     cfg={"cameras": {}}, seen_flats=None, db={"read": 1},
                     wrist_color_mode="color" if source == "wrist" else "mono",
                     gallery=None, features=None, top_guesser=None, _box_top_feature=None,

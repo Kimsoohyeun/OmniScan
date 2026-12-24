@@ -4,6 +4,10 @@ from cell_port import ArmPort, Ask, Check, Verdict
 
 
 class GroundTruthConfirmation:
+    def loaded_boxes(self) -> list[str]:
+        """보관 자리가 없는 박스가 더미로 올려 둔 박스다."""
+        return [name for name in self.meta if name not in self.park_slot]
+
     def confirm(self, ask: Ask, name: str, *, arm: ArmPort | None = None) -> Verdict:
         # 들어 올린 높이·위치·각도에 적용하는 기준은 흐름이 갖고 있다.
         neighbors = ()
