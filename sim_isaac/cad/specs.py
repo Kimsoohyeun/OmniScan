@@ -49,6 +49,11 @@ ARM2_BASE_HEIGHT = 72.01
 ARM2_TOP_FRONT = -48.4
 ARM2_MOUNT_HOLE_D = 5.5
 ARM_STAND_PRINT_NOTES = "안쪽 칸 천장은 서포트 없이 브리지로 출력, 바깥 돌출부만 서포트."
+# 벽을 낮은 턱으로 줄였다. 25 mm 상자를 놓을 때 Arm 2 손끝은 바닥 위 약 4 mm까지 내려온다.
+TRAY_INNER = (100, 60)
+TRAY_WALL = 4
+TRAY_FLOOR = 3
+TRAY_LIP = 2
 TRAY_CENTERS = ((-289, 115), (275, 115), (275, 191))
 INSPECTION_CENTER = (280, 30)
 ACRYLIC_Z = BELT_Z - 10
@@ -262,8 +267,10 @@ PARTS = (
          notes="25 mm 평탄부를 벨트 쪽에 설치. 하류 크래들 쪽 릴리프를 맞춤. M4 나사발 또는 심으로 높이 조절. "
                "리브 창은 45° 지붕, 리브 사이 천장은 최대 43.75 mm 브리지로 서포트 없이 출력. "
                "크래들 릴리프 위로 튀어나온 앞턱(약 47×5 mm)만 서포트."),
-    Part("17", "tray", "격리_트레이", (108, 68, 20), qty=3, material="PLA", color="서로다른3색",
-         notes="내부 100×60 mm. 3가지 색을 각각 한 개씩."),
+    Part("17", "tray", "격리_트레이", (*(size + 2 * TRAY_WALL for size in TRAY_INNER), TRAY_FLOOR + TRAY_LIP),
+         qty=3, material="PLA", color="서로다른3색",
+         notes=f"내부 100×60 mm, 바닥 {TRAY_FLOOR} mm, 자리 표시용 턱 {TRAY_LIP} mm. 3가지 색을 각각 한 개씩. "
+               "얇고 넓어 모서리가 들뜨기 쉬우므로 넓은 테두리(5 mm 이상)를 붙여 출력."),
     Part("18", "guide", "벨트_가장자리가이드", (GUIDE_LENGTH, GUIDE_THICKNESS, GUIDE_HEIGHT),
          qty=2, material="PLA", orientation=BACK,
          notes="홈 없는 바깥면을 출력 바닥에 놓음. 19 mm 폭 × 약 1 mm 두께 아크릴 양면 폼테이프를 "

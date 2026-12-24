@@ -59,9 +59,12 @@ def flip(_):
 
 
 def tray(_):
-    model = Model(box(108, 68, 20) - box(100, 60, 17.1, z=3))
-    model.wall("트레이 바닥", (0, 0, 0), (0, 0, 3))
-    model.wall("트레이 벽", (50, 0, 8), (54, 0, 8))
+    width, depth = specs.TRAY_INNER
+    wall, floor, lip = specs.TRAY_WALL, specs.TRAY_FLOOR, specs.TRAY_LIP
+    model = Model(box(width + 2 * wall, depth + 2 * wall, floor + lip)
+                  - box(width, depth, lip + 0.1, z=floor))
+    model.wall("트레이 바닥", (0, 0, 0), (0, 0, floor))
+    model.wall("트레이 턱", (width / 2, 0, floor + lip / 2), (width / 2 + wall, 0, floor + lip / 2))
     return model
 
 

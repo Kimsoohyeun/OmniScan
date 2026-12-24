@@ -188,6 +188,13 @@ class CadSpecsTests(unittest.TestCase):
             with self.subTest(label):
                 self.assertTrue(failed(change))
 
+    def test_tray_lip_stays_below_gripper(self):
+        tray = next(part for part in specs.PARTS if part.key == "tray")
+        self.assertEqual(tray.bounds, (108, 68, 5))
+        self.assertEqual((specs.TRAY_INNER, specs.TRAY_WALL, specs.TRAY_FLOOR), ((100, 60), 4, 3))
+        # 25 mm 상자를 놓을 때 손끝은 바닥 위 약 4 mm다.
+        self.assertLess(specs.TRAY_LIP, 4)
+
 
 @unittest.skipUnless(HAS_CAD, "CAD 전용 설치 환경에서 실행")
 class CadGeometryTests(unittest.TestCase):
