@@ -59,4 +59,5 @@
 | [stage1_leaning_pile_steps.jpg](stage1_leaning_pile_steps.jpg) | 비스듬히 기댄 더미를 푸는 순서: 맨 위와 옆의 반듯한 상자를 먼저 치우고, 남은 기댄 상자를 집는다 (시뮬레이션) | Isaac Sim 6.2, 밤샘 반복 실행의 기댄 더미 장면 | 이 변경 | 2026-12-23 | 310 KB |
 | [inspect_view_blocked.jpg](inspect_view_blocked.jpg) | 떨어진 격리 상자가 검사 카메라를 가린 화면과 사람이 치운 뒤의 화면 (시뮬레이션) | Isaac Sim 6.2, 무작위 더미 302번 | 이 변경 | 2026-12-23 | 92 KB |
 | [damage_tray_marked.jpg](damage_tray_marked.jpg) | 상품 파손 트레이의 위치와, 상자 두 개가 들어가 넘친 모습 (시뮬레이션) | Isaac Sim 6.2 전체 화면에 위치 표시 | 이 변경 | 2026-12-23 | 319 KB |
+| [mock_cell_vs_isaac.png](mock_cell_vs_isaac.png) | 같은 더미를 Isaac Sim과 모의 셀의 위 카메라로 본 모습. 모의 셀은 물리 없이 규칙과 그림만으로 흐름을 확인한다 (시뮬레이션) | Isaac Sim 6.2와 `mock_cell.py`, 무작위 더미 302번 | 이 변경 | 2026-12-23 | 220 KB |
 | [unreadable_torn_box.png](unreadable_torn_box.png) | 바코드가 없는 상자의 찢긴 윗면과, 정상 사진과 달라진 자리. 넓이 0.75%로 기준 0.5%를 넘어 상품 파손으로 보냄 (시뮬레이션) | Isaac Sim 6.2, 무작위 더미 302번에서 상자 하나를 바꾼 확인 실행 | 이 변경 | 2026-12-23 | 152 KB |
