@@ -26,6 +26,6 @@ jobs:
       - name: 코드와 회귀 테스트 확인
         run: |
           python -m compileall -q sim_isaac/*.py
-          python -m unittest discover -s sim_isaac/tests -v
+          python sim_isaac/tests/run_parallel.py
           python sim_isaac/cell_logic.py
           python sim_isaac/trials.py selftest-density
