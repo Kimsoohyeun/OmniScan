@@ -469,10 +469,11 @@ def _check_cradles(clearance, height, minimum):
             specs.CRADLE_INNER_WIDTH / 2 - edge - specs.FRAME_FLANGE_REACH, 1)
 
 
-def layout_parts(upstream_lift, *, arm1=None, flip=None, plate_count=3):
+def layout_parts(upstream_lift, *, arm1=None, arm2=None, flip=None, plate_count=3):
     """설치품을 책상 원점에 놓는다. 교체품과 게이지는 설치품에 포함하지 않는다."""
     half = specs.FRAME_LENGTH / 2
     arm1 = arms.arm(True).shape if arm1 is None else arm1
+    arm2 = arms.arm(False).shape if arm2 is None else arm2
     flip = conveyor.flip(0).shape if flip is None else flip
     stack_height = plate_count * specs.MAST_PLATE_THICKNESS
     mast_y, _, _ = specs.table_camera_position(stack_height)
@@ -482,7 +483,7 @@ def layout_parts(upstream_lift, *, arm1=None, flip=None, plate_count=3):
     parts = {
         "벨트": box(specs.FRAME_LENGTH, specs.BELT_WIDTH, 2, z=specs.BELT_Z - 2),
         "Arm 1 받침": arm1.translate((specs.ARM_AXES_X[0], specs.ARM_AXES_Y, 0)),
-        "Arm 2 받침": arms.arm(False).shape.translate((specs.ARM_AXES_X[1], specs.ARM2_STAND_Y, 0)),
+        "Arm 2 받침": arm2.translate((specs.ARM_AXES_X[1], specs.ARM2_STAND_Y, 0)),
         "뒤집기 받침": flip.rotate(Axis.Z, 180).translate((*specs.FLIP_ORIGIN, 0)),
         "검사 하우징": cameras.inspection(0).shape.translate((*specs.INSPECTION_CENTER, 0)),
         "검사 아크릴": box(70, 70, 3, *specs.INSPECTION_CENTER, specs.ACRYLIC_Z - 3),
@@ -552,7 +553,7 @@ _LAYOUT_CONTACTS = {
 }
 
 
-def verify_layout(*, arm1=None, flip=None):
+def verify_layout(*, arm1=None, arm2=None, flip=None):
     """크래들 양방향과 높이판 2/3/4장의 모든 설치품 쌍 및 받침 위치 오차."""
     results = []
 
@@ -562,7 +563,7 @@ def verify_layout(*, arm1=None, flip=None):
                         "intersection_mm3": volume, "passed": volume < 0.02})
 
     for upstream, count in product(specs.CRADLE_LIFT, specs.MAST_PLATE_COUNTS):
-        parts = layout_parts(upstream, arm1=arm1, flip=flip, plate_count=count)
+        parts = layout_parts(upstream, arm1=arm1, arm2=arm2, flip=flip, plate_count=count)
         label = f"배치 상류 {upstream} mm 높이판 {count}장"
         for first, second in combinations(parts, 2):
             if frozenset((first, second)) not in _LAYOUT_CONTACTS:

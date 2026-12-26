@@ -40,6 +40,7 @@
 | [kpi_push_vs_direct.png](kpi_push_vs_direct.png) | KPI: 밀집도별 밀고 집기 vs 바로 집기 (줄 세움, 집기 성공률, 낙하), seed 100–119 | trials.py --condition direct\|push --stage1-only, gt | 9ec3ffb | 2026-12-19 | 85KB |
 | [real_box_dielines.png](real_box_dielines.png) | 실물 시험용 A3 종이 상자 전개도, 긁힌 바코드와 눌림 표시 예시 | real_box_dielines.py 기본 세트 10쪽 | c4282f2 | 2026-12-20 | 89KB |
 | [guard_check_seed113.png](guard_check_seed113.png) | Isaac Sim 시뮬레이션. 높음 seed 113의 수정 전후 비교. 벨트 141mm 이동 뒤 4/7 정렬한 장면과 보호가 작동해 7/7 정렬한 장면 | `trials.py --stage1-only`, 분할 모델 인지, `--push-lookahead 1`, Stage 1 종료 시점 | `bc861df` → `0b396e7` | 2026-12-21 | 243KB |
+| [same_outside_different_inside.png](same_outside_different_inside.png) | 겉이 똑같은 80×40×40mm 박스 여섯 개와 그 속. 시뮬레이션이 무작위로 뽑은 첫 6개의 무게와 무게중심 (시뮬레이션) | `box_model.sample_content`, `workcell.yaml` 기본 seed 7 | 이 변경 | 2026-12-24 | 68KB |
 | [content_shift.jpg](content_shift.jpg) | 박스를 앞뒤로 넘길 때 속 물건(위: 공, 아래: 네모)이 쏠리는 모습 (시뮬레이션) | docs/포트폴리오/에서 이동 (PR #20) | 1b3a976 | 2026-12-14 | 41KB |
 | [flow_steps.jpg](flow_steps.jpg) | 일렬 배치 흐름을 단계별로 찍은 사진 6장 (시뮬레이션) | docs/포트폴리오/에서 이동 (PR #20) | 1b3a976 | 2026-12-14 | 155KB |
 | [layout_cameras.jpg](layout_cameras.jpg) | 작업 셀과 카메라 세 대의 화면: 전체, 상부 카메라, 보조 카메라, Arm 2 손목 카메라 (시뮬레이션) | docs/포트폴리오/에서 이동 (PR #20) | 1b3a976 | 2026-12-14 | 145KB |
@@ -63,3 +64,5 @@
 | [mock_cell_vs_isaac.png](mock_cell_vs_isaac.png) | 같은 더미를 Isaac Sim과 모의 셀의 위 카메라로 본 모습. 모의 셀은 물리 없이 규칙과 그림만으로 흐름을 확인한다 (시뮬레이션) | Isaac Sim 6.2와 `mock_cell.py`, 무작위 더미 302번 | 이 변경 | 2026-12-23 | 220 KB |
 | [wrist_mask_mock.jpg](wrist_mask_mock.jpg) | 손목 카메라에서 닫은 손가락이 가리는 자리를, 정답 없이 자세가 다른 사진 여러 장으로 찾은 결과. 초록은 정답과 일치, 노랑은 여유로 더 넣은 자리 (모의 셀) | `mock_cell.py` 사진과 `real/wrist_mask.py` | 이 변경 | 2026-12-23 | 109 KB |
 | [unreadable_torn_box.png](unreadable_torn_box.png) | 바코드가 없는 상자의 찢긴 윗면과, 정상 사진과 달라진 자리. 넓이 0.75%로 기준 0.5%를 넘어 상품 파손으로 보냄 (시뮬레이션) | Isaac Sim 6.2, 무작위 더미 302번에서 상자 하나를 바꾼 확인 실행 | 이 변경 | 2026-12-23 | 152 KB |
+| [plywood_stand_white.png](plywood_stand_white.png) | 12 mm 합판 흰 팔 받침을 벌려 놓은 조립 그림. 조각 치수, 안쪽 각재, 꺾쇠 자리 | `cad/plywood_drawings.py` | 이 변경 | 2026-12-24 | 192 KB |
+| [plywood_stand_black.png](plywood_stand_black.png) | 12 mm 합판 검은 팔 받침을 벌려 놓은 조립 그림. 조각 치수, 안쪽 각재, 꺾쇠 자리 | `cad/plywood_drawings.py` | 이 변경 | 2026-12-24 | 176 KB |
