@@ -66,3 +66,4 @@
 | [unreadable_torn_box.png](unreadable_torn_box.png) | 바코드가 없는 상자의 찢긴 윗면과, 정상 사진과 달라진 자리. 넓이 0.75%로 기준 0.5%를 넘어 상품 파손으로 보냄 (시뮬레이션) | Isaac Sim 6.2, 무작위 더미 302번에서 상자 하나를 바꾼 확인 실행 | 이 변경 | 2026-12-23 | 152 KB |
 | [plywood_stand_white.png](plywood_stand_white.png) | 12 mm 합판 흰 팔 받침을 벌려 놓은 조립 그림. 조각 치수, 안쪽 각재, 꺾쇠 자리 | `cad/plywood_drawings.py` | 이 변경 | 2026-12-24 | 192 KB |
 | [plywood_stand_black.png](plywood_stand_black.png) | 12 mm 합판 검은 팔 받침을 벌려 놓은 조립 그림. 조각 치수, 안쪽 각재, 꺾쇠 자리 | `cad/plywood_drawings.py` | 이 변경 | 2026-12-24 | 176 KB |
+| [printed_parts_map.png](printed_parts_map.png) | 실물 스캔 셀에서 3D 출력 부품(39종 65개, 발주 번호 표시)과 12 mm 합판 직접 제작(바닥판·두 팔 받침), 보유·구매품의 위치 및 턴테이블 분해도 | `cad/printed_map.py` | 이 변경 | 2026-12-26 | 670 KB |
