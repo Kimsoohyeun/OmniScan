@@ -49,6 +49,11 @@ ARM2_BASE_HEIGHT = 72.01
 ARM2_TOP_FRONT = -48.4
 ARM2_MOUNT_HOLE_D = 5.5
 ARM_STAND_PRINT_NOTES = "안쪽 칸 천장은 서포트 없이 브리지로 출력, 바깥 돌출부만 서포트."
+# 벽을 낮은 턱으로 줄였다. 25 mm 상자를 놓을 때 Arm 2 손끝은 바닥 위 약 4 mm까지 내려온다.
+TRAY_INNER = (100, 60)
+TRAY_WALL = 4
+TRAY_FLOOR = 3
+TRAY_LIP = 2
 TRAY_CENTERS = ((-289, 115), (275, 115), (275, 191))
 INSPECTION_CENTER = (280, 30)
 ACRYLIC_Z = BELT_Z - 10
@@ -113,6 +118,10 @@ FLAG_MOUNT_Y = 53
 FLAG_MOUNT_DEPTH = 8
 FLAG_MOUNT_HEIGHT = 7.5
 FLAG_MOUNT_BOLT_Z = 4
+FLAG_PLATE_BOLT = 20  # 상판 고정 M3 접시머리 전체 길이. 머리는 센서 쪽, 너트는 상판 안쪽
+FLAG_SIDE_BOLT = 16  # 감지편 가로 M3 목 아래 길이. 머리는 축 쪽, 너트는 바깥쪽
+M3_FLAT_HEAD_D = 6.0  # DIN 7991 머리 지름
+M3_SINK = (6.2, 0.3)  # 접시머리 홈 지름과 원뿔 앞 곧은 구간. 머리가 0.4 mm 묻힌다.
 FLAG_HEIGHT = 12.5
 FLAG_TOP_EXTEND = 2.0
 FLAG_TRAVEL = 1.0
@@ -129,6 +138,11 @@ FLIP_RUNOUT = 25
 FLIP_NOTCH = (-63, -7, 56)  # 형상 로컬 X 상한, Y 상한, 수직 릴리프 높이
 FLIP_MOVED_M4 = (-82, 5)
 FLIP_ANGLE = 12
+FLIP_PLATE = 4  # 경사판과 평탄부 두께
+FLIP_RIB = 3
+FLIP_RIBS = (-93.5, -46.75, 0, 46.75, 93.5)  # 사이 간격 43.75 mm를 브리지로 잇는다.
+FLIP_CROSS_Y = (22, 82.5)  # 가로벽. 뒤쪽은 M4 너트 자리 앞에 둔다.
+FLIP_RIB_WINDOWS = ((-11, 16), (28, 76))  # 리브 창의 Y 구간
 FLIP_FAR_Z = BELT_Z + FLIP_LENGTH * tan(radians(FLIP_ANGLE))
 FLIP_ORIGIN = (ARM_AXES_X[1], -FRAME_WIDTH / 2 - FLIP_RUNOUT)
 
@@ -151,6 +165,7 @@ PRINT_ANGLES = {FLAT: 0, SIDE: 90, INVERTED: 180, BACK: -90}
 OMITTED = {
     "02": "푸셔 4종 제외. 손가락을 세우면 미는 판이 바닥을 향하고 집는 쪽으로 약 8 mm 돌출. 흰색 팔의 두 손가락을 벌려 포크처럼 밀기.",
     "04": "28° 패드 6개는 보류 중인 03번 단축 손가락 전용이므로 제외. 공식 손가락용 20° 패드 4개를 발주.",
+    "05": "두 팔 받침은 사용자가 12 mm 합판으로 직접 만들기로 해 제외 (2026-12-24). 출력용 설계는 예비안으로 코드에 보관.",
     "05a": "높이 비교용 선택품. 125 mm 기준 적용",
     "06": "실측에서 기존 32 mm 손목 카메라와 거치대 장착 확인. 장착 인터페이스 확인 전 예비품 생략",
     "07–09": "실측표와 출력 요청 목록에 배정된 부품 없음",
@@ -176,6 +191,8 @@ class Part:
     supports: bool = False
     layer_height: float = 0.2
     perimeters: int = 3
+    color: str = "아무색"
+    ordered: bool = True  # False는 코드에 남긴 예비안. 발주 ZIP에 넣지 않는다.
 
     @property
     def stem(self):
@@ -195,17 +212,17 @@ PARTS = (
     Part("01", "hole_gauge", "볼트_홀게이지", (48, 14, 4), material="PLA"),
     Part("04", "pad", "공식손가락_패드20도", (13, 18, 8), qty=4,
          material="TPU 95A", fill=100, small=True, value=20),
-    Part("05", "arm1", "흰색팔_받침", (174, 204, 125), fill=30, perimeters=4,
+    Part("05", "arm1", "흰색팔_받침", (174, 204, 125), fill=30, perimeters=4, ordered=False,
          notes="45° 방향 원호 장공 4개. M4×30·Ø12 큰 와셔·너트 4세트, "
                "책상에 고정하기 전에 바닥에서 Ø14 소켓으로 조임. 바닥판 M5 육각구멍붙이 볼트 ×4. " + ARM_STAND_PRINT_NOTES),
-    Part("05", "arm2", "검은색팔_받침", (157, 172, 129), fill=30, perimeters=4,
+    Part("05", "arm2", "검은색팔_받침", (157, 172, 129), fill=30, perimeters=4, ordered=False,
          notes="좌우·뒤 위치결정 턱, Ø5.5 관통 홀 4개. M4×35 접시머리·와셔·너트 4세트, "
                "책상에 고정하기 전에 바닥에서 Ø14 소켓으로 조임. 바닥판 M5 육각구멍붙이 볼트 ×4. " + ARM_STAND_PRINT_NOTES),
     *(Part("06a", "clip", f"케이블_클립{d}", (d + 14, 12, d/2 + 3 + ((d/2 + 2)**2 - (d*0.315)**2)**0.5), qty=2, small=True,
            orientation=SIDE, value=d, notes="얇은 케이블타이로 평면 받침에 고정.") for d in (4, 5, 6, 8)),
     Part("10", "assist", "보조카메라_브래킷", (45, 43, 40.36), supports=True,
          notes="40° 하향. Ø2.6 mm M2/M2.5 여유 홀. 레일이나 2020 지주에 달아 높이 조정."),
-    Part("11", "inspection", "검사카메라_하우징", (81, 81, 65), supports=True,
+    Part("11", "inspection", "검사카메라_하우징", (81, 81, 65), fill=20, supports=True,
          notes="70×70×3 mm 아크릴 별도. 좌우 Z15~30, Y±9 USB 관통 홈. OV5640은 폼테이프와 케이블타이로 고정해 렌즈 Z30 조절."),
     Part("12", "astra", "AstraS_직각어댑터", (176, 66, 50), supports=True,
          notes="M6×12 이하 볼트 사용, 나사 깊이 7.2 mm 주의. 클립 내폭 168 mm. 밴드 2개와 기둥 별도."),
@@ -213,11 +230,11 @@ PARTS = (
          notes="출력물 높이 247 mm. Z 조형 높이 250 mm 이상인 장비 사용. 세워 출력할 수 없으면 눕혀 출력하고 알려 주세요. "
                "M4 힌지 1개, 밑면 높이판 2~4장을 M4 4곳으로 체결(기본 3장)."),
     Part("12a", "mast_plate", "턴테이블카메라_높이판", (*MAST_FOOTPRINT, MAST_PLATE_THICKNESS),
-         qty=4, fill=100, notes="M4 관통 홀 4개(36×34 mm). 2/3/4장으로 20/30/40 mm를 맞춤."),
+         qty=4, notes="M4 관통 홀 4개(36×34 mm). 2/3/4장으로 20/30/40 mm를 맞춤."),
     Part("12a", "camera_tray", "턴테이블카메라_힌지받침", (68, 43, 14), supports=True,
          notes="OV5640을 폼테이프·케이블타이로 고정. 수평에서 아래로 57° 조정."),
     *(Part("13", "platter", f"턴테이블_상판_{color}", (120, 120, 20), orientation=INVERTED,
-           supports=True, notes=f"{finish} M8×50 mm 강재 육각볼트와 M8 너트 사용(명목 물림 5.5 mm). "
+           supports=True, color=f"무광{color}", notes=f"{finish} M8×50 mm 강재 육각볼트와 M8 너트 사용(명목 물림 5.5 mm). "
                                 "작은 육각 홈에만 필요한 서포트 적용.")
       for color, finish in (
           ("검정", "무광 검정으로 출력."),
@@ -242,19 +259,24 @@ PARTS = (
     Part("15", "sensor", "ONE022_센서브래킷", (38, 27, 16), material="PLA",
          notes="PCB를 위로 향하게 삽입. 5 mm 홈 중심 반경 48 mm, 접선은 X축."),
     Part("15", "flag_mount", "감지편_체결블록", (22, FLAG_MOUNT_DEPTH, FLAG_MOUNT_HEIGHT), material="PLA", small=True,
-         notes="회전판 아랫면에 M3 두 개로 고정. −Y 면에서 가로 M3 볼트로 감지편 고정."),
+         notes="회전판 아랫면에 M3×20 접시머리 볼트 두 개로 고정. 바닥 쪽 접시머리 홈 Ø6.2(90°)은 서포트 없이 출력. "
+               "−Y 면에서 가로 M3×16 볼트로 감지편 고정."),
     Part("15", "flag", "홈센서_감지편", (20, 4, FLAG_HEIGHT + FLAG_TOP_EXTEND), material="PLA", orientation=INVERTED,
          small=True, notes="M3 가로 볼트와 와셔로 높이 ±1 mm 조절. 5 mm 홈 가운데로 지나가게 조절."),
-    Part("16", "flip", "뒤집기_경사받침", (190, 125, FLIP_FAR_Z), supports=True,
-         notes="25 mm 평탄부를 벨트 쪽에 설치. 하류 크래들 쪽 릴리프를 맞춤. M4 나사발 또는 심으로 높이 조절."),
-    Part("17", "tray", "격리_트레이", (108, 68, 20), qty=3, material="PLA",
-         notes="내부 100×60 mm. 3가지 색을 각각 한 개씩."),
+    Part("16", "flip", "뒤집기_경사받침", (190, 125, FLIP_FAR_Z), fill=20, supports=True,
+         notes="25 mm 평탄부를 벨트 쪽에 설치. 하류 크래들 쪽 릴리프를 맞춤. M4 나사발 또는 심으로 높이 조절. "
+               "리브 창은 45° 지붕, 리브 사이 천장은 최대 43.75 mm 브리지로 서포트 없이 출력. "
+               "크래들 릴리프 위로 튀어나온 앞턱(약 47×5 mm)만 서포트."),
+    Part("17", "tray", "격리_트레이", (*(size + 2 * TRAY_WALL for size in TRAY_INNER), TRAY_FLOOR + TRAY_LIP),
+         qty=3, material="PLA", color="서로다른3색",
+         notes=f"내부 100×60 mm, 바닥 {TRAY_FLOOR} mm, 자리 표시용 턱 {TRAY_LIP} mm. 3가지 색을 각각 한 개씩. "
+               "얇고 넓어 모서리가 들뜨기 쉬우므로 넓은 테두리(5 mm 이상)를 붙여 출력."),
     Part("18", "guide", "벨트_가장자리가이드", (GUIDE_LENGTH, GUIDE_THICKNESS, GUIDE_HEIGHT),
          qty=2, material="PLA", orientation=BACK,
          notes="홈 없는 바깥면을 출력 바닥에 놓음. 19 mm 폭 × 약 1 mm 두께 아크릴 양면 폼테이프를 "
                "100 mm 길이로 잘라 홈에 부착. 바닥은 날개 윗면에 얹고 벨트 위 +8±1.5 mm 확인. 뒤집기 받침 구간 제외."),
     *(Part("20", "cradle", f"벨트_{side}_크래들",
-           (CRADLE_INNER_WIDTH + 2 * CRADLE_WALL, depth, lift + CRADLE_RIM), value=lift,
+           (CRADLE_INNER_WIDTH + 2 * CRADLE_WALL, depth, lift + CRADLE_RIM), value=lift, fill=20,
            notes="안쪽 폭 112 mm. 턱마다 약 6 mm 폼 스트립을 나사·날개가 없는 위치에 붙여 유격 제거. "
                  "받침 위 심으로 벨트 윗면을 75 mm에 맞춤. M4 고정홀 2개.")
       for side, depth, lift in zip(("높은쪽", "낮은쪽"), CRADLE_DEPTH, CRADLE_LIFT)),

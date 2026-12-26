@@ -2,12 +2,13 @@
 
 from build123d import Axis
 
-from .geometry import Hole, Model, box, cylinder, double_d, hex_prism, prism, slot
+from .geometry import Hole, Model, box, cone, cylinder, double_d, hex_prism, prism, slot
 from .specs import (BEARING_BORE, BEARING_CENTERS, BEARING_RING_FLANGE,
-                    BEARING_RING_PILOT, BEARING_THICKNESS, COUPLER_HEIGHT, COUPLER_NUT_FLOOR,
+                    BEARING_RING_PILOT, BEARING_THICKNESS, CLEARANCE, COUPLER_HEIGHT,
+                    COUPLER_NUT_FLOOR,
                     FLAG_HEIGHT, FLAG_MOUNT_BOLT_Z, FLAG_MOUNT_DEPTH, FLAG_MOUNT_HEIGHT,
                     FLAG_MOUNT_Y, FLAG_RADIUS, FLAG_THICKNESS, FLAG_TOP_EXTEND, FLAG_TRAVEL,
-                    M8_HEAD_SEAT_Z, MOTOR_D_DEPTH, MOTOR_EAR_PITCH, MOTOR_FACE, MOTOR_OFFSET,
+                    M3_SINK, M8_HEAD_SEAT_Z, MOTOR_D_DEPTH, MOTOR_EAR_PITCH, MOTOR_FACE, MOTOR_OFFSET,
                     SENSOR_BACK_Y, SENSOR_MOUNT_Z, SENSOR_Y, SENSOR_Z, SPACER_ID, SPACER_OD,
                     TABLE_BOTTOM, TABLE_HEIGHT)
 
@@ -124,8 +125,16 @@ def sensor(_):
 
 def flag_mount(_):
     model = Model(box(22, FLAG_MOUNT_DEPTH, FLAG_MOUNT_HEIGHT))
+    sink, straight = M3_SINK
+    cone_height = (sink - CLEARANCE["M3"]) / 2
     for x in (-7, 7):
         model.bore("M3", (x, 0, 0), "z", FLAG_MOUNT_HEIGHT)
+        # 회전할 때 머리가 센서 다리에 닿지 않도록 바닥 쪽에 90° 접시머리를 묻는다.
+        model.shape -= cylinder(sink, straight + 0.05, x, 0, -0.05)
+        model.shape -= cone(sink, CLEARANCE["M3"], cone_height, x, 0, straight)
+        model.holes[-1] = Hole(CLEARANCE["M3"], (x, 0, straight + cone_height), (x, 0, FLAG_MOUNT_HEIGHT))
+        model.wall(f"접시머리 홈 가장자리 x={x}", (x, sink / 2, straight / 2),
+                   (x, FLAG_MOUNT_DEPTH / 2, straight / 2), minimum=0.9)
     model.bore("M3", (0, -FLAG_MOUNT_DEPTH / 2, FLAG_MOUNT_BOLT_Z), "y", FLAG_MOUNT_DEPTH)
     model.wall("감지편 체결 블록", (2.5, 0, 0), (2.5, 0, FLAG_MOUNT_HEIGHT))
     return model

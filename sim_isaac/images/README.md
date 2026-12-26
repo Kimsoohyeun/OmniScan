@@ -48,7 +48,8 @@
 | [cell_layout_top.png](cell_layout_top.png) | 위에서 본 셀 배치 개념도: Arm 1·Arm 2, 턴테이블, 격리 트레이 세 개, 12° 뒤집기 받침, 카메라 다섯 대의 자리와 보는 방향 (시뮬레이션 구성, 비율 무시. 12-22에 다시 그림. 12-23에 서로 바뀌어 있던 물건 파손·바코드 훼손 트레이 이름을 고침) | 설명 페이지 SVG를 PNG로 렌더 ([셀 구조](../docs/셀_구조.md)) | 이 PR | 2026-12-22 | 179KB |
 | [backbone_dinov2_compare.png](backbone_dinov2_compare.png) | 저장 Stage 3 시뮬레이션의 외관 백본 4종 유사도 분포·마진·CPU 지연 비교 | `vision.compare_backbones`, seed 42, 평가 18 trial·216장 | 이 PR | 2026-12-21 | 176KB |
 | [stage3_gdino_sam2_audit.png](stage3_gdino_sam2_audit.png) | Stage 3 시뮬레이션 780장의 차이 마스크 독립 검산 분포와 대표 오버레이 4장 | `vision.label_audit`, 저장 65 trial | 이 PR | 2026-12-21 | 466 kB |
-| [real_workcell_stl_overview.png](real_workcell_stl_overview.png) | 최종 발주 부품 41종의 출력 방향 등각 모음 | cad/generate.py | 이 변경 | 2026-12-23 | 65 KB |
+| [real_workcell_stl_overview.png](real_workcell_stl_overview.png) | 최종 발주 부품 39종의 출력 방향 등각 모음 | cad/generate.py | 이 변경 | 2026-12-24 | 60 KB |
+| [flip_stand_light.png](flip_stand_light.png) | 16번 뒤집기 받침을 가볍게 하기 전과 후(약 437 g → 256 g, STL로 어림한 값) | cad/render.py로 그린 발주 STL | 이 변경 | 2026-12-24 | 33 KB |
 | [guide_mount.png](guide_mount.png) | 18번 가이드 설치 단면과 등각도, 벨트 위 +8 mm와 테이프 홈 | cad/assembly.py 명목 조립 | 이 변경 | 2026-12-22 | 121 KB |
 | [turntable_plate_color.png](turntable_plate_color.png) | 턴테이블 상판 색 합성에 따른 회색 상품 자동 라벨 비교. 48장 중 실패는 검정 48장, 흰색 36장, 민트 0장 | 저장 Stage 3 시뮬레이션 사진과 SAM 2 마스크 | 이 변경 | 2026-12-22 | 1.5 MB 이하 |
 | [sam2_primary_label.png](sam2_primary_label.png) | 저장한 시뮬레이션 사진에서 회색 면 누락과 그림자 혼입을 SAM 2 라벨과 비교. 회색 상품 084의 한 세션 등록 사례에서 독립 평가 19/36 → 36/36 | `vision.primary_labels`, 65세션·780장 | 이 변경 | 337 kB |
@@ -65,3 +66,4 @@
 | [unreadable_torn_box.png](unreadable_torn_box.png) | 바코드가 없는 상자의 찢긴 윗면과, 정상 사진과 달라진 자리. 넓이 0.75%로 기준 0.5%를 넘어 상품 파손으로 보냄 (시뮬레이션) | Isaac Sim 6.2, 무작위 더미 302번에서 상자 하나를 바꾼 확인 실행 | 이 변경 | 2026-12-23 | 152 KB |
 | [plywood_stand_white.png](plywood_stand_white.png) | 12 mm 합판 흰 팔 받침을 벌려 놓은 조립 그림. 조각 치수, 안쪽 각재, 꺾쇠 자리 | `cad/plywood_drawings.py` | 이 변경 | 2026-12-24 | 192 KB |
 | [plywood_stand_black.png](plywood_stand_black.png) | 12 mm 합판 검은 팔 받침을 벌려 놓은 조립 그림. 조각 치수, 안쪽 각재, 꺾쇠 자리 | `cad/plywood_drawings.py` | 이 변경 | 2026-12-24 | 176 KB |
+| [printed_parts_map.png](printed_parts_map.png) | 실물 스캔 셀에서 3D 출력 부품(39종 65개, 발주 번호 표시)과 12 mm 합판 직접 제작(바닥판·두 팔 받침), 보유·구매품의 위치 및 턴테이블 분해도 | `cad/printed_map.py` | 이 변경 | 2026-12-26 | 670 KB |

@@ -5,15 +5,15 @@ import json
 from pathlib import Path
 from shutil import copyfile
 
-from .order import write_order
+from .order import ZIP_FILENAME, part_path, verify_order, write_order
 from .specs import PARTS, PRINT_ANGLES
 
 
-def export(part, model, directory):
+def export(part, model, directory, step_directory=None):
     from build123d import Axis, export_step, export_stl
     from .verify_parts import STL_ANGULAR_TOLERANCE, STL_LINEAR_TOLERANCE
 
-    stl, step = (directory / name for name in part.files)
+    stl, step = directory / part.files[0], (step_directory or directory) / part.files[1]
     angle = PRINT_ANGLES[part.orientation]
     placed = model.shape.rotate(Axis.X, angle) if angle else model.shape
     bed_z = placed.bounding_box().min.Z
@@ -41,16 +41,20 @@ def generate(output, source, overview_path=None, renders=True):
     report, rendered, accepted = [], [], []
     for part in PARTS:
         model = build(part)
-        stl, step = export(part, model, output)
+        folders = [part_path(output, part, suffix).parent for suffix in ("stl", "step")]
+        for folder in folders:
+            folder.mkdir(exist_ok=True)
+        stl, step = export(part, model, *folders)
         result = audit(part, stl, step, model)
         report.append(result)
         print(f"{part.stem} {'통과' if result['passed'] else result['failures']}", flush=True)
-        if result["passed"]:
+        if result["passed"] and part.ordered:
             accepted.append(part)
         mesh = load_stl(stl)
         if renders:
             part_sheet(part, mesh, render_dir / f"{part.stem}.png")
-        rendered.append((part, mesh))
+        if part.ordered:
+            rendered.append((part, mesh))
 
     finger_results = []
     for key, part in FINGER_PARTS.items():
@@ -74,7 +78,9 @@ def generate(output, source, overview_path=None, renders=True):
         finger_results.append(result)
     if all(result["passed"] for result in finger_results):
         for part in FINGER_PARTS.values():
-            copyfile(review / part.files[0], output / part.files[0])
+            target = part_path(output, part, "stl")
+            target.parent.mkdir(exist_ok=True)
+            copyfile(review / part.files[0], target)
             accepted.append(part)
         finger_status = "공식 SO-101 기반. STL 기준."
     else:
@@ -87,15 +93,15 @@ def generate(output, source, overview_path=None, renders=True):
 
     assembly = verify_assembly()
     report.extend(assembly)
+    if all(result["passed"] for result in report if result.get("required", True)):
+        write_order(output, sorted(accepted, key=lambda part: part.number), finger_status)
+        report.extend(verify_order(output / ZIP_FILENAME, accepted))
     report_path = output / "verification_report.json"
     report_path.write_text(json.dumps(report, ensure_ascii=False, indent=2, allow_nan=False)+"\n",
                            encoding="utf-8")
     if renders:
         overview(rendered, overview_path or output / "real_workcell_stl_overview.png")
-    passed = all(result["passed"] for result in report if result.get("required", True))
-    if passed:
-        write_order(output, sorted(accepted, key=lambda part: part.number), finger_status)
-    return passed
+    return all(result["passed"] for result in report if result.get("required", True))
 
 
 def main():

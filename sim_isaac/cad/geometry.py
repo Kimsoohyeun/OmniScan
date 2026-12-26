@@ -3,7 +3,7 @@
 from dataclasses import dataclass
 from math import sqrt
 
-from build123d import Align, Axis, Box, Cylinder, Face, Pos, RegularPolygon, Wire, extrude
+from build123d import Align, Axis, Box, Cone, Cylinder, Face, Pos, RegularPolygon, Wire, extrude
 
 from .specs import CLEARANCE
 
@@ -18,6 +18,12 @@ def box(width, depth, height, x=0, y=0, z=0):
 def cylinder(diameter, height, x=0, y=0, z=0):
     return Pos(x, y, z) * Cylinder(diameter / 2, height,
                                     align=(Align.CENTER, Align.CENTER, Align.MIN))
+
+
+def cone(bottom, top, height, x=0, y=0, z=0):
+    """아래·위 지름으로 원뿔대를 세운다."""
+    return Pos(x, y, z) * Cone(bottom / 2, top / 2, height,
+                               align=(Align.CENTER, Align.CENTER, Align.MIN))
 
 
 def axial_cylinder(diameter, length, x, y, z, axis):
@@ -44,6 +50,16 @@ def slot(diameter, length, x, y, z, height):
     return (box(length - diameter, diameter, height, x, y, z)
             + cylinder(diameter, height, x - half_travel, y, z)
             + cylinder(diameter, height, x + half_travel, y, z))
+
+
+def arch(first, last, bottom, top, thickness, foot=8):
+    """XZ 평면의 창을 Y로 뚫는 기둥. 위는 45° 지붕, 아래 모서리도 45°라 서포트 없이 찍힌다."""
+    half = (last - first) / 2
+    side = -thickness / 2
+    return prism([(first + foot, side, bottom), (last - foot, side, bottom),
+                  (last, side, bottom + foot), (last, side, top - half),
+                  (first + half, side, top), (first, side, top - half),
+                  (first, side, bottom + foot)], thickness, (0, 1, 0))
 
 
 def double_d(flat, height, x=0, y=0, z=0, diameter=5.2):
