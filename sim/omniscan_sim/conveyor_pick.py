@@ -271,8 +271,12 @@ class TrackingPicker(IKPicker, MovingPicker):
         place = self._place_paths(np.asarray(tip[:2]), yaw, grasp, below, target, self.driver.q, lateral)
         return None if place is None else place[1]
 
-    def _put_down(self, place: dict, open_angle: float, hold_angle: float | None) -> None:
-        """옮겨서 내려놓고 물러나 올라온다. 박스가 본 것보다 넓게 잡혀 있으면 그만큼 더 벌린다."""
+    def _put_down(self, place: dict, open_angle: float, hold_angle: float | None, box_id: int | None = None) -> bool:
+        """옮겨서 내려놓고 물러나 올라온다. 박스가 본 것보다 넓게 잡혀 있으면 그만큼 더 벌린다.
+
+        `box_id`를 주면 놓은 뒤 그 박스가 손가락에 끼어 따라 올라왔는지 본다. 그랬으면 다시 내려가 끝까지 벌린다.
+        박스를 손에서 떼었으면 참을 돌려준다.
+        """
         driver, arm = self.driver, self.driver.arm
         carry_speed = float(self.pick.carry_speed)
         if place["carry"]:  # 이미 놓을 자리 위에 와 있으면 비어 있다
@@ -283,6 +287,13 @@ class TrackingPicker(IKPicker, MovingPicker):
         arm.set_gripper(self._release_angle(open_angle, hold_angle), float(self.pick.open_time))
         driver.follow(place["back"], 0.05)
         driver.follow(place["rise"])
+        if box_id is None or box_id not in self.monitor.raised(float(self.pick.lift_check)):
+            return True
+        # 손가락에 끼어 따라 올라왔다(기울게 놓였거나 옆 박스에 걸렸다). 내려가서 끝까지 벌리고 다시 올라온다
+        driver.follow(list(reversed(place["rise"])), 0.05)
+        arm.set_gripper(float(self.gripper.angles[-1]), float(self.pick.open_time))
+        driver.follow(place["rise"])
+        return box_id not in self.monitor.raised(float(self.pick.lift_check))
 
     def _release_angle(self, open_angle: float, hold_angle: float | None) -> float:
         """놓을 때 벌리는 각도. 벌리는 각도는 본 폭에서 정한 것이라, 박스가 본 것보다 넓으면(잡은 각도가 예상보다
@@ -309,7 +320,8 @@ class TrackingPicker(IKPicker, MovingPicker):
         if box.id not in self.monitor.raised(float(self.pick.lift_check)) or not self._holding(width):
             arm.set_gripper(open_angle, float(self.pick.open_time))
             return self._finish(started, False, "dropped", "옮기다가 놓쳤다")
-        self._put_down({**plan, "carry": []}, open_angle, plan["hold"])
+        if not self._put_down({**plan, "carry": []}, open_angle, plan["hold"], box.id):
+            return self._finish(started, False, "stuck", "놓았지만 손가락에 끼어 떨어지지 않았다")
         return self._finish(started, True, "placed")
 
     def _finish(self, started: float, success: bool, status: str, detail: str = "", extra: tuple[int, ...] = ()) -> SkillResult:
@@ -462,7 +474,8 @@ class TrackingPicker(IKPicker, MovingPicker):
         if place is None:
             arm.set_gripper(open_angle, float(self.pick.open_time))
             return self._finish(started, False, "dropped", "판독 자리에서 놓을 자리로 가는 경로가 없어 그 자리에서 놓았다")
-        self._put_down(place, open_angle, hold_angle)
+        if not self._put_down(place, open_angle, hold_angle, box.id):
+            return self._finish(started, False, "stuck", "놓았지만 손가락에 끼어 떨어지지 않았다")
         return self._finish(started, True, "placed", note)
 
     def _regrasp(self, box: BoxObservation, grasp: GraspChoice, below: float, yaw_now: float, pad: PlaceTarget, open_angle: float, hold_angle: float | None):

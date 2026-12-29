@@ -14,6 +14,7 @@
   python sim/scripts/view_episode.py --config conveyor --no-scan            # 바코드 읽기를 따지지 않고(전의 동작)
   python sim/scripts/view_episode.py --config conveyor --flip               # 안 보이는 바코드를 뒤집기 받침에서 굴려 읽기
   python sim/scripts/view_episode.py --config conveyor --perception-error 4 # 인지 오차를 잰 값의 4배로 씌워서
+  python sim/scripts/view_episode.py --config conveyor_dual            # 두 팔 라인: Arm 1(노랑)이 떼어 놓고 Arm 2(주황)가 읽는다. 정상품은 벨트 끝으로
 
 창에서 마우스 왼쪽 끌기는 돌리기, 오른쪽 끌기는 옮기기, 휠은 확대다. 스페이스는 일시 정지가 아니다(계산은 이 스크립트가 한다).
 창을 닫으면 그 자리에서 멈춘다. 화면에 보이는 것은 시뮬레이션이며 실제 장비의 동작이 아니다.
@@ -33,8 +34,9 @@ import mujoco.viewer
 from omniscan_sim.config import load_config, set_by_path
 from omniscan_sim.conveyor_task import LineParams, run_line, summarize
 from omniscan_sim.push_policy import make_policy
-from omniscan_sim.scene import LAYOUT_CONVEYOR, LAYOUT_TRAY, layout_of
-from omniscan_sim.sim_conveyor import generate_stream, make_line
+from omniscan_sim.scan_display import ScanDisplay
+from omniscan_sim.scene import DECOR_GROUP, LAYOUT_CONVEYOR, LAYOUT_TRAY, layout_of
+from omniscan_sim.sim_conveyor import generate_stream, is_dual, make_dual_line, make_line, run_dual
 from omniscan_sim.sim_backend import SimWorld
 from omniscan_sim.sim_workcell import make_workcell
 from omniscan_sim.task import MODE_DIRECT, MODE_PUSH, MODE_STRICT, TaskParams, process_pile
@@ -47,8 +49,11 @@ class ViewerClosed(Exception):
     """창을 닫았다."""
 
 
-def follow(world: SimWorld, viewer, speed: float):
-    """물리 한 걸음마다 불리는 함수를 만든다. 화면을 고치고, 시뮬레이션 시간이 실제 시간보다 앞서면 기다린다."""
+def follow(world: SimWorld, viewer, speed: float, display=None):
+    """물리 한 걸음마다 불리는 함수를 만든다. 화면을 고치고, 시뮬레이션 시간이 실제 시간보다 앞서면 기다린다.
+
+    `display`(ScanDisplay)를 주면 화면을 고칠 때마다 읽힘 표시를 그린다.
+    """
     every = max(1, round(FRAME / world.model.opt.timestep))
     state = {"count": 0, "wall": time.perf_counter(), "sim": float(world.data.time)}
 
@@ -58,6 +63,9 @@ def follow(world: SimWorld, viewer, speed: float):
             return
         if not viewer.is_running():
             raise ViewerClosed
+        if display is not None:
+            with viewer.lock():
+                display.update(viewer)
         viewer.sync()
         ahead = (float(world.data.time) - state["sim"]) / speed - (time.perf_counter() - state["wall"])
         if ahead > 0:
@@ -140,10 +148,15 @@ def view_conveyor(args, parser) -> int:
         else:
             hidden = "안 보이면 팔이 집어 벨트 건너편 판독 자리에 들어 보인다"
         print(f"바코드: 위로 보이면 벨트 위에서 읽는다(판이 목적지 색으로 바뀐다). {hidden}. 끝내 못 읽으면 예외 받침(붉은색)에 놓는다.")
+        print("읽는 순간: 읽은 카메라의 상태등이 초록으로 켜지고, 카메라에서 바코드까지 초록 빛줄기가 그려지며, 그 카메라가 본 영상(바코드 둘레를 초록으로 칠함)이 창 오른쪽 아래에 뜬다. 파손을 찾으면 빨강이다.")
     else:
         print("바코드: 읽기를 따지지 않는다(목적지를 처음부터 안다).")
     if bool((line.get("defect") or {}).get("enabled")):
         print("불량품: 겉면에 파손 자국(검붉은 조각)이 카메라에 보이면 불량 받침(자주색, 팔 옆)에 놓는다. 바코드가 훼손된(검은 판) 박스는 읽히지 않아 예외 받침으로 간다.")
+    dual = is_dual(cfg)
+    if dual:
+        print("두 팔 라인: Arm 1(노랑, 상류)이 겹쳐 얹힌 박스를 내리고 나란히 붙은 박스를 떼어 한 줄로 만든다. "
+              "Arm 2(주황, 하류)는 위에서 읽히지 않은 박스를 판독 자리에 들어 보여 읽고 벨트에 다시 놓는다. 읽힌 정상품은 벨트 끝(초록 출고)으로 나간다.")
     print("시뮬레이션 화면이다. 실제 장비의 동작이 아니다. 벨트 속도와 간격은 가정한 값이다. 창을 닫으면 멈춘다.", flush=True)
     names = {"placed": "놓음", "no_window": "집을 시간이 없음", "late": "늦음", "grasp_failed": "집기 실패", "double_pick": "두 개가 함께 들림", "dropped": "옮기다 놓침"}
     push_names = {"pushed": "밀었음", "stalled": "밀다가 막힘", "blocked": "내려가다 걸림", "no_window": "밀 시간이 없음", "late": "늦음"}
@@ -154,11 +167,19 @@ def view_conveyor(args, parser) -> int:
     def running_total(now: float) -> str:
         conveyor = line_state["conveyor"]
         attempted = line_state["attempted"]
-        missed = sum(1 for box in conveyor.fell_at if box not in attempted)
+        missed = sum(1 for box in conveyor.fell_at if box not in attempted and box not in conveyor.exited)
         rate = 3600.0 * tally["placed"] / now if now > 0 else 0.0
+        if dual:
+            shipped = sum(1 for box in conveyor.exited if box in conveyor.read_at)
+            unread_out = len(conveyor.exited) - shipped
+            return f"들어옴 {len(conveyor.fed_at)}, 읽혀서 출고 {shipped}, 읽히지 않고 나감 {unread_out}, Arm 2가 놓음(벨트에 다시, 불량 받침) {tally['placed']}, 못 읽어 예외 받침 {tally['unread']}, 놓침 {missed}"
         return f"들어옴 {len(conveyor.fed_at)}, 바르게 놓음 {tally['placed']}, 자리 벗어남 {tally['misplaced']}, 못 읽어 예외 받침 {tally['unread']}, 집기 실패 {tally['failed']}, 놓침 {missed}, 밀기 {tally['pushes']}회, 시간당 {rate:.0f}개"
 
     def show(event: dict) -> None:
+        if event["kind"] in ("unstack", "separate"):
+            what = "얹힌 박스를 내려" if event["kind"] == "unstack" else "나란히 붙은 박스를 떼어"
+            print(f"  {event['t']:6.1f}초  Arm 1: 박스 {event['box']}을(를) {what} 벨트 ({event['to'][0]:.2f}, {event['to'][1]:.2f})에 놓았다: {event['status']} ({event['duration']:.1f}초)", flush=True)
+            return
         if event["kind"] == "pick":
             line_state["attempted"].add(event["box"])
             status = names.get(event["status"], event["status"])
@@ -166,7 +187,7 @@ def view_conveyor(args, parser) -> int:
                 tally["failed"] += 1
             detail = event.get("detail") or ""
             destination = event["destination"]
-            where = "예외 받침" if not destination else "불량 받침(파손이 보임)" if destination == "defect" else f"팔레트 {destination} {event['slot'] + 1}번 자리"
+            where = "예외 받침" if not destination else "불량 받침(파손이 보임)" if destination == "defect" else "벨트에 다시 놓아 출고" if pallets.ships(destination) else f"팔레트 {destination} {event['slot'] + 1}번 자리"
             tail = "" if event["status"] == "placed" else f" {detail}"
             if event.get("shown"):  # 집어서 판독 자리에 들어 보였다
                 how = "다시 잡아 보여 읽음" if "regrasp" in detail else "들어 보여 읽음" if detail.startswith("read") else "들어 보였지만 못 읽음" if detail == "unread" else "들어 보이려 함"
@@ -194,7 +215,7 @@ def view_conveyor(args, parser) -> int:
         elif event["kind"] == "push":
             tally["pushes"] += 1
             why = reasons.get(event["reason"], event["reason"])
-            print(f"  {event['t']:6.1f}초  박스 {event['stuck']}을(를) 집을 수 없어({why}) 박스 {event['box']}을(를) 밀었다: {push_names.get(event['status'], event['status'])} ({event['duration']:.1f}초)", flush=True)
+            print(f"  {event['t']:6.1f}초  {'Arm 1: ' if event.get('arm') == 'arm1' else ''}박스 {event['stuck']}을(를) 집을 수 없어({why}) 박스 {event['box']}을(를) 밀었다: {push_names.get(event['status'], event['status'])} ({event['duration']:.1f}초)", flush=True)
         elif event["kind"] == "belt":
             why = {"show": "바코드가 한 번에 읽히지 않아 동작이 길어진다", "flip": "받침에서 굴리는 동안"}.get(event.get("why"), "팔 앞이 혼잡하다")
             print(f"  {event['t']:6.1f}초  벨트를 {f'늦춘다({why})' if event['slow'] else '원래 속도로 되돌린다'}", flush=True)
@@ -209,11 +230,19 @@ def view_conveyor(args, parser) -> int:
         with mujoco.viewer.launch_passive(world.model, world.data, show_left_ui=False, show_right_ui=False) as viewer:
             viewer.cam.lookat[:] = ((sx[0] + sx[1]) / 2.0, -0.04, 0.03)
             viewer.cam.distance, viewer.cam.azimuth, viewer.cam.elevation = 0.55 + 0.9 * (sx[1] - sx[0]), -115.0, -32.0
-            cell, conveyor, pallets = make_line(world, feed, args.seed if endless else None, seed=args.seed)
+            viewer.opt.geomgroup[DECOR_GROUP] = 1  # 카메라 몸체와 받침대(창에만 보인다)
+            if dual:
+                cell1, cell, conveyor, pallets = make_dual_line(world, feed, args.seed if endless else None, seed=args.seed)
+            else:
+                cell, conveyor, pallets = make_line(world, feed, args.seed if endless else None, seed=args.seed)
             line_state.update(conveyor=conveyor, attempted=set())
-            world.step_hooks.append(follow(world, viewer, max(0.05, args.speed)))
+            display = ScanDisplay(world, conveyor) if conveyor.scan or bool((line.get("defect") or {}).get("enabled")) else None
+            world.step_hooks.append(follow(world, viewer, max(0.05, args.speed), display))
             try:
-                result = run_line(cell, params, show, policy=make_policy("rule", cfg, args.seed))
+                if dual:
+                    result, _ = run_dual(world, cell1, cell, show, make_policy("rule", cfg, args.seed))
+                else:
+                    result = run_line(cell, params, show, policy=make_policy("rule", cfg, args.seed))
             except ViewerClosed:
                 print(f"창을 닫아 멈췄다. {conveyor.now():.0f}초까지: {running_total(conveyor.now())}, 팔레트 교체 {pallets.exchanges}회")
                 return 0

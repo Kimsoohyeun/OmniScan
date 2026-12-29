@@ -22,6 +22,11 @@
 
 인지가 박스를 잠깐 놓칠 때를 위해, 보이지 않게 된 박스를 얼마 동안 잊지 않는다(`BoxMemory`, 설정으로 켠다).
 분할 모델이 한두 장면 박스를 놓쳐도 벨트가 실어 간 자리에 있다고 본다.
+
+두 팔 라인(계획서의 Arm 1, Arm 2 분업)
+  - Arm 1(`run_singulator`): 상류에서 겹쳐 얹힌 박스를 내려 벨트의 빈자리에 떼어 놓고, 붙거나 기운 박스를 민다. 바코드는 보지 않는다.
+  - Arm 2(`run_line`): 위의 흐름 그대로다. 다만 정상품의 목적지가 벨트 끝(출고, `PalletStation.ships`)이면 위에서 읽힌 박스는
+    건드리지 않고, 들어 보여 읽은 박스는 벨트에 다시 놓아 내보낸다. Arm 1이 맡는 상류(`LineParams.claim_from` 앞)의 박스는 보지 않는다.
 """
 
 from __future__ import annotations
@@ -32,7 +37,7 @@ from dataclasses import dataclass, field, replace
 from typing import Callable
 
 from .config import Config
-from .interfaces import BarcodeFace, BoxObservation, Observation, SkillResult
+from .interfaces import BarcodeFace, BoxObservation, Observation, PlaceTarget, SkillResult
 from .line_interfaces import DEFECT, EXCEPTION, NEW_PRODUCT, LineCell
 from .push_policy import PushPolicy
 
@@ -70,6 +75,7 @@ class LineParams:
     flip_max_rolls: int = 2  # 뒤집기 받침에서 박스 하나를 굴리는 횟수의 상한
     flip_settle: float = 0.1  # 놓거나 굴린 뒤 받침을 보기까지 기다리는 시간(초)
     flip_belt_ratio: float | None = None  # 받침에서 굴리는 동안의 벨트 속도 비율. None이면 slow_ratio와 같다
+    claim_from: float | None = None  # 두 팔 라인에서 이 팔이 맡는 구간의 시작(벨트 진행 방향 좌표). 이보다 상류의 박스는 다른 팔이 맡는다
 
     @classmethod
     def from_config(cls, cfg: Config) -> "LineParams":
@@ -96,6 +102,7 @@ class LineParams:
             flip_max_rolls=int(flip.get("max_rolls") or 2),
             flip_settle=float(flip.get("settle") or 0.1),
             flip_belt_ratio=None if flip.get("belt_ratio") is None else float(flip["belt_ratio"]),
+            claim_from=float(cfg.conveyor.dual.handoff) if cfg.conveyor.get("dual") else None,
         )
 
 
@@ -225,11 +232,12 @@ def run_line(
     params: LineParams,
     on_event: Callable[[dict], None] | None = None,
     policy: PushPolicy | None = None,
+    others_busy: Callable[[], bool] | None = None,
 ) -> LineResult:
     """들어올 박스가 없고 벨트가 빌 때까지 돌린다.
 
     `on_event`를 주면 일이 생길 때마다 불러 준다. `policy`(밀기 정책)를 주고 `params.push`가 참이면
-    집을 수 없는 박스를 밀어 본다.
+    집을 수 없는 박스를 밀어 본다. `others_busy`를 주면(두 팔 라인) 다른 팔이 박스를 들고 있는 동안은 끝내지 않는다.
     """
     result = LineResult()
     clock = cell.clock
@@ -264,11 +272,17 @@ def run_line(
     sightings: dict[int, int] = {}  # 박스 → 인지에 잡힌 횟수
     unread_top: dict[int, float] = {}  # 박스 → 바코드가 위로 보이는데 읽히지 않은 채로 처음 보인 시각
 
+    def shipping(box_id: int) -> bool:
+        """벨트가 실어 내보낼 박스인가(목적지를 알고, 그 목적지가 출고다)."""
+        return cell.pallets.ships(cell.sorter.destination(box_id))
+
     def known(box_id: int) -> bool:
         """처리할 박스로 믿는가: 목적지를 알거나, 아직 읽지 못했어도 거듭 보였다."""
         if cell.sorter.destination(box_id) is not None:
             return True
         return reads and sightings.get(box_id, 0) >= CONFIRM_SIGHTINGS
+
+    whole: dict[str, Observation] = {}  # 마지막으로 본 장면 전체(다른 팔이 맡는 상류까지). 벨트를 늦출지 정할 때 곧 올 박스를 센다
 
     def look() -> Observation:
         seen = cell.perception.observe()
@@ -280,6 +294,9 @@ def run_line(
                 unread_top.pop(box.id, None)
         if memory is not None:
             seen = memory.update(seen, cell.belt.velocity(), lambda i: known(i) and not given_up(i))
+        whole["obs"] = seen
+        if params.claim_from is not None:  # 상류는 다른 팔이 맡는다
+            seen = replace(seen, boxes=tuple(b for b in seen.boxes if b.position[0] >= params.claim_from))
         return seen
 
     def slow_down(why: str, to: float | None = None) -> None:
@@ -421,8 +438,9 @@ def run_line(
             continue
         obs = look()
         if params.slow_ratio is not None:
-            done = {b.id for b in obs.boxes if given_up(b.id)}
-            want = congested(obs, done, params.work_window, count_zone)
+            ahead = whole.get("obs", obs)  # 두 팔 라인에서는 아직 맡지 않은 상류의 박스도 곧 온다
+            done = {b.id for b in ahead.boxes if given_up(b.id) or shipping(b.id)}
+            want = congested(ahead, done, params.work_window, count_zone)
             target = params.slow_ratio if want else 1.0
             if want != slow or ratio != target:  # 굴리는 동안 더 늦춰 둔 것도 여기서 되돌린다
                 if want != slow:
@@ -438,8 +456,9 @@ def run_line(
             elif box.reason != "occluded":  # 터널 안이나 카메라 밖은 세지 않는다
                 result.reasons.setdefault(box.id, set()).add(box.reason)
 
-        def thorough(box_id: int, obs: Observation = obs, velocity=velocity) -> bool:  # 이 박스의 모든 면을 볼 것인가
-            finished = {b.id for b in obs.boxes if given_up(b.id)}
+        def thorough(box_id: int, obs: Observation = whole.get("obs", obs), velocity=velocity) -> bool:  # 이 박스의 모든 면을 볼 것인가
+            # 두 팔 라인에서는 아직 맡지 않은 상류의 박스도 곧 와서 시간을 쓴다. 그래서 장면 전체로 따진다
+            finished = {b.id for b in obs.boxes if given_up(b.id) or (b.id != box_id and shipping(b.id))}
             return params.inspect_all and has_time(obs, box_id, finished, velocity, params.work_window[1], params.inspect_cycle)
 
         # 1) 집을 수 있는 박스: 가장 하류의 것부터, 닿는 범위 안에서 집을 수 있는 첫 박스를 고른다.
@@ -510,6 +529,8 @@ def run_line(
                 if delay is not None:
                     pick = (box, slot, destination, delay, "show", spare)
                     break
+            if cell.pallets.ships(destination):
+                continue  # 벨트가 실어 내보낸다. 팔이 옮기지 않는다
             delay = cell.picker.pick_delay(box, obs.stamp, velocity, slot.target)
             if delay is None:
                 result.skipped[box.id] = result.skipped.get(box.id, 0) + 1
@@ -650,7 +671,7 @@ def run_line(
         else:
             acted = False
         if not acted:
-            if not cell.belt.more_coming() and not obs.boxes:
+            if not cell.belt.more_coming() and not obs.boxes and not (others_busy is not None and others_busy()):
                 result.stop_reason = "done"
                 break
             cell.picker.rest()  # 집을 것이 없을 때만 대기 자세로 간다. 있으면 놓은 자리에서 바로 다음 박스로 간다
@@ -660,6 +681,184 @@ def run_line(
     if slow:
         cell.belt.set_speed_ratio(1.0)
     result.duration = clock.now() - started
+    cell.picker.rest()
+    return result
+
+
+@dataclass(frozen=True)
+class SingulateParams:
+    """두 팔 라인의 Arm 1(상류)이 박스를 떼어 놓는 일의 값."""
+
+    window: tuple[float, float]  # 박스를 내리거나 미는 구간(벨트 진행 방향 좌표)
+    limit: float  # 손이 이보다 하류로 가지 않는다(Arm 2가 맡는 구간과 겹치지 않게)
+    spots: tuple[tuple[float, float], ...]  # 내린 박스를 놓을 벨트 위 자리의 후보 (x, y). 앞의 것부터 본다
+    place_lead: float  # 고른 뒤 벨트에 놓기까지 걸리는 시간의 어림(초)
+    margin: float  # 내려놓을 자리와 다른 박스 사이에 남길 거리
+    idle_wait: float
+    max_attempts: int
+    max_pushes: int
+    cluster_radius: float
+    time_limit: float
+    stacked_gap: float = 0.012  # 박스 아랫면이 벨트보다 이만큼 높으면 다른 박스 위에 얹힌 것으로 본다
+    crowd_gap: float = 0.03  # 두 박스의 윗면 둘레가 이보다 가까우면 나란히 붙어 오는 것으로 보고 하나를 떼어 놓는다
+
+    @classmethod
+    def from_config(cls, cfg: Config) -> "SingulateParams":
+        dual, task = cfg.conveyor.dual, cfg.conveyor.task
+        arm_x, arm_y = float(cfg.arms.arm1.base_pos[0]), 0.0
+        window = tuple(float(v) for v in dual.arm1_window)
+        return cls(
+            window=window,
+            limit=float(dual.get("arm1_limit") or window[1]),
+            spots=tuple((arm_x + float(dx), arm_y + float(dy)) for dx, dy in dual.place_spots),
+            place_lead=float(dual.place_lead),
+            margin=float(dual.place_margin),
+            idle_wait=float(task.idle_wait),
+            max_attempts=int(task.max_attempts),
+            max_pushes=int(task.get("max_pushes") or 0),
+            cluster_radius=float(task.get("cluster_radius") or 0.10),
+            time_limit=float(task.time_limit),
+        )
+
+
+@dataclass
+class SingulateResult:
+    unstacked: int = 0  # 얹힌 박스를 내리거나 붙은 박스를 집어 벨트에 떼어 놓은 횟수
+    unstack_failed: int = 0
+    pushes: int = 0
+    busy_time: float = 0.0  # 팔이 일한 시간(초)
+    events: list[dict] = field(default_factory=list)
+
+
+def free_spot(obs: Observation, box: BoxObservation, velocity, params: SingulateParams) -> PlaceTarget | None:
+    """얹힌 박스를 내려놓을 벨트 위 자리. 놓을 때(`place_lead`초 뒤) 다른 박스가 오는 자리와 겹치지 않는 첫 후보.
+
+    다른 박스는 지금 자리에서 벨트 속도로 흘러간다고 본다. 내린 박스는 벨트 방향으로 길게 놓는다.
+    """
+    from .geometry import rects_overlap  # noqa: PLC0415  여기서만 쓴다
+
+    half = (box.size[0] / 2.0, box.size[1] / 2.0)
+    shift = (velocity[0] * params.place_lead, velocity[1] * params.place_lead)
+    for x, y in params.spots:
+        clear = True
+        for other in obs.boxes:
+            if other.id == box.id:
+                continue
+            center = (other.position[0] + shift[0], other.position[1] + shift[1])
+            if rects_overlap((x, y), half, 0.0, center, (other.size[0] / 2.0, other.size[1] / 2.0), other.yaw, params.margin):
+                clear = False
+                break
+        if clear:
+            return PlaceTarget((x, y), 0.0)
+    return None
+
+
+def run_singulator(
+    cell: LineCell,
+    params: SingulateParams,
+    stop: Callable[[], bool],
+    on_event: Callable[[dict], None] | None = None,
+    policy: PushPolicy | None = None,
+    busy: list[bool] | None = None,
+) -> SingulateResult:
+    """두 팔 라인의 Arm 1: 상류에서 박스를 한 줄로 떼어 놓는다. `stop()`이 참이 될 때까지 돈다.
+
+    1. 다른 박스 위에 얹힌 박스(아랫면이 벨트보다 높다)를 집어, 놓을 때 비어 있을 벨트 위 자리에 내려놓는다.
+       위의 박스를 내리면 아래 박스의 바코드 면도 드러나고, 두 박스가 따로 흘러가 Arm 2가 하나씩 다룬다.
+    2. 나란히 붙어 오는 두 박스(둘레 사이가 `crowd_gap`보다 가깝다)는 하나를 집어 빈자리에 놓아 한 줄로 만든다.
+       붙은 채로 Arm 2에 가면 손가락이 옆 박스에 걸려 집지 못한다.
+    3. 집을 수 없는 박스(붙거나 기울었다)는 밀기 정책으로 민다.
+    3. 할 일이 없으면 대기 자세에서 기다린다. 손이 `limit`보다 하류로 가는 일은 하지 않는다.
+    `busy`를 주면 박스를 들고 있는 동안 `busy[0]`을 참으로 둔다(Arm 2가 그동안 끝내지 않게).
+    """
+    result = SingulateResult()
+    clock = cell.clock
+    started = clock.now()
+    tried: dict[int, int] = {}
+    pushed_on: dict[int, int] = {}
+    busy = busy if busy is not None else [False]
+
+    def log(kind: str, **data) -> None:
+        event = {"t": round(clock.now() - started, 3), "kind": kind, "arm": "arm1", **data}
+        result.events.append(event)
+        if on_event is not None:
+            on_event(event)
+
+    def ahead(box: BoxObservation, delay: float, velocity) -> float:
+        """집는 순간의 박스 자리(벨트 진행 방향)."""
+        return box.position[0] + velocity[0] * (delay + 1.0)
+
+    from .geometry import rects_overlap  # noqa: PLC0415  여기서만 쓴다
+
+    def crowded(box: BoxObservation, boxes) -> bool:
+        half = (box.size[0] / 2.0, box.size[1] / 2.0)
+        return any(
+            other.id != box.id and rects_overlap(box.position[:2], half, box.yaw, other.position[:2], (other.size[0] / 2.0, other.size[1] / 2.0), other.yaw, params.crowd_gap)
+            for other in boxes
+        )
+
+    while not stop() and clock.now() - started < params.time_limit:
+        obs = cell.perception.observe()
+        velocity = cell.belt.velocity()
+        near = [b for b in obs.boxes if params.window[0] <= b.position[0] <= params.window[1]]
+        acted = False
+        stacked = [b for b in downstream_first(near, velocity) if b.position[2] - b.size[2] / 2.0 >= params.stacked_gap]
+        # 나란히 붙은 둘 가운데 상류의 것을 옮긴다(하류의 것은 그대로 흘러간다)
+        side = [b for b in sorted(near, key=lambda b: b.position[0]) if b not in stacked and crowded(b, obs.boxes)]
+        for box in stacked + side:
+            if not box.graspable or tried.get(box.id, 0) >= params.max_attempts:
+                continue
+            target = free_spot(obs, box, velocity, params)
+            if target is None:
+                continue
+            delay = cell.picker.pick_delay(box, obs.stamp, velocity, target)
+            if delay is None or ahead(box, delay, velocity) > params.limit:
+                continue
+            tried[box.id] = tried.get(box.id, 0) + 1
+            busy[0] = True
+            begun = clock.now()
+            try:
+                outcome = cell.picker.pick_moving(box, obs.stamp, velocity, target)
+            finally:
+                busy[0] = False
+            result.busy_time += clock.now() - begun
+            if outcome.status == "placed":
+                result.unstacked += 1
+            else:
+                result.unstack_failed += 1
+            log("unstack" if box in stacked else "separate", box=box.id, status=outcome.status, detail=outcome.detail, to=target.center, duration=round(outcome.duration, 3))
+            acted = True
+            break
+        if not acted and policy is not None and cell.pusher is not None:
+            proposals = None
+            for box in downstream_first([b for b in near if not b.graspable and b.reason in STUCK_REASONS], velocity):
+                if proposals is None:
+                    proposals = policy.propose(obs)
+                cluster = {
+                    o.id for o in obs.boxes
+                    if (o.position[0] - box.position[0]) ** 2 + (o.position[1] - box.position[1]) ** 2 <= params.cluster_radius ** 2
+                }
+                action = next(
+                    (
+                        a for a in proposals
+                        if a.target_id in cluster and pushed_on.get(a.target_id, 0) < params.max_pushes
+                        and a.start[0] <= params.limit and cell.pusher.can_push_moving(a, obs.stamp, velocity)
+                    ),
+                    None,
+                )
+                if action is None:
+                    continue
+                begun = clock.now()
+                outcome = cell.pusher.push_moving(action, obs.stamp, velocity)
+                result.busy_time += clock.now() - begun
+                result.pushes += 1
+                pushed_on[action.target_id] = pushed_on.get(action.target_id, 0) + 1
+                log("push", box=action.target_id, stuck=box.id, reason=box.reason, status=outcome.status, duration=round(outcome.duration, 3))
+                acted = True
+                break
+        if not acted:
+            cell.picker.rest()
+            cell.picker.wait(params.idle_wait)
     cell.picker.rest()
     return result
 

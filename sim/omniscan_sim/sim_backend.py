@@ -6,6 +6,9 @@
 from __future__ import annotations
 
 import math
+import threading
+import warnings
+from typing import Callable
 
 import mujoco
 import numpy as np
@@ -128,20 +131,158 @@ class SimCamera(Camera):
 
 
 class SimGraspMonitor(GraspMonitor):
-    """박스의 정답 높이로 무엇이 들려 올라갔는지 본다."""
+    """박스의 정답 높이로 무엇이 들려 올라갔는지 본다.
 
-    def __init__(self, world: "SimWorld"):
+    `arm`을 주면 그 팔의 그리퍼 끝 가까이(`reach`) 있는 박스만 센다. 두 팔이 함께 움직일 때 다른 팔이 든 박스를 세지 않으려는 것이다.
+    """
+
+    def __init__(self, world: "SimWorld", arm: str | None = None, reach: float = 0.12):
         self.world = world
         self._heights: dict[int, float] = {}
+        self._site = None if arm is None else world.arms[arm].site
+        self.reach = reach
 
     def mark(self) -> None:
         self._heights = {i: float(self.world.box_pos(i)[2]) for i in self.world.active_boxes()}
 
     def raised(self, min_rise: float) -> tuple[int, ...]:
         world = self.world
+        tip = None if self._site is None else world.data.site_xpos[self._site]
         return tuple(
-            i for i, before in self._heights.items() if i not in world.removed and world.box_pos(i)[2] - before > min_rise
+            i for i, before in self._heights.items()
+            if i not in world.removed and world.box_pos(i)[2] - before > min_rise
+            and (tip is None or float(np.linalg.norm(world.box_pos(i) - tip)) <= self.reach)
         )
+
+
+class LineStopped(Exception):
+    """함께 돌던 다른 팔의 일이 오류로 멈췄다."""
+
+
+class Lockstep:
+    """여러 팔의 일을 한 물리 세계에서 함께 돌린다(시뮬레이션 전용).
+
+    팔마다 스레드를 하나씩 두지만 한 번에 하나만 돈다. 팔의 코드가 `SimWorld.step`을 부르면 그 팔은 거기서 멈추고,
+    모든 팔이 멈췄을 때 가장 짧게 기다리는 팔에 맞춰 물리를 한꺼번에 진행한다. 그래서 각 팔의 동작 코드(집기, 밀기, 들어 보이기)는
+    한 팔일 때와 똑같이 쓰고, 두 팔은 같은 시뮬레이션 시각에 함께 움직인다. 실제 장비에서는 팔마다 제어기가 따로 돌므로 필요 없다.
+    """
+
+    def __init__(self, world: "SimWorld"):
+        self.world = world
+        self._cond = threading.Condition()
+        self._left: dict[int, int] = {}  # 스레드 → 남은 물리 걸음(0이면 돌 차례를 기다린다)
+        self._running: int | None = None
+        self._done: set[int] = set()
+        self.error: BaseException | None = None
+
+    def run(self, jobs: list[Callable[[], object]]) -> list[object]:
+        """일들을 함께 돌리고 결과를 차례대로 돌려준다. 한 일이 오류를 내면 나머지도 멈추고 그 오류를 다시 낸다."""
+        results: list[object] = [None] * len(jobs)
+        threads = []
+
+        def body(index: int, job) -> None:
+            me = threading.get_ident()
+            with self._cond:
+                self._left[me] = 0
+                self._wait_turn(me)
+            try:
+                results[index] = job()
+            except BaseException as error:  # noqa: BLE001  다른 팔도 멈추게 하고 다시 낸다
+                with self._cond:
+                    if self.error is None:
+                        self.error = error
+            finally:
+                release_gl(self.world)
+                with self._cond:
+                    self._done.add(me)
+                    self._left.pop(me, None)
+                    self._running = None
+                    self._schedule()
+
+        for index, job in enumerate(jobs):
+            thread = threading.Thread(target=body, args=(index, job), daemon=True)
+            threads.append(thread)
+        self.world.lockstep = self
+        try:
+            with self._cond:
+                for thread in threads:
+                    thread.start()
+                while not all(thread.ident in self._left or thread.ident in self._done for thread in threads):
+                    self._cond.wait(0.01)
+                self._schedule()
+            for thread in threads:
+                thread.join()
+        finally:
+            self.world.lockstep = None
+        if self.error is not None:
+            raise self.error
+        return results
+
+    def _wait_turn(self, me: int) -> None:
+        while self._running != me:
+            if self.error is not None:
+                raise LineStopped
+            release_gl(self.world)  # 멈추기 전에 그린 문맥을 놓는다(물리를 진행하며 훅이 그렸을 수 있다)
+            self._cond.wait()
+
+    def _schedule(self) -> None:
+        """돌 차례를 정한다. 돌 수 있는 팔이 없으면 물리를 진행한다. 조건 변수를 쥐고 부른다."""
+        while self._running is None:
+            if self.error is not None:
+                self._cond.notify_all()
+                return
+            if not self._left:
+                return
+            ready = sorted(t for t, left in self._left.items() if left == 0)
+            if ready:
+                self._running = ready[0]
+                self._cond.notify_all()
+                return
+            count = min(self._left.values())
+            try:
+                self.world.advance(count)
+            except BaseException as error:  # noqa: BLE001  창을 닫았거나 물리가 깨졌다
+                self.error = error
+                self._cond.notify_all()
+                return
+            for thread in self._left:
+                self._left[thread] -= count
+
+    def step(self, count: int) -> None:
+        me = threading.get_ident()
+        with self._cond:
+            if self.error is not None:
+                raise LineStopped
+            self._left[me] = count
+            self._running = None
+            self._schedule()
+            self._wait_turn(me)
+
+
+def release_gl(world: "SimWorld | None" = None) -> None:
+    """이 스레드에 걸려 있는 OpenGL 문맥을 놓는다(다른 스레드에서 그릴 수 있게). 녹화용 렌더러의 문맥도 함께 놓는다.
+
+    glfw(창이 있는 환경)와 egl(창 없는 리눅스)을 다룬다. osmesa는 스레드마다 따로 걸 수 있어 놓지 않아도 된다.
+    """
+    try:
+        import mujoco.glfw
+
+        glfw = mujoco.glfw.glfw
+        with warnings.catch_warnings():  # 아직 아무것도 그리지 않았으면 glfw가 초기화되지 않았다고 경고한다
+            warnings.simplefilter("ignore")
+            if glfw.get_current_context():
+                glfw.make_context_current(None)
+                return
+    except Exception:  # noqa: BLE001  glfw가 없는 환경
+        pass
+    try:
+        import mujoco.egl
+        from mujoco.egl import egl_ext as EGL  # noqa: N812
+
+        if mujoco.egl.EGL_DISPLAY is not None:
+            EGL.eglMakeCurrent(mujoco.egl.EGL_DISPLAY, EGL.EGL_NO_SURFACE, EGL.EGL_NO_SURFACE, EGL.EGL_NO_CONTEXT)
+    except Exception:  # noqa: BLE001  egl이 없는 환경
+        pass
 
 
 class SimScanStation(ScanStation):
@@ -247,6 +388,7 @@ class SimWorld:
         self._solo_option.geomgroup[:] = 0
         self._solo_option.geomgroup[_SOLO_GROUP] = 1
         self.step_hooks: list = []
+        self.lockstep: Lockstep | None = None
 
     @classmethod
     def from_density(cls, cfg: Config, density: str, seed: int) -> "SimWorld":
@@ -254,6 +396,13 @@ class SimWorld:
 
     # ---- 물리 ----
     def step(self, count: int = 1) -> None:
+        """물리를 `count` 걸음 진행한다. 여러 팔을 함께 돌리는 중(`Lockstep`)이면 다른 팔과 맞춰 진행한다."""
+        if self.lockstep is not None:
+            self.lockstep.step(count)
+            return
+        self.advance(count)
+
+    def advance(self, count: int) -> None:
         for _ in range(count):
             mujoco.mj_step(self.model, self.data)
             if self._belt is not None:
