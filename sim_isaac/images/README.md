@@ -72,6 +72,7 @@
 | [real_size_cell_steps.jpg](real_size_cell_steps.jpg) | 폭 85mm 벨트에서 상자를 처리하는 네 장면: 위 상자 집기, 받침에서 굴리기, 턴테이블 촬영, 검사 카메라에 아랫면 보이기 (시뮬레이션) | Isaac Sim 6.2, `workcell_real_setup.yaml`, 손으로 쌓는 방식의 더미 seed 1 | 이 변경 | 2026-12-24 | 278 KB |
 | [printed_parts_map.png](printed_parts_map.png) | 실물 스캔 셀에서 3D 출력 부품(37종 60개, 발주 번호 표시)과 12 mm 합판 직접 제작(바닥판·두 팔 받침), 보유·구매품의 위치 및 턴테이블 분해도 | `cad/printed_map.py` | 이 변경 | 2026-12-30 갱신 | 680 KB |
 | [p1s_support_map.png](p1s_support_map.png) | P1S로 뽑을 때 서포트가 붙는 곳(빨강). Bambu Studio로 자른 경로를 그린 것이며 실제 출력 사진이 아니다 | Bambu Studio 2.9.2 | 이 변경 | 2026-12-30 갱신 | 1.1 MB |
+| [camera_frame_wood.png](camera_frame_wood.png) | 위 카메라를 벨트 위 600 mm에 다는 나무 틀의 설계 그림 (치수 도면, 실물 사진 아님) | matplotlib 도면 | 이 변경 | 2026-12-30 | 57 KB |
 | [stand_grasp_map.png](stand_grasp_map.png) | 흰 팔 합판 받침을 5 mm 넘게 피하면서 벨트 위 상자를 집을 수 있는 비율. 받침 쪽 가장자리에서만 줄어든다 (시뮬레이션 계산) | 격자 계산 13,608가지, `workcell_real_setup.yaml` | 이 변경 | 2026-12-27 | 134 KB |
 | [home_sensor_seat.png](home_sensor_seat.png) | 15번 ONE022 홈 센서 받침(기판·케이블타이·M4×25·나일론 너트) 등각 조립도와 13번 상판 일체 감지편 날이 광센서 홈을 지나는 X=0 단면도 (설계 모델, 실제 사진 아님 · ONE022 치수는 판매처 사진 환산) | build123d CAD 명목 조립 | 이 변경 | 2026-12-30 | 440 KB |
 | [unified_bolts.png](unified_bolts.png) | 출력 부품 단일 볼트(M4×25 + M4 나일론 너트 25개, M3 제거) 통일 등각·단면도 (설계 모델, 실제 사진 아님) | build123d CAD 명목 조립 | 이 변경 | 2026-12-30 갱신 | 720 KB |
