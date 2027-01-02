@@ -48,7 +48,7 @@ from pxr import Gf, PhysxSchema, Sdf, UsdGeom, UsdLux, UsdPhysics, UsdShade
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from arms import add_arm, ensure_usd
 from config import HERE, OUT, box_size, load_config, product_size
-from incline import belt_center, desk_z, geometry
+from incline import belt_center, desk_z, flip_edge_y, geometry, side_guides, side_rails
 from box_model import Content, box_mass_properties, box_mesh, content_inertia, make_atlas, sample_content
 from so101 import GRIP_DEPTH, So101, collision_boxes, finger_spec, wrist_camera_mount
 
@@ -384,6 +384,10 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
     vel.CreateSurfaceVelocityEnabledAttr(False)  # 배치 확인에서는 벨트를 멈춰 둔다
     vel.CreateSurfaceVelocityLocalSpaceAttr(False)
     vel.CreateSurfaceVelocityAttr(Gf.Vec3f(belt["speed"] / 1000, 0, 0))
+    for i, (center, size) in enumerate(side_rails(belt, z0)):  # 고무면 옆 강재 턱과 옆 가이드 (설정에 있을 때만)
+        s.block(f"/World/BeltRail{i}", center, size, (0.6, 0.61, 0.62))
+    for i, (center, size) in enumerate(side_guides(belt, z0)):
+        s.block(f"/World/BeltGuide{i}", center, size, (0.43, 0.51, 0.59))
     iso = cfg["isolation"]
     for tray in iso["trays"]:
         s.block(f"/World/Isolation/{tray['name']}", (*tray["xy"], z0 / 2), (*iso["size"], z0), (0.8, 0.55, 0.5))
@@ -405,9 +409,9 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
     if cfg.get("flip_plate"):  # 뒤집기 받침: 벨트와 같은 높이의 고정 판
         fp = cfg["flip_plate"]
         s.block("/World/FlipPlate", (*fp["center_xy"], z0 / 2), (*fp["size"], z0), (0.55, 0.57, 0.6))
-        if fp.get("incline"):  # 그 위에 얹은 경사판: 벨트 쪽 가장자리는 벨트와 같은 높이, 먼 쪽으로 갈수록 높다
+        if fp.get("incline"):  # 그 위에 얹은 경사판: flip_edge_y까지는 벨트와 같은 높이로 평평하고, 거기서 먼 쪽으로 갈수록 높다
             beta = math.radians(fp["incline"])
-            edge, far = -cfg["belt"]["width"] / 2, fp["center_xy"][1] - fp["size"][1] / 2
+            edge, far = flip_edge_y(cfg), fp["center_xy"][1] - fp["size"][1] / 2
             run, thick = edge - far, 10.0
             normal = np.array([0.0, math.sin(beta), math.cos(beta)])
             top_mid = np.array([fp["center_xy"][0], (edge + far) / 2, z0 + run / 2 * math.tan(beta)])

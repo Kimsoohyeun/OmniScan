@@ -19,7 +19,7 @@ from box_model import barcode_scale
 from ground_truth_cell import GroundTruthConfirmation
 from cell_logic import Box, _sep_axis_overlap
 from config import box_size, known_products, product_size
-from incline import belt_center, desk_z, geometry, input_area, resting_z
+from incline import belt_center, desk_z, flip_edge_y, geometry, input_area, resting_z, side_guides
 from mock_render import Frame, Solid, fixtures, textures
 from so101 import (FIXED_FINGER_X, PUSHER_X, So101, collision_boxes, finger_spec,
                    finger_tip_z, hand_parts, jaw_angle, jaw_origin, rot_z, rpy_matrix)
@@ -163,6 +163,8 @@ class MockCell(GroundTruthConfirmation):
         self._riders = []
         self._belt_bounds = self._bounds(cfg["belt"])
         self._input_bounds = self._bounds(input_area(cfg))
+        self._guides = [(np.array([[x - l / 2, y - w / 2], [x + l / 2, y - w / 2], [x + l / 2, y + w / 2], [x - l / 2, y + w / 2]]),
+                         math.copysign(abs(y) - w / 2, y), z + h / 2) for (x, y, z), (l, w, h) in side_guides(cfg["belt"], self.z0)]
         self._turn = self.turn_angle = 0.0
         self._done = 0
         self.arms = {name: MockArm(name, self) for name in ("arm1", "arm2")}
@@ -296,23 +298,29 @@ class MockCell(GroundTruthConfirmation):
         table = self.cfg.get("turntable")
         return table and np.linalg.norm(b.center[:2] - table["center_xy"]) <= table["diameter"] / 2
 
-    def _plate_pitch(self, b):
+    def _on_slope(self, b):
+        """상자 가운데가 뒤집기 받침의 경사 위에 있는가 (벨트 쪽 평탄부는 뺀다)."""
         plate = self.cfg.get("flip_plate")
-        if plate and self._center_in(b, plate["center_xy"], plate["size"]):
-            return math.radians(plate.get("incline", 0))
-        return 0.0
+        return bool(plate and self._center_in(b, plate["center_xy"], plate["size"])
+                    and b.center[1] <= flip_edge_y(self.cfg))
+
+    def _plate_pitch(self, b):
+        return math.radians(self.cfg["flip_plate"].get("incline", 0)) if self._on_slope(b) else 0.0
 
     def _surface(self, b):
         x, y = b.center[:2]
         iso = self.cfg.get("isolation", {})
+        rail, drop = self.cfg["belt"].get("side_rail_mm", (0, 0))
+        if rail and self._on_belt(b, rail, feed=True) and abs(y) > self._belt_bounds[2]:
+            return self.z0 - drop  # 가운데가 고무면을 벗어나면 낮은 강재 턱에 걸친다
         if self._on_belt(b, min(self.cfg["belt"].get("side_ledge_mm", 0), 10), feed=True) or self._on_table(b) or any(
                 self._center_in(b, t["xy"], iso["size"]) for t in iso.get("trays", ())):
             return self.z0
         plate = self.cfg.get("flip_plate")
         if plate and self._center_in(b, plate["center_xy"], plate["size"]):
-            beta = self._plate_pitch(b)
+            beta = math.radians(plate.get("incline", 0))
             # 가장 낮은 꼭짓점의 y에서 판 높이를 잰다.
-            edge = -self.cfg["belt"]["width"] / 2
+            edge = flip_edge_y(self.cfg)
             local_low = -np.sign(b.rot[2]) * np.asarray(b.size) / 2
             return self.z0 + max(0.0, edge - y - b.rot[1] @ local_low) * math.tan(beta)
         return desk_z(self.cfg, x)
@@ -330,7 +338,19 @@ class MockCell(GroundTruthConfirmation):
             below = o.top <= b.bottom + 4 or (dropped and o.center[2] <= b.center[2] + 4)
             if below and z < o.top and _sep_axis_overlap(b.footprint(), o.footprint(), -1.5):
                 z = o.top
+        for rect, _, top in self._guides:  # 옆 가이드 위에 놓이면 그 높이에 걸린다
+            if z < top and _sep_axis_overlap(b.footprint(), rect, -0.5):
+                z = top
         return z
+
+    def _guide_push(self, b):
+        """낮게 있는 상자가 옆 가이드를 파고든 y 방향 깊이만큼 되돌릴 거리. 닿지 않으면 0."""
+        for rect, inner, top in self._guides:
+            points = b.footprint()
+            if b.bottom < top - 0.5 and _sep_axis_overlap(points, rect, 0.0):
+                side = math.copysign(1.0, inner)
+                return min(0.0, abs(inner) - (points[:, 1] * side).max()) * side
+        return 0.0
 
     def _lower(self, b, excluded=(), dropped=False):
         dz = self._support(b, excluded, dropped) + 1 - b.bottom
@@ -373,10 +393,8 @@ class MockCell(GroundTruthConfirmation):
     def _bind(self, arm, name, hand, stop, attached=False):
         b = self._boxes[name]
         inv = hand[:3, :3].T
-        plate = self.cfg.get("flip_plate")
-        on_plate = bool(plate and self._center_in(b, plate["center_xy"], plate["size"]))
         arm.held[name] = Held(inv @ (b.center - hand[:3, 3]), inv @ b.rot, stop,
-                              int(np.argmax(np.abs(b.rot[2]))), on_plate, float(b.center[2]), attached)
+                              int(np.argmax(np.abs(b.rot[2]))), self._on_slope(b), float(b.center[2]), attached)
 
     def attach(self, arm, name):
         name = self.track_bodies.get(name, name)
@@ -464,7 +482,8 @@ class MockCell(GroundTruthConfirmation):
                 extent = np.asarray(b.size) / 2 + np.abs(inv @ hand[:3, :3] @ rot) @ half
                 rel, before = inv @ (now - b.center), inv @ (old - b.center)
                 if np.all(np.abs(rel) < extent) and np.any(np.abs(before) >= extent - 0.4):
-                    self._boxes[b.id] = replace(b, center=b.center + [step[0], step[1], 0])
+                    now_at = replace(b, center=b.center + [step[0], step[1], 0])
+                    self._boxes[b.id] = replace(now_at, center=now_at.center + [0, self._guide_push(now_at), 0])
                     moved.add(b.id)
         if moved:
             self._lower_stack()
@@ -486,18 +505,33 @@ class MockCell(GroundTruthConfirmation):
         self.record("belt", direction=0)
 
     def _belt_tick(self):
+        """벨트 한 틱. 손끝이나 가이드에 걸려 선 상자가 있으면, 뒤따라와 닿은 상자와 그 위에 얹힌 상자도 함께 선다."""
         held = self._held_names()
-        for n in self._riders:
+        shift = np.array([self._belt, 0.0, 0.0])
+        way = math.copysign(1.0, self._belt)
+        stopped = []
+        for n in sorted(self._riders, key=lambda n: (round(self._boxes[n].bottom), -way * self._boxes[n].center[0])):
             b = self._boxes[n]
             if n in held or not self._on_belt(b, 3) or b.bottom < self.z0 - 3:
                 continue
-            shift = np.array([self._belt, 0.0, 0.0])
-            if any(self._hits(b, shift, pad) for pad in self._gate):
+            ahead = replace(b, center=b.center + shift)
+            if any(self._hits(b, shift, pad) for pad in self._gate) \
+                    or self._guide_push(ahead) and not self._guide_push(b) \
+                    or any(self._runs_into(b, ahead, o) for o in stopped):
+                stopped.append(b)
                 continue
-            self._boxes[n] = replace(b, center=b.center + shift)
-            if self.falls_off and self._boxes[n].center[0] > self._belt_bounds[1]:
+            self._boxes[n] = ahead
+            if self.falls_off and ahead.center[0] > self._belt_bounds[1]:
                 self.teleport(n, (1000 + 100 * len(self.fallen), 0, self.z0 - 500))
                 self.fallen.append(n)
+
+    @staticmethod
+    def _runs_into(b, ahead, o):
+        """한 틱 움직이면 멈춘 상자 o에 새로 파고들거나, o 위에 얹혀 있는가."""
+        if abs(b.bottom - o.top) < 4:
+            return _sep_axis_overlap(b.footprint(), o.footprint(), -1.5)
+        return b.bottom < o.top and o.bottom < b.top and _sep_axis_overlap(ahead.footprint(), o.footprint(), -0.5) \
+            and not _sep_axis_overlap(b.footprint(), o.footprint(), -0.5)
 
     @staticmethod
     def _hits(b, shift, pad):

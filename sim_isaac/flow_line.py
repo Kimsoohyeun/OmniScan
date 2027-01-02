@@ -91,7 +91,7 @@ import cv2  # noqa: E402
 import numpy as np  # noqa: E402
 import perception as perc  # noqa: E402
 from lift_rgbd import check_lift, side_boxes  # noqa: E402
-from incline import belt_center, input_area, resting_z  # noqa: E402
+from incline import belt_center, flip_edge_y, input_area, resting_z  # noqa: E402
 from stage1_feedback import landed_on_belt, lifted_body  # noqa: E402
 from stage1_plan import BELT_MOVE_MARGIN, DEFAULT_PUSH_LOOKAHEAD, FORK_HEIGHT, Stage1Planning, Tracks, stall_action, x_span, LINE_GAP, LINE_GAP_TIGHT, LINE_GAP_OK, YAW_OK, SLOT_MIN_X, PILE_MAX_TILT  # noqa: E402
 from arm_motion import PARK_GRIPPER_DEG, Unreachable, park_q  # noqa: E402
@@ -189,7 +189,7 @@ ROLL_RETRACT_AWAY = 15.0  # 놓은 뒤 손을 뺄 방향: 그리퍼 축(박스 �
 ROLL_RETRACT_MORE = 12.0  # 잡은 깊이보다 이만큼 뺀다. 굴릴 수 있는 각은 이 자세에 팔이 닿는지로 정해진다. 깊이+5mm에서 멈추면
 # 손가락 끝이 박스가 넘어가는 길에 남아 72도(높이 25)와 69도(높이 40, seed 1 정육면체)로 기댄 박스를 받쳤고, 팔이 대기 자세로
 # 돌아가며 박스를 되돌렸다. 박스를 1도 덜 기울이더라도 끝까지 빼는 편이 낫다
-PLATE_GAP = 35.0  # 받침에 놓은 박스의 가까운 아래 모서리와 벨트 가장자리 사이. 팔에서 멀수록 더 기울일 수 있지만(경사 12도에서
+PLATE_GAP = 35.0  # 받침에 놓은 박스의 가까운 아래 모서리와 경사가 시작하는 자리(incline.flip_edge_y) 사이. 팔에서 멀수록 더 기울일 수 있지만(경사 12도에서
 # 30이면 높이 40 박스 64도, 35면 65도, 40이면 66도) 경사판은 멀수록 높아져 박스를 든 채 위에서 내려올 여유가 준다 (40이면 35mm)
 PLATE_GAP_TALL = 30.0  # 높이가 40mm를 넘는 박스(끝면으로 선 50mm 박스). 35면 놓을 때 위로 들 여유가 35mm로 준다
 PLATE_GAP_LOW = 40.0  # 높이 32mm 이하 박스(눕힌 납작 박스 25, 작은 박스 30). 들고 내려올 여유가 남아 더 멀리 놓고 2도 더 굴린다
@@ -889,15 +889,14 @@ class LineFlow(Stage1Planning, flow.Flow):
         return float(self.cfg["flip_plate"].get("incline", 0.0))
 
     def plate_z(self, y: float) -> float:
-        """받침(벨트 쪽은 벨트) 윗면의 높이. 벨트 가장자리에서부터 먼 쪽으로 오르막이다.
+        """받침(벨트 쪽은 벨트) 윗면의 높이. flip_edge_y(설정에 없으면 벨트 가장자리)에서부터 먼 쪽으로 오르막이다.
         굴리는 축(가까운 아래 모서리)보다 벨트 쪽 바닥이 낮아 고정 손가락이 늦게 닿는다. 경사 앞 35mm를 평평하게 두면
         넘어간 박스는 반듯이 눕지만 손가락이 평평한 받침과 같은 각(63도, 낮은 박스 57도)에서 닿아 얻는 것이 없었다."""
-        edge = -self.cfg["belt"]["width"] / 2
-        return self.z0 + max(0.0, edge - y) * math.tan(math.radians(self.plate_incline))
+        return self.z0 + max(0.0, flip_edge_y(self.cfg) - y) * math.tan(math.radians(self.plate_incline))
 
     def plate_pivot(self, height: float = 40.0) -> np.ndarray:
-        """받침에 놓은 박스의 가까운 아래 모서리 (굴리는 축). 벨트 가장자리에서 PLATE_GAP 떨어진 받침 위."""
-        y = -self.cfg["belt"]["width"] / 2 - (PLATE_GAP_LOW if height <= 32 else PLATE_GAP if height <= 40.5 else PLATE_GAP_TALL)
+        """받침에 놓은 박스의 가까운 아래 모서리 (굴리는 축). 경사가 시작하는 자리에서 PLATE_GAP 떨어진 받침 위."""
+        y = flip_edge_y(self.cfg) - (PLATE_GAP_LOW if height <= 32 else PLATE_GAP if height <= 40.5 else PLATE_GAP_TALL)
         return np.array([self.scan_xy[0], y, self.plate_z(y)])
 
     @staticmethod
@@ -911,7 +910,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         return self.plate_pivot(height) + self.tilt_about_x([0.0, -width / 2, height / 2], self.plate_incline)
 
     def plate_y(self, width: float, height: float = 40.0) -> float:
-        """뒤집기 받침에 놓을 박스 가운데의 y. 가까운 아래 모서리가 벨트 가장자리에서 PLATE_GAP 떨어지게 한다."""
+        """뒤집기 받침에 놓을 박스 가운데의 y. 가까운 아래 모서리가 경사 시작에서 PLATE_GAP 떨어지게 한다."""
         return float(self.plate_center(width, height)[1])
 
     def roll_depth(self, height: float) -> float:
@@ -1268,7 +1267,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         # 뒤집기 받침(12도 경사)에서 넘어가지 못하고 돌아온 박스와 경사에 걸쳐 넘어간 박스는 12~14도 기운다. 받침 근처에서는 20도까지 집는다.
         # Arm 1이 맞추지 못해 더미에서 바로 집어 올 때는 기운 위층 박스(PILE_MAX_TILT)도 받아들인다 (seed 1 pile3)
         def recenter_options(cur: Box) -> list:
-            t_ok = PILE_MAX_TILT if phase == "Arm 1이 맞추지 못해" else (PLATE_MAX_TILT if cur.center[1] < -self.cfg["belt"]["width"] / 2 + 20 else MAX_TILT)
+            t_ok = PILE_MAX_TILT if phase == "Arm 1이 맞추지 못해" else (PLATE_MAX_TILT if cur.center[1] < flip_edge_y(self.cfg) + 20 else MAX_TILT)
             s_lim = self.open_gap(cur.dims[1]) - 6.0 if cur.tilt > MAX_TILT and phase == "Arm 1이 맞추지 못해" else None
             c_tcp = self.grip_offset(cur.dims[1])
             return [g for g in self.reachable("arm2", cur, self.cell.pile(), t_ok)
@@ -1280,7 +1279,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         box_in_grip = self.grasp_box(arm, name, options, record=False, refresh=lambda: recenter_options(self.cell.box(name)))
         if box_in_grip is None:
             b = self.cell.box(name)
-            tilt_ok = PILE_MAX_TILT if phase == "Arm 1이 맞추지 못해" else (PLATE_MAX_TILT if b.center[1] < -self.cfg["belt"]["width"] / 2 + 20 else MAX_TILT)
+            tilt_ok = PILE_MAX_TILT if phase == "Arm 1이 맞추지 못해" else (PLATE_MAX_TILT if b.center[1] < flip_edge_y(self.cfg) + 20 else MAX_TILT)
             options = recenter_options(b)
             every = grasps(b, self.cell.pile(), self.tray, self.depth, GRIP_DEPTH, tilt_ok)
             reach = self.reachable("arm2", b, self.cell.pile(), tilt_ok)

@@ -43,6 +43,21 @@ class TestMockCell(unittest.TestCase):
         model.start()
         self.addCleanup(model.stop)
 
+    def test_belt_stops_the_boxes_behind_a_stopped_one(self):
+        """손끝에 걸려 선 상자를 뒤 상자가 뚫고 지나가면 벨트 분리 뒤의 자리가 실제로 나올 수 없는 자리가 된다."""
+        cfg = easy_config()
+        cfg["pile"] = [dict(type="small", product=2, xy=[x, 0], layer=0, yaw=0, barcode="top") for x in (-60, 10, 110)]
+        cell = MockCell(cfg)
+        cell.belt_run(-1)
+        cell._gate = [(cell.box("pile0").center - [25 + 5, 0, 0], np.eye(3), np.array([4.0, 12, 20]))]  # pile0의 상류 면 옆
+        before = [cell.box(f"pile{i}").center[0] for i in range(3)]
+        cell.wait(1.0)  # 70mm
+        cell.belt_stop()
+        x = [cell.box(f"pile{i}").center[0] for i in range(3)]
+        self.assertAlmostEqual(x[0], before[0], delta=1.5)
+        self.assertAlmostEqual(x[1] - x[0], 50, delta=1.5)  # 앞 상자에 닿아 선다 (small 길이 50)
+        self.assertAlmostEqual(x[2], before[2] - 70, delta=2)  # 닿지 않은 상자는 그대로 간다
+
     def test_top_image_projection_and_blank_fault(self):
         cfg = easy_config()
         cfg["pile"] = [cfg["pile"][0] | dict(yaw=0)]

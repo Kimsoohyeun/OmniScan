@@ -66,5 +66,7 @@
 | [unreadable_torn_box.png](unreadable_torn_box.png) | 바코드가 없는 상자의 찢긴 윗면과, 정상 사진과 달라진 자리. 넓이 0.75%로 기준 0.5%를 넘어 상품 파손으로 보냄 (시뮬레이션) | Isaac Sim 6.2, 무작위 더미 302번에서 상자 하나를 바꾼 확인 실행 | 이 변경 | 2026-12-23 | 152 KB |
 | [plywood_stand_white.png](plywood_stand_white.png) | 12 mm 합판 흰 팔 받침을 벌려 놓은 조립 그림. 조각 치수, 안쪽 각재, 꺾쇠 자리 | `cad/plywood_drawings.py` | 이 변경 | 2026-12-24 | 192 KB |
 | [plywood_stand_black.png](plywood_stand_black.png) | 12 mm 합판 검은 팔 받침을 벌려 놓은 조립 그림. 조각 치수, 안쪽 각재, 꺾쇠 자리 | `cad/plywood_drawings.py` | 이 변경 | 2026-12-24 | 176 KB |
+| [real_size_cell_top.png](real_size_cell_top.png) | 실물 설계 치수로 맞춘 셀을 위에서 본 장면. 폭 85mm 벨트, 옆 가이드, 평평한 부분이 있는 뒤집기 받침, 트레이 세 개 (시뮬레이션, 턴테이블과 트레이 높이는 실물과 다름) | Isaac Sim 6.2, `workcell_real_setup.yaml`, 손으로 쌓는 방식의 더미 seed 1 | 이 변경 | 2026-12-24 | 772 KB |
+| [real_size_cell_steps.jpg](real_size_cell_steps.jpg) | 폭 85mm 벨트에서 상자를 처리하는 네 장면: 위 상자 집기, 받침에서 굴리기, 턴테이블 촬영, 검사 카메라에 아랫면 보이기 (시뮬레이션) | Isaac Sim 6.2, `workcell_real_setup.yaml`, 손으로 쌓는 방식의 더미 seed 1 | 이 변경 | 2026-12-24 | 278 KB |
 | [printed_parts_map.png](printed_parts_map.png) | 실물 스캔 셀에서 3D 출력 부품(39종 65개, 발주 번호 표시)과 12 mm 합판 직접 제작(바닥판·두 팔 받침), 보유·구매품의 위치 및 턴테이블 분해도 | `cad/printed_map.py` | 이 변경 | 2026-12-26 | 670 KB |
 | [real_run_person_prompt.png](real_run_person_prompt.png) | 사람이 치울 상자를 빨간 테두리와 화살표로 알려 주는 화면 (실제 사진이 아니라 가짜 장치와 모의 셀로 만든 화면) | `real/person.py` | 이 변경 | 2026-12-24 | 26 KB |
