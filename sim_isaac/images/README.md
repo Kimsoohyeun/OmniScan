@@ -67,3 +67,4 @@
 | [plywood_stand_white.png](plywood_stand_white.png) | 12 mm 합판 흰 팔 받침을 벌려 놓은 조립 그림. 조각 치수, 안쪽 각재, 꺾쇠 자리 | `cad/plywood_drawings.py` | 이 변경 | 2026-12-24 | 192 KB |
 | [plywood_stand_black.png](plywood_stand_black.png) | 12 mm 합판 검은 팔 받침을 벌려 놓은 조립 그림. 조각 치수, 안쪽 각재, 꺾쇠 자리 | `cad/plywood_drawings.py` | 이 변경 | 2026-12-24 | 176 KB |
 | [printed_parts_map.png](printed_parts_map.png) | 실물 스캔 셀에서 3D 출력 부품(39종 65개, 발주 번호 표시)과 12 mm 합판 직접 제작(바닥판·두 팔 받침), 보유·구매품의 위치 및 턴테이블 분해도 | `cad/printed_map.py` | 이 변경 | 2026-12-26 | 670 KB |
+| [real_run_person_prompt.png](real_run_person_prompt.png) | 사람이 치울 상자를 빨간 테두리와 화살표로 알려 주는 화면 (실제 사진이 아니라 가짜 장치와 모의 셀로 만든 화면) | `real/person.py` | 이 변경 | 2026-12-24 | 26 KB |
