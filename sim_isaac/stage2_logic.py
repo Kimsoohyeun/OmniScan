@@ -594,6 +594,8 @@ def run_find_barcode(
             ops.inspect_far(name, code)
             return code, feature, shown, code_on_top
         if ops.is_tracked(name) and not known:
+            if not getattr(ops, "observes_face_ids", True):
+                ops.inspect_far(name, ops.tracked_code(name))
             ops.log_stage2(name, f"{name}: 턴테이블 판정에서 확정한 바코드 {ops.tracked_code(name)}가 있어 다른 면은 찾지 않는다")
             return None, feature, shown, code_on_top
         if known and known_face == up:

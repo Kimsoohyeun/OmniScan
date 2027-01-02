@@ -117,7 +117,7 @@ class FallingBoxTests(unittest.TestCase):
         from mock_cell import Fault
 
         raw, line = self.run_exit("whole", [Fault("벨트가 덜 감", "*", occurrence=1)])
-        self.assertEqual((raw.fallen, line.outcomes[0]["result"], len(self.said)), ([], "실패", 1))
+        self.assertEqual((raw.fallen, line.outcomes[0]["result"], len(self.said)), ([], "판정 취소", 0))
 
 
 if __name__ == "__main__":

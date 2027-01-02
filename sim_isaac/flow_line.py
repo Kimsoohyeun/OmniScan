@@ -260,6 +260,7 @@ class TableJob:
         self.inspect_s = line._inspect_capture_s
         self.views: list[dict] = []
         self.done, self.waited, self.movie = False, 0, None
+        self.identity_changed = False
         self.start = self.end = line.cell.ticks
         self.picks0, self.scanned0 = line.stats["picks"], line.stats["scanned"]
         b = line.cell.box(name)
@@ -335,6 +336,10 @@ def make_gifs() -> list[str]:
     return made
 
 
+class InspectionInvalidated(RuntimeError):
+    """판정에 쓰던 상자 이름을 다시 확인해야 한다."""
+
+
 class LineFlow(Stage1Planning, flow.Flow):
     plan_log = staticmethod(log)
 
@@ -372,7 +377,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             self.show_grid = (np.arange(ax - 100, ax + 101, 15.0), np.arange(ay - 210, ay - 9, 20.0),
                               np.arange(self.z0 + 50, self.z0 + 270, 15.0))
         self.done: set[str] = set()  # 판정이 끝나 벨트 끝으로 나갈 박스
-        self.buffered: list[tuple[str, str]] = []  # 다시 올리려고 신상품 트레이에 잠시 둔 박스 (이름, 까닭)
+        self.buffered: list[tuple[str, str | None]] = []  # 다시 올리려고 신상품 트레이에 잠시 둔 박스 (이름, 까닭)
+        self._active_inspections: dict[str, bool] = {}  # 진행 중 지역 판정을 취소해야 하는지
         self._pending_exits: dict[str, int] = {}  # 상자별 결과 목록의 배출 대기 위치
         self.finished: set[str] = set()  # 벨트를 떠났거나 격리된 박스
         self.leaving: list[str] = []  # 이번 이동에 벨트 끝을 지났지만 나간 것을 아직 확인하지 않은 박스
@@ -867,6 +873,8 @@ class LineFlow(Stage1Planning, flow.Flow):
         code = decode([flat])
         if self.seen_flats is not None and self.seen_flats[0] == name:
             self.seen_flats[1].append((face, view_kind(which), flat[FLAT_MARGIN:-FLAT_MARGIN, FLAT_MARGIN:-FLAT_MARGIN].copy(), code is not None))
+            if hasattr(self, "_pose_seen_faces"):
+                self._pose_seen_faces.add(face)
         self.stats["wrist_shots"] += 1
         k = self.stats["wrist_shots"]
         save(f"wrist/{k:02d}_{name}_{which}_{face}.jpg", cv2.resize(rgb, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA))
@@ -998,6 +1006,11 @@ class LineFlow(Stage1Planning, flow.Flow):
             if all(arm.kin.solve_down(point + [0, 0, up], fy, tcp) is not None for up in (0, 40)) and \
                     self.release_tcp(arm, point, fy, b.dims[1]) is not None:
                 options.append(g)
+        named_faces = getattr(self.cell, "observes_face_ids", True)
+        if not options and not named_faces:
+            self._last_scan_placement = b
+            log("뒤집기", f"{name}을 받침에 놓을 경로가 없어 스캔 지점에서 판독을 이어 갑니다.", box=name)
+            return False
         box_in_grip = self.grasp_box(arm, name, options, record=False)
         if box_in_grip is None:
             raise RuntimeError(f"Arm 2가 {name}을 받침에 놓을 수 있게 집지 못했다 (뒤집기 받침으로 옮기기)")
@@ -1005,7 +1018,8 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.place(arm, name, box_in_grip, (self.scan_xy[0], plate_y), yaw, surface, turns=(0.0,), zone="plate")
         self.cell.wait(0.3)
         placed = self.confirmed_pose(Ask.PLACED, name, arm=arm)
-        if placed is not None and (face_toward(placed, (0, -1, 0)) != target
+        # 위에서 잰 윤곽은 반대쪽 면을 구별하지 못한다. 위치·방향의 윤곽은 PLACED가 확인한다.
+        if placed is not None and ((named_faces and face_toward(placed, (0, -1, 0)) != target)
                                    or abs(math.degrees(placed.tilt) - self.plate_incline) > 6):
             raise RuntimeError(f"{name}을 뒤집기 받침에 {target}면이 먼 쪽을 보게 놓지 못했다")
         b = placed if placed is not None else self.cell.box(name)
@@ -1016,13 +1030,15 @@ class LineFlow(Stage1Planning, flow.Flow):
             self.roll(name, limit)
         verdict = self.confirm(Ask.ROLLED, name, arm=arm)
         b = verdict.pose
-        if verdict.check is Check.UNKNOWN:
+        if verdict.check is Check.UNKNOWN or (verdict.check is Check.YES and not named_faces):
             if b is None:
                 raise Unconfirmed(Ask.ROLLED, name, verdict)
             self.stats["roll_unsure"] += 1
-            log("뒤집기", f"{name}을 받침에서 {limit:.0f}도까지 굴리고 놓음: 넘어갔는지 확인 못 함 ({verdict.reason}). "
+            log("뒤집기", f"{name}을 받침에서 {limit:.0f}도까지 굴리고 놓음: 목표 면을 확인 못 함 ({verdict.reason}). "
                         "스캔 지점에 돌려놓고 바코드로 가린다", box=name, target=target, check=verdict.check.value, center=b.center)
             self.recenter(name)
+            if hasattr(self, "_pose_seen_faces"):
+                self._pose_seen_faces.clear()
             return None
         # 넘어간 박스는 받침 경사에 걸쳐 기울곤 한다 (seed 1: 목표 면이 위인데 18도 기울어 실패로 셌다). 반듯이 눕히는 것은
         # 아래 recenter가 하고, 눕히지 못하면 예외가 난다. 그래서 성공은 위를 보는 면으로만 가린다
@@ -1036,6 +1052,8 @@ class LineFlow(Stage1Planning, flow.Flow):
                         f"{'' if ok else ' (목표 ' + target + ', 실패)'}, 기운 각 {math.degrees(b.tilt):.0f}도, 놓인 자리 y {b.center[1]:.0f}",
                 box=name, target=target, ok=ok, center=b.center)
         self.recenter(name)
+        if hasattr(self, "_pose_seen_faces"):
+            self._pose_seen_faces.clear()
         if verdict.check is Check.NO and b is None:
             raise Unconfirmed(Ask.ROLLED, name, verdict)
         return ok
@@ -1194,6 +1212,9 @@ class LineFlow(Stage1Planning, flow.Flow):
         """스캔 지점의 박스를 제자리에서 180도 돌린다. 스캔 지점에서는 손가락 방향이 Arm 2 쪽(75~105도)인 자세에 닿지 않아,
         벨트를 따라 누운 박스(손가락 -90도로 집음)를 한 번에 180도 돌리지 못한다. 90도씩 두 번 놓는다.
         두 번째 90도까지 될 방향을 먼저 고르고(상류 이웃 쪽에 얇은 고정 손가락이 오는 -90도부터), 어느 쪽도 안 되면 돌리지 않는다."""
+        if not getattr(self.cell, "observes_face_ids", True):
+            log("Stage 2", f"{name}: 위 카메라에서 180도 회전을 구별할 수 없어 다른 판독 경로를 씁니다.", box=name)
+            return False
         arm = self.cell.arms["arm2"]
         yaw0 = self.cell.box(name).yaw
         signs = [sign for sign in (-1, 1) if self.turn_feasible(name, sign)]
@@ -1233,13 +1254,20 @@ class LineFlow(Stage1Planning, flow.Flow):
                 or not any(k[0] == self.db[code] and k[1] == "side" and k[3] is False for k in self.ref_flats):
             return
         face = face_toward(self.cell.box(name), LOOK["far"])
-        if any(f == face for f, _, _, _ in self.seen_flats[1]):
+        if getattr(self.cell, "observes_face_ids", True):
+            if any(f == face for f, _, _, _ in self.seen_flats[1]):
+                return
+        elif hasattr(self, "_pose_seen_faces") and face in self._pose_seen_faces:
             return
         self.wrist_read(name, "far")
 
     def turn_quarter(self, name: str) -> bool:
         """스캔 지점의 정육면체에 가까운 박스를 제자리에서 90도 돌린다. 어느 쪽으로도 집어 놓지 못하면 (박스를 건드리지 않았을 때) False."""
-        yaw0 = self.cell.box(name).yaw
+        b = self.cell.box(name)
+        if not getattr(self.cell, "observes_face_ids", True) and abs(b.dims[0] - b.dims[1]) < 3:
+            log("Stage 2", f"{name}: 길이와 폭이 같은 상자의 90도 회전을 구별할 수 없어 다른 판독 경로를 씁니다.", box=name)
+            return False
+        yaw0 = b.yaw
         for sign in (1, -1):
             try:
                 self.recenter(name, "90도 돌려", yaw=yaw0 + sign * math.pi / 2)
@@ -1564,10 +1592,16 @@ class LineFlow(Stage1Planning, flow.Flow):
         대표 면은 기준 대비 비율(score / 기준)이 가장 큰 면으로 고른다."""
         faces_checked: list[str] = []
         scored: list[tuple[str, float, np.ndarray, bool]] = []
-        barcode_faces = {f for f, _, _, hb in flats if hb}
-        for face, view, flat, _ in flats:
+        named_faces = getattr(self.cell, "observes_face_ids", True)
+        barcode_faces = {f for f, _, _, hb in flats if hb} if named_faces else set()
+        for face, view, flat, hb in flats:
             # 끝까지 못 읽었으면 바코드가 있는 등록 사진에서 라벨 자리를 찾아 제외한다.
-            want_bar = True if unreadable else ((face in barcode_faces) if barcode_faces else None)
+            if unreadable:
+                want_bar = True
+            elif named_faces:
+                want_bar = (face in barcode_faces) if barcode_faces else None
+            else:
+                want_bar = True if hb else None
             refs = self._refs_for(product_id, view, flat.shape[:2], want_bar)
             if not refs:
                 continue
@@ -1590,8 +1624,15 @@ class LineFlow(Stage1Planning, flow.Flow):
                             phase: str = "검사 카메라 후") -> None:
         """검사 카메라 촬영 뒤 들고 있는 박스를 스캔 지점 가운데에 내려놓는다."""
         arm = self.cell.arms["arm2"]
+        target_xy = tuple(self.scan_xy)
+        if not getattr(self.cell, "observes_face_ids", True):
+            # 제자리에 도로 놓으면 상부 카메라로 안 집은 실패와 구분할 수 없으므로 벨트 폭 안에서 살짝 비켜 놓는다.
+            half_w = float(((getattr(self, "cfg", None) or {}).get("belt") or {}).get("width", 150.0)) / 2
+            shift = min(16.0, max(0.0, half_w - 24.0))
+            if shift >= 14.0:
+                target_xy = (float(self.scan_xy[0]), float(self.scan_xy[1]) + shift)
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
-        self.place(arm, name, box_in_grip, tuple(self.scan_xy), yaw0, self.z0, turns=turns)
+        self.place(arm, name, box_in_grip, target_xy, yaw0, self.z0, turns=turns)
         placed = self.confirmed_pose(Ask.PLACED, name, arm=arm)
         try:
             self.check_placed(name, f"{phase} 스캔 지점에 놓기", placed)
@@ -1698,7 +1739,11 @@ class LineFlow(Stage1Planning, flow.Flow):
         if "inspect" not in self.cfg["cameras"]:
             return (None, None, [], False, None) if keep_held else (None, None, [], False)
         b = self.cell.box(name)
-        seen = {f for f, _, _, _ in self.seen_flats[1]} if self.seen_flats and self.seen_flats[0] == name else set()
+        named_faces = getattr(self.cell, "observes_face_ids", True)
+        if named_faces or not hasattr(self, "_pose_seen_faces"):
+            seen = {f for f, _, _, _ in self.seen_flats[1]} if self.seen_flats and self.seen_flats[0] == name else set()
+        else:
+            seen = set(self._pose_seen_faces)
         seen |= self._inspect_attempted
         bot = face_toward(b, (0, 0, -1))
         ends = [f for f in FACES if f not in rollable_faces(b)]
@@ -1710,12 +1755,21 @@ class LineFlow(Stage1Planning, flow.Flow):
             unseen = [f for f in (bot, *ends) if f not in seen]
         if not unseen:
             return (None, None, [], False, None) if keep_held else (None, None, [], False)
-        if not self._inspect_view_clear():
+        view_clear = self._inspect_view_clear()
+        self._require_inspection_identity(name)
+        if not view_clear:
             if getattr(self, "_inspect_view_unusable", False):
                 skipped = [{"face": "inspect", "result": "보지 못함", "reason": "unusable_photo"}]
             else:
                 skipped = [{"face": "inspect", "result": "가려짐", "reason": "inspect_blocked"}]
             return (None, None, skipped, False, None) if keep_held else (None, None, skipped, False)
+        if keep_held and (prep := getattr(self.cell, "prepare_place_view", None)) is not None:
+            if self.table_job is None and (tt := self.cfg.get("turntable")):
+                prep(tt["center_xy"], b.dims[:2], self.table_z)
+            if self.reinducted.get(name):
+                for tray in self.cfg.get("isolation", {}).get("trays", ()):
+                    if tray["name"] not in self.tray_box:
+                        prep(tray["xy"], b.dims[:2], self.tray_z)
         t0 = self.cell.ticks
         mono_wrist = self.wrist_color_mode == "mono"
         registered_name, registered_faces = self.registered_inspect.get(self.db.get(known_code), (None, ()))
@@ -1727,12 +1781,25 @@ class LineFlow(Stage1Planning, flow.Flow):
         options = [g for g in self.reachable("arm2", b, self.cell.pile())
                    if any(arm.kin.solve_down([*self.scan_xy, self.z0 + self.held_dims(name)[1] + 1], g.finger_yaw + t, tcp) is not None
                           for t in turns)]
+        if is_cube and not named_faces:
+            up_f = face_toward(b, (0, 0, 1))
+            side_seen = [b.rot @ face_frame(f, b.size)[1] for f in seen if f not in (up_f, bot)]
+            if side_seen:
+                # 이미 본 옆면을 손가락이 쥐는 잡기를 우선 골라 검사 카메라에 안 본 면 3개가 모두 드러나게 한다.
+                def _clamps_seen(g):
+                    axis = np.array([math.cos(g.finger_yaw), math.sin(g.finger_yaw)])
+                    return 0 if any(abs(float(axis @ n[:2])) > 0.7 for n in side_seen) else 1
+
+                options.sort(key=_clamps_seen)
         box_in_grip = self.grasp_box(arm, name, options, record=False)
         if box_in_grip is None:
             if mono_wrist:
                 self._inspect_capture_s = (self._inspect_capture_s or 0.0) + (self.cell.ticks - t0) / 60
             log("검사 카메라", f"Arm 2가 {name}을 검사 카메라에 보이려고 집지 못했다. 건너뛴다", box=name)
             return (None, None, [], False, None) if keep_held else (None, None, [], False)
+        if getattr(self, "_active_inspections", {}).get(name, False):
+            self._place_held_at_scan(name, box_in_grip, yaw0, turns)
+            self._require_inspection_identity(name)
         if is_cube:
             revealed = [
                 f for f in (bot, *(x for x in FACES if x != bot))
@@ -1793,8 +1860,10 @@ class LineFlow(Stage1Planning, flow.Flow):
             face_i = item.get("face")
             if face_i in FACES and item.get("result") != "떨어뜨림":
                 self._inspect_attempted.add(str(face_i))
-        if not keep_held:
+        self._clear_box_history()
+        if not keep_held or getattr(self, "_active_inspections", {}).get(name, False):
             self._place_held_at_scan(name, box_in_grip, yaw0, turns)
+        self._require_inspection_identity(name)
         dt = (self.cell.ticks - t0) / 60
         if mono_wrist:
             self._inspect_capture_s = (self._inspect_capture_s or 0.0) + dt
@@ -1970,6 +2039,12 @@ class LineFlow(Stage1Planning, flow.Flow):
             else:
                 self.outcomes[pending].update(result="사람이 치움", note=note)
 
+    def free_arms(self, why: str, names=("arm1", "arm2"), angle: float | None = None) -> list[str]:
+        taken = super().free_arms(why, names, angle)
+        if taken:
+            self._clear_box_history()
+        return taken
+
     def rescue_held(self, arm_name: str, error: Exception, note: str) -> bool:
         """쥔 채 더 움직일 수 없을 때 상자를 사람에게 건네고 팔을 비킨다. 받을 사람이 없으면(시뮬레이션) 아무것도 하지 않고 False."""
         name = self.give_to_person(arm_name, person_why(error))
@@ -1978,7 +2053,17 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.free_arms(person_why(error), (arm_name,))
         self.record_taken([name], f"{note} ({error})")
         self.cell.look()
+        self._clear_box_history()
         return True
+
+    def call_person(self, name: str, why: str) -> None:
+        super().call_person(name, why)
+        self._clear_box_history()
+
+    def _require_inspection_identity(self, name: str) -> None:
+        self._clear_box_history()
+        if getattr(self, "_active_inspections", {}).get(name, False):
+            raise InspectionInvalidated(f"{name}: 상자 이름이 확실하지 않아 처음부터 검사해야 합니다.")
 
     def confirm_exit(self, name: str) -> None:
         """벨트가 멈춘 뒤 나간 것을 확인해야 정상 완료로 적는다."""
@@ -1986,6 +2071,53 @@ class LineFlow(Stage1Planning, flow.Flow):
         pending = self._pending_exits.pop(name, None)
         if pending is not None:
             self.outcomes[pending]["result"] = "normal"
+
+    def confirm(self, ask: Ask, name: str, *, arm: ArmPort | None = None) -> Verdict:
+        verdict = super().confirm(ask, name, arm=arm)
+        if name in self._clear_box_history() and ask in (Ask.EXITED, Ask.PLACED, Ask.ROLLED) and verdict.check is Check.YES:
+            return Verdict(Check.UNKNOWN, "동작 뒤 상자의 이름이 확실하지 않습니다.")
+        return verdict
+
+    def _clear_box_history(self) -> set[str]:
+        """관측에서 이름이 달라졌을 수 있는 상자는 같은 이름으로 처음부터 검사한다."""
+        take = getattr(self.cell, "take_identity_changes", None)
+        changed = take() if take is not None else set()
+        delivered = (set(getattr(self, "tray_box", {}).values()) | getattr(self, "spot_boxes", {}).keys()
+                     if changed else set())
+        for name in changed:
+            active = getattr(self, "_active_inspections", {})
+            if name in active:
+                active[name] = True
+            self.done.discard(name)
+            if name not in delivered or name in self._pending_exits:
+                self.finished.discard(name)
+            for history in (self.tracked, self.pick_fails, self._exit_slack, self.reinducted,
+                            self.first_pass_reads, self.final_barcode_reads, self.box_pick_fails):
+                history.pop(name, None)
+            getattr(self, "_stage1_picks", {}).pop(name, None)
+            if self.seen_flats is not None and self.seen_flats[0] == name:
+                self.seen_flats = None
+                if hasattr(self, "_pose_seen_faces"):
+                    self._pose_seen_faces.clear()
+                getattr(self, "_inspect_attempted", set()).clear()
+            if self.table_job is not None and self.table_job.name == name:
+                self.table_job.identity_changed = True
+            pending = self._pending_exits.pop(name, None)
+            if pending is not None:
+                self.outcomes[pending].update(result="판정 취소", note="같은 상자인지 확인할 수 없어 검사 기록을 해제함")
+            for pid, (origin, _) in list(self.registered_inspect.items()):
+                if origin == name:
+                    del self.registered_inspect[pid]
+            if name in getattr(self, "input_boxes", ()):
+                try:
+                    self.cell.box(name)
+                except KeyError:
+                    self.input_boxes.remove(name)
+                    if hasattr(self, "stats") and "input_boxes" in self.stats:
+                        self.stats["input_boxes"] = len(self.input_boxes)
+        if changed and getattr(self, "buffered", None):
+            self.buffered[:] = [(name, None if name in changed else why) for name, why in self.buffered]
+        return changed
 
     @property
     def exit_whole(self) -> bool:
@@ -2046,6 +2178,8 @@ class LineFlow(Stage1Planning, flow.Flow):
 
     # -- Stage 3: 턴테이블 고정 카메라. Arm 2가 놓고 돌아가면 팔이 다른 일을 하는 동안 턴테이블이 돌며 찍는다 --
     def to_turntable(self, name: str) -> None:
+        if (prep := getattr(self.cell, "prepare_place_view", None)) is not None:
+            prep(self.cfg["turntable"]["center_xy"], self.cell.box(name).dims[:2], self.table_z)
         arm = self.cell.arms["arm2"]
         with self.aside("arm1"):
             b = self.cell.box(name)
@@ -2189,10 +2323,24 @@ class LineFlow(Stage1Planning, flow.Flow):
 
     def finish_table(self) -> None:
         """촬영이 끝난 박스를 마무리한다: 자동 라벨 저장, 신상품 등록, 벨트에 다시 올리거나 트레이로 옮기기."""
+        self._clear_box_history()
         job, self.table_job = self.table_job, None
         self.cell.jobs.remove(job)
         if job.movie is not None:
             self.cell.movies.remove(job.movie)
+        name = job.name
+        if not hasattr(self, "_active_inspections"):
+            self._active_inspections = {}
+        self._active_inspections[name] = getattr(job, "identity_changed", False)
+        try:
+            self._require_inspection_identity(name)
+            self._finish_table_inspection(job)
+        except InspectionInvalidated as error:
+            self.fail(name, error)
+        finally:
+            self._active_inspections.pop(name)
+
+    def _finish_table_inspection(self, job: TableJob) -> None:
         name, verdict, views = job.name, job.verdict, job.views
         inspect_blocked = verdict.get("reason") == "inspect_blocked"
         unusable_photo = verdict.get("reason") == "unusable_photo"
@@ -2311,6 +2459,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         if slot is None and not self.buffered:
             tray = next(t for t in self.cfg["isolation"]["trays"] if t["name"] == flow.TRAYS["new_product"])
             self._empty_tray(tray["name"])
+            self._require_inspection_identity(name)
             with self.aside("arm2"):
                 self.move_box("arm1", name, tray["xy"], zone="storage")
             self.confirmed_pose(Ask.PLACED, name, arm=self.cell.arms["arm1"])
@@ -2337,7 +2486,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.buffered.pop(0)
         try:
             self.move_box("arm1", name, (slot, 0.0))
-            self.count_reinduct(name, why + ", 신상품 트레이에서", slot)
+            self.count_reinduct(name, why + ", 신상품 트레이에서" if why is not None else None, slot)
         except (Unreachable, RuntimeError) as error:
             self.fail(name, error)
             return True
@@ -2353,7 +2502,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
         self.place(arm, name, box_in_grip, tuple(xy), 0.0, self.tray_z if zone == "storage" else self.z0, zone=zone)
 
-    def count_reinduct(self, name: str, why: str, slot: float) -> None:
+    def count_reinduct(self, name: str, why: str | None, slot: float) -> None:
         verdict = self.confirm(Ask.PLACED, name, arm=self.cell.arms["arm1"])
         if verdict.check is Check.UNKNOWN:
             raise Unconfirmed(Ask.PLACED, name, verdict)
@@ -2370,7 +2519,9 @@ class LineFlow(Stage1Planning, flow.Flow):
             if not on_belt or off > 30.0 or b.tilt > MAX_TILT:
                 self.dropped(name, f"다시 올리기 ({why}, 목표 x {slot:.0f}에서 {off:.0f}mm, 자리 ({b.center[0]:.0f}, {b.center[1]:.0f}), {math.degrees(b.tilt):.0f}도 기움)")
                 return
-        self.reinducted[name] = self.reinducted.get(name, 0) + 1
+        if why is not None:
+            self.reinducted[name] = self.reinducted.get(name, 0) + 1
+        why = why or "이름 변경 뒤 처음부터 검사"
         self.stats["reinducted"] += 1
         log("재투입", f"Arm 1이 {name}({why})을 벨트 x {slot:.0f}에 다시 올림: 목표에서 {off:.1f}mm. "
                     f"줄을 따라 스캔 지점으로 다시 간다", box=name, slot=slot)
@@ -2390,6 +2541,9 @@ class LineFlow(Stage1Planning, flow.Flow):
     def isolate(self, name: str, kind: str) -> None:
         tray = next(t for t in self.cfg["isolation"]["trays"] if t["name"] == flow.TRAYS[kind])
         self._empty_tray(tray["name"])
+        self._require_inspection_identity(name)
+        if (prep := getattr(self.cell, "prepare_place_view", None)) is not None:
+            prep(tray["xy"], self.cell.box(name).dims[:2], self.tray_z)
         arm_name = TRAY_ARM[tray["name"]]
         arm = self.cell.arms[arm_name]
         with self.aside("arm2" if arm_name == "arm1" else "arm1"):
@@ -2428,6 +2582,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             self.outcome(name, verdict["result"], f"{reason}다시 올린 뒤에도 예외. {flow.TRAYS.get(verdict['result'], 'barcode_damage')} 트레이로 격리")
             return
         self.wait_table()  # 앞 박스가 턴테이블을 쓰고 있으면 끝나기를 기다린다
+        self._require_inspection_identity(name)
         if not self.backgrounds:
             self.empty_turntable()
         self.to_turntable(name)
@@ -2438,6 +2593,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                  distance_mm: float | None = None, confirm_exits: bool = True) -> float:
         """stop() 또는 거리 한도까지 돌린다. 음수 거리는 역방향이다.
         confirm_exits=False: 팔이 벨트를 가리고 있다. 팔을 비킨 뒤 부른 쪽이 confirm_leaving을 부른다."""
+        self._clear_box_history()
         self._perc_depth = None
         self._perc_masks = {}
         x0 = self.cell.box(ref).center[0] if ref else 0.0
@@ -2471,7 +2627,11 @@ class LineFlow(Stage1Planning, flow.Flow):
             for o in self.done - self.finished - set(self.leaving):
                 self._exit_slack[o] = self._exit_slack.get(o, 0.0) + self._belt_error(ticks * speed / 60)
         if confirm_exits:
-            self.confirm_leaving()
+            if self.leaving:
+                self.confirm_leaving()
+            elif ref is None:
+                self.cell.look()
+                self._clear_box_history()
         # 멈춘 뒤 관측 자세로 이동량을 잰다. 배출됐거나 자세가 없으면 벨트의 명령 이동량을 기록한다.
         pose = self.confirmed_pose(Ask.ARRIVED, ref) if ref and ref not in self.finished and ref not in self.done else None
         moved = pose.center[0] - x0 if pose is not None else direction * ticks * speed / 60
@@ -2483,10 +2643,13 @@ class LineFlow(Stage1Planning, flow.Flow):
         """벨트 끝을 지난 상자가 정말 나갔는지 확인해 정상 완료로 적는다. 확인하지 못하면 사람을 부른다."""
         while self.leaving:
             o = self.leaving.pop(0)
+            if o not in self.done:
+                continue
             try:
                 self.confirm_exit(o)
             except Unconfirmed as error:
-                self.fail(o, error)
+                if o in self.done:
+                    self.fail(o, error)
             else:
                 self.finished.add(o)
                 log("벨트", f"{o}이 벨트 끝으로 나감 (다음 공정으로 넘어간 것으로 처리)", box=o)
@@ -2508,6 +2671,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             self.stats["input_boxes"] = len(known)
 
     def belt_boxes(self) -> list[Box]:
+        self._clear_box_history()
         boxes = [b for b in self.cell.pile() if b.id not in self.finished]
         self._remember_boxes(boxes)
         return boxes
@@ -2594,8 +2758,14 @@ class LineFlow(Stage1Planning, flow.Flow):
     def check_lost(self) -> None:
         """벨트 밖으로 떨어진 박스를 찾아 떨어뜨림으로 남긴다."""
         support = input_area(self.cfg)
+        named_faces = getattr(self.cell, "observes_face_ids", True)
         for b in self.belt_boxes():
             if not landed_on_belt(b, support, self.z0) and not self.off_the_end(b.id, b):
+                if (not named_faces
+                        and abs(b.center[0] - support["center_x"]) <= support["length"] / 2
+                        and abs(b.center[1]) <= support["width"] / 2
+                        and b.top > self.z0 + 10.0):
+                    continue
                 self.confirm_lost(b.id, lambda pose: not landed_on_belt(pose, support, self.z0))
         # 벨트에서 멀리 떨어진 박스는 pile()에 들지 않아 위에서 보지 못한다 (seed 19: 미처리로만 남았다). 판정 전 박스가
         # 벨트, 뒤집기 받침, 턴테이블, 트레이, 팔에 없으면 떨어뜨림으로 남긴다
@@ -2610,7 +2780,10 @@ class LineFlow(Stage1Planning, flow.Flow):
         for name in list(self.input_boxes):
             if name in on_belt or name in self.finished or name in self.done or name in self.attached:
                 continue
-            c = self.cell.box(name).center
+            try:
+                c = self.cell.box(name).center
+            except KeyError:
+                continue
             def outside(pose):
                 return not any(np.all(np.abs(pose.center[:2] - at) < half) for at, half in spots)
             if not any(np.all(np.abs(c[:2] - at) < half) for at, half in spots):
@@ -3161,8 +3334,11 @@ class LineFlow(Stage1Planning, flow.Flow):
         외관 특징(gallery)과 파손 검사(ref_flats)에 필요한 손목 윗면 사진은 계속 찍는다.
         """
         class _FindBarcodeOps:
+            observes_face_ids = getattr(self.cell, "observes_face_ids", True)
+
             def reset_seen_flats(inner, n: str) -> None:
                 self.seen_flats = (n, [])
+                self._pose_seen_faces = set()
                 self._unusable_faces = (n, set())
                 self._inspect_attempted = set()
 
@@ -3407,6 +3583,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         """정상 자리의 상자를 사람이 한 번에 모두 비운다. 공정 뒤의 일이라 사람 개입 집계에 넣지 않는다."""
         names = sorted(self.boxes_in_spot())
         self.cell.ask_person(names[0], SPOT_FULL_WHY, also=tuple(names[1:]))
+        self._clear_box_history()
         self.spot_boxes.clear()
         self.cell.wait(0.3)
         self.stats["spot_emptied"] += 1
@@ -3430,6 +3607,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         options = self._spot_grasps(name)
         if not options and self.boxes_in_spot(but=name):
             self.empty_spot()
+            self._require_inspection_identity(name)
             options = self._spot_grasps(name)
         if not options:
             raise RuntimeError(f"정상 자리에 {name}을 놓을 곳이 없다")
@@ -3464,6 +3642,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         off = float(np.linalg.norm(now.center[:2] - np.array(spot.xy)))
         if off > 20 or now.tilt > MAX_TILT:
             raise RuntimeError(f"정상 자리에 놓기: {name}이 목표에서 {off:.0f}mm, {math.degrees(now.tilt):.0f}도 기운 채 놓임")
+        self._require_inspection_identity(name)
         self.spot_boxes[name] = now
         self.finished.add(name)
         self.stats["spot_placed"] += 1
@@ -3475,11 +3654,13 @@ class LineFlow(Stage1Planning, flow.Flow):
         return True
 
     def _finish_normal_on_belt(self, name: str) -> None:
+        self._require_inspection_identity(name)
         if self.spot is not None:
             self.carry_to_spot(name)
             return
         ans = self.answer(name)
         self.discharge(name)
+        self._require_inspection_identity(name)
         up = face_toward(self.cell.box(name), (0, 0, 1))
         again = " 다시 올린 뒤" if self.reinducted.get(name) else ""
         # 판정 순서는 유지하고, 실제 배출을 확인한 뒤에만 정상 완료로 바꾼다.
@@ -3570,6 +3751,15 @@ class LineFlow(Stage1Planning, flow.Flow):
 
     def _place_held_to_tray(self, name: str, box_in_grip: np.ndarray, kind: str, verdict: dict) -> None:
         tray = next(t for t in self.cfg["isolation"]["trays"] if t["name"] == flow.TRAYS[kind])
+        if tray["name"] in self.tray_box and not getattr(self.cell, "observes_face_ids", True):
+            # 상자를 쥔 팔이 작업 공간에 남아 있는 채로 사람을 부르면 안전하지 않고 집기 비교도 어긋난다.
+            dims = self.cell.box(name).dims
+            turns = tuple(k * math.pi / 2 for k in range(4)) if dims[0] - dims[1] < 1 else (0.0, math.pi)
+            self._place_held_at_scan(name, box_in_grip, 0.0, turns, "트레이 비우기 전")
+            self.cell.arms["arm2"].park()
+            self.isolate(name, kind)
+            self.outcome(name, verdict["result"], f"다시 올린 뒤에도 예외. {tray['name']} 트레이로 격리")
+            return
         self._empty_tray(tray["name"])
         arm = self.cell.arms["arm2"]
         with self.aside("arm1"):
@@ -3588,6 +3778,29 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.outcome(name, verdict["result"], f"다시 올린 뒤에도 예외. {tray['name']} 트레이로 바로 격리")
 
     def judge_at_scan(self, name: str) -> None:
+        self._clear_box_history()
+        if not hasattr(self, "_active_inspections"):
+            self._active_inspections = {}
+        for attempt in range(2):
+            self._active_inspections[name] = False
+            try:
+                self._judge_at_scan(name)
+                return
+            except InspectionInvalidated as error:
+                self.cell.arms["arm2"].park()
+                self.seen_flats = None
+                self._inspect_attempted.clear()
+                getattr(self, "_pose_seen_faces", set()).clear()
+                log("판정 취소", str(error), box=name)
+            finally:
+                self._active_inspections.pop(name)
+            # 스캔 지점에 남은 상자를 다시 줄 세우면 뒤의 더미를 불필요하게 움직인다.
+            if attempt or not any(b.id == name and b.tilt <= MAX_TILT
+                                  and np.linalg.norm(b.center[:2] - self.scan_xy) <= 20
+                                  for b in self.belt_boxes()):
+                return
+
+    def _judge_at_scan(self, name: str) -> None:
         """스캔 지점의 박스: 바코드를 찾아 위로 맞추고, 결과가 바뀔 수 있는 경우만 검사 카메라에 못 본 면을 보인 뒤 판정한다."""
         self.stats["scanned"] += 1
         self._box_rolls = []
@@ -3622,6 +3835,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         if self._stage2_dropped:
             self.seen_flats = None
             return
+        self._require_inspection_identity(name)
         if self.handling_cards_enabled and handling_plan is not None and handling_plan.use_hint:
             if barcode_read_face(shown, code) == handling_plan.target_face:
                 self.stats["handling_hint_hits"] += 1
@@ -3728,6 +3942,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                 code = ins_code
                 self._record_inspect_barcode(name, ins_code, ins_face)
         self.cell.arms["arm2"].park()
+        self._require_inspection_identity(name)
         verdict, seen_for_table = self._evaluate_and_record(name, code, appearance, shown, note)
         if verdict["result"] == "normal":
             self._finish_normal_on_belt(name)
@@ -4056,6 +4271,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             look_from_view()
         while judged < args.boxes:
             self.cell.look()
+            self._clear_box_history()
             tried_exit = False  # 이번 차례에 벨트를 돌렸는데도 판정이 끝난 박스가 나가지 않았는가
             self.check_lost()
             if self.table_job is not None and self.table_job.done:

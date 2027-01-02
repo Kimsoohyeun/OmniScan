@@ -202,6 +202,40 @@ class TrackedCellPersonTests(unittest.TestCase):
         tracked.ask_person(name, "시험")
         tracked._person.assert_called_once()
 
+    def test_person_swaps_two_boxes_while_emptying_the_spot(self):
+        pile = [dict(type=kind, product=i, xy=xy, layer=0, yaw=0, barcode="top")
+                for i, (kind, xy) in enumerate((("flat", (110, 0)), ("flat", (-80, 0)), ("small", (10, 50))))]
+        import flow_line as module
+
+        cfg, raw, tracked = self.pair(pile, seed=13)
+        line = module.LineFlow(cfg, cell=tracked)
+        tracked.look_from_view()
+        left, singleton, right = sorted(tracked.pile(), key=lambda b: b.center[0])
+        line.done.add(right.id)
+        line.finished.add(left.id)
+        line.tracked.update({left.id: "왼쪽", right.id: "오른쪽", singleton.id: "한 개"})
+        line._stage1_picks.update({left.id: 3, right.id: 3, singleton.id: 3})
+        line._pending_exits[right.id] = 0
+        line.outcomes = [{"box": right.id, "result": "배출 대기"}, {"box": "내보낸 상자", "result": "normal"}]
+        line.table_job = SimpleNamespace(name=left.id, done=True)
+        line.boxes_in_spot = lambda: {"내보낸 상자": None}
+        line.stats.update(spot_emptied=0, spot_emptied_boxes=[])
+
+        def person(*args):
+            a, b = raw.box("pile0"), raw.box("pile1")
+            raw.teleport_pose(a.id, b.center, b.rot)
+            raw.teleport_pose(b.id, a.center, a.rot)
+
+        tracked._person = person
+        line.empty_spot()
+        np.testing.assert_allclose(tracked.box(right.id).center, raw.box("pile1").center, atol=3)
+        self.assertEqual(line.tracked, {singleton.id: "한 개"})
+        self.assertEqual(line._stage1_picks, {singleton.id: 3})
+        self.assertFalse(line.done | line.finished)
+        self.assertFalse(line._pending_exits)
+        self.assertTrue(line.table_job.identity_changed)
+        self.assertEqual([o["result"] for o in line.outcomes], ["판정 취소", "normal"])
+
     def test_person_supports_the_box_before_the_gripper_opens(self):
         import flow_line as module
 

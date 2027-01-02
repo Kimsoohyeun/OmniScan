@@ -112,6 +112,7 @@ class TickListener(Protocol):
 
 class CellPort(Protocol):
     arms: dict[str, ArmPort]
+    observes_face_ids: bool  # 자세에서 앞·뒤 등 실제 면의 이름까지 구별할 수 있는가
     meta: dict[str, dict]  # 시뮬레이션의 상품·바코드 면·크기(mm)·파손 정답 포함
     park_slot: dict[str, int]  # 시뮬레이션 등록·재투입 상자의 보관 슬롯
     parking_yaw: float  # 보관 자리에서 작업 셀 +Z축 둘레 각(도)
@@ -152,6 +153,10 @@ class CellPort(Protocol):
 
     def look(self) -> None:
         """차례를 시작할 때 새로 본다. 팔은 비켜 있다."""
+        ...
+
+    def take_identity_changes(self) -> set[str]:
+        """이전 관측과 같은 상자인지 보장할 수 없어진 이름을 가져오고 목록을 비운다."""
         ...
 
     def parking(self, k: int) -> tuple[float, float, float]:
