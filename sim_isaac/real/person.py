@@ -172,8 +172,11 @@ class Person:
         상자를 쥐고 받아 주기를 기다리는 팔(holding)은 비키지 않고 그 자리에서 버틴다."""
         end = self.device.clock.now() + CLEAR_WAIT_S
         while True:
-            status = self.device.motion_status()
-            still = status.belt_cmd == 0 and status.belt_cur == 0 and status.tt_state == "IDLE"
+            if self.device.motion is None:
+                still = True
+            else:
+                status = self.device.motion_status()
+                still = status.belt_cmd == 0 and status.belt_cur == 0 and status.tt_state == "IDLE"
             clear = self.device.arms_clear(but=holding)
             if still and clear:
                 return

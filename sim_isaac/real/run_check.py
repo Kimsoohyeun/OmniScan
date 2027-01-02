@@ -111,8 +111,9 @@ def shown(path: Path) -> str:
         return str(path)
 
 
-def check_files(path: str | Path, *, need_arms: bool = True, need_motion: bool = True) -> tuple[Report, Prepared]:
-    """설정 파일만 본다. 장치는 열지 않는다. need_*를 끄면 위 카메라로 상자만 찾을 때 필요한 것만 본다."""
+def check_files(path: str | Path, *, need_arms: bool = True, need_motion: bool = True,
+                need_photos: bool = True) -> tuple[Report, Prepared]:
+    """설정 파일만 본다. 장치는 열지 않는다. need_*를 끄면 위 카메라로 상자만 찾거나 등록 사진을 만들 때 필요한 것만 본다."""
     report, got = Report(), Prepared()
     try:
         got.run = load_run_config(path)
@@ -139,7 +140,7 @@ def check_files(path: str | Path, *, need_arms: bool = True, need_motion: bool =
     if got.run.connection == "jetson":
         _link(report, got)
     if need_arms and got.cfg is not None:
-        _photos(report, got)
+        _photos(report, got, need_photos=need_photos)
     elif need_arms:
         report.skip("상품 등록 사진과 손가락 가림 파일. 파일 이름이 카메라 보정값으로 정해져 보정이 끝난 뒤에 봅니다.")
     _segment(report, got, features=need_arms)
@@ -197,7 +198,7 @@ def _camera_todo(name: str, path: Path, problems: list[str], mount: str | None, 
     tool, config = f"{PYTHON} real.calibrate_cameras", f"--config {shown(path)}"
     text = " ".join(problems)
     todo = []
-    if "설정이" in text or "resolution" in text:
+    if "설정이" in text or "resolution" in text or "device" in text:
         todo.append(f"{shown(path)}의 {name}에 장치와 사진 크기를 적으세요. (docs/실물/카메라_연결.md)")
     if "intrinsics" in text or "설정이" in text:
         todo.append(f"렌즈 보정: {tool} lens {name} {config} --board {BOARDS.get(name, 'small')}")
@@ -379,7 +380,7 @@ def _link(report: Report, got: Prepared) -> None:
 
 
 # ---- 사진과 모델 ----
-def _photos(report: Report, got: Prepared) -> None:
+def _photos(report: Report, got: Prepared, *, need_photos: bool = True) -> None:
     import flow_line
 
     trim, thick = finger_spec(got.cfg)
@@ -388,10 +389,13 @@ def _photos(report: Report, got: Prepared) -> None:
     got.mask = Path(flow_line.LineFlow.wrist_mask_path(view))
     if got.photos.is_file():
         report.good(f"상품 등록 사진 {shown(got.photos)}")
-    else:
+    elif need_photos:
         report.bad(f"상품 등록 사진 파일이 없습니다. ({shown(got.photos)})",
-                   "실물에서 이 파일을 만드는 프로그램은 아직 없습니다. 이 파일이 생기기 전에는 상자 찾기(see)까지만 해 볼 수 있습니다.\n"
+                   f"먼저 목록 보기: {PYTHON} real.register_photos --dry-run\n"
+                   f"등록 사진 만들기: {PYTHON} real.register_photos --slow (docs/실물/실행.md의 1번)\n"
                    "카메라 보정값이나 벨트 속도를 바꾸면 파일 이름이 바뀌어 새로 만들어야 합니다.")
+    else:
+        report.look(f"상품 등록 사진 파일이 아직 없습니다. ({shown(got.photos)})", "지금 이 파일을 새로 만듭니다.")
     if not got.mask.is_file():
         report.bad(f"손목 카메라에서 손가락이 가리는 자리 파일이 없습니다. ({shown(got.mask)})",
                    f"Arm 2의 집게를 닫고 팔 자세를 바꿔 가며 여섯 장 넘게 찍은 뒤 (docs/실물/실행.md의 1번)\n{PYTHON} real.wrist_mask <사진들> --out {shown(got.mask)}")

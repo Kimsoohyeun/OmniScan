@@ -79,6 +79,8 @@ def camera_problems(name: str, cam: dict | None, *, mount: str | None = None) ->
     if not cam:
         return ["설정이 없습니다"]
     problems = []
+    if cam.get("kind") == "uvc" and not cam.get("device"):
+        problems.append("device(장치 경로)가 비었습니다")
     res = cam.get("resolution")
     if not (isinstance(res, (list, tuple)) and len(res) == 2 and all(isinstance(v, int) and v > 0 for v in res)):
         problems.append("resolution(사진 크기)이 비었습니다")

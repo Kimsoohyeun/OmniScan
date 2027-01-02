@@ -1,0 +1,16 @@
+# 실물 첫날용 설정. workcell_real_setup.yaml과 같고, 미리 등록할 상품만 세 가지로 줄인다.
+# 등록 사진은 상자를 사람이 하나씩 놓아야 해서 7종이면 63번, 3종이면 23번 놓는다.
+# real/run.yaml과 real/arms.yaml의 workcell을 이 파일로 적는다. 나중에 7종으로 바꾸면 등록 사진을 새로 찍어야 한다.
+base: workcell_real_setup.yaml
+
+products:
+  0: {type: standard, db: true}
+  1: {type: long, db: false}
+  2: {type: small, db: true}
+  3: {type: standard, db: false}
+  4: {type: cube, db: true}
+  5: {type: flat, db: false}
+  6: {type: mini, db: false}
+  7: {type: tiny, db: false}
+  8: {type: small, db: false}
+  9: {type: tiny, db: false}
