@@ -199,7 +199,7 @@ def command_see(args, hw: Hardware) -> int:
             seen["shot"], seen["masks"] = shot, segment(shot)
             return seen["masks"]
 
-        cell = TrackedCell(device, got.cfg, keep, depth_noise=False)
+        cell = TrackedCell(device, got.cfg, keep)
         cell.look()
     if not np.any(seen["shot"]["rgb"]):
         print("위 카메라 사진을 받지 못했습니다. 케이블을 보고 다시 하세요.")
@@ -339,8 +339,8 @@ class Session:
 
         self.person = Person(self.device, got.cfg, self.keyboard, lambda: self.flow.OUT,
                              boxes=lambda: self.cell.pile() if self.cell is not None else [])
-        self.cell = TrackedCell(self.device, got.cfg, segment, depth_noise=False, person=self.person)
-        self.line = self.flow_line.LineFlow(got.cfg, cell=self.cell)
+        self.cell = TrackedCell(self.device, got.cfg, segment, person=self.person)
+        self.line = self.flow_line.LineFlow(got.cfg, cell=self.cell, defer_load=True)
         speed = f"평소의 {self.pace:.0%} 속도로" if self.pace < 1 else "평소 속도로"
         print("\n" + "=" * 60 + "\n  이제 두 팔과 벨트, 턴테이블이 움직입니다.\n"
               f"  먼저 두 팔이 한 대씩 천천히 접히고, 그다음 {speed} 일합니다.\n\n"
@@ -364,7 +364,7 @@ class Session:
         print("턴테이블의 처음 자리를 찾습니다.")
         device.home()
         device.set_pace(self.pace)
-        self.cell.look()
+        self.cell.look_from_view()
         if device.camera_failing("top"):
             self.cell.look()
             if device.camera_failing("top"):

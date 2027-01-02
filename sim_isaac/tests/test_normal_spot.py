@@ -18,7 +18,8 @@ from config import load_config
 from normal_spot import CLEAR, Held, SpotPlanner, blocks, gaps, upright
 from so101 import GRIP_DEPTH, rot_z
 from stage2_logic import plan_one_grip
-from tracked_cell import BlindDevice, TrackedCell, shuffled_box_masks
+from mock_device import BlindDevice, shuffled_box_masks
+from tracked_cell import TrackedCell
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 REAL = "workcell_real_setup.yaml"
@@ -179,7 +180,7 @@ class Tracked(SpotTest):
     def setUp(self):
         super().setUp()
         rng = np.random.default_rng(3)
-        self.tracked = TrackedCell(BlindDevice(self.cell), self.cfg, shuffled_box_masks(rng), rng=rng)
+        self.tracked = TrackedCell(BlindDevice(self.cell), self.cfg, shuffled_box_masks(rng))
         self.line = flow_line.LineFlow(self.cfg, cell=self.tracked)
 
     def test_each_zone_measures_from_its_own_floor(self):

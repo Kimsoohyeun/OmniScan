@@ -348,7 +348,7 @@ class LineFlow(Stage1Planning, flow.Flow):
 
         return LineCell(cfg)
 
-    def __init__(self, cfg: dict, cell: LineCellPort | None = None) -> None:
+    def __init__(self, cfg: dict, cell: LineCellPort | None = None, *, defer_load: bool = False) -> None:
         self.basic = cfg.get("equipment_profile") == "basic"
         if self.basic and (not extra.stage1_only or extra.baseline or extra.only or extra.human_remove or extra.no_push):
             raise ValueError("기본 구성은 --stage1-only 단독으로 실행하세요 (sim2real.py basic).")
@@ -495,7 +495,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.human_remove = bool(extra.human_remove)
         self.stage1_only = bool(extra.stage1_only)
         self.baseline = bool(extra.baseline)
-        self.input_boxes = list(self.cell.loaded_boxes())
+        self.input_boxes = [] if defer_load else list(self.cell.loaded_boxes())
         self.box_pick_fails: dict[str, int] = {}
         self.human_removed_boxes: list[str] = []
         self.stage1_lined: set[str] = set()
@@ -4052,6 +4052,8 @@ class LineFlow(Stage1Planning, flow.Flow):
         room_pushes, room_boxes = 0, None  # 놓을 자리를 내려고 민 횟수와 그때 벨트에 있던 상자
         line_movie = self.film("line_stage1", "movie_line", 20)
         line_movie.__enter__()
+        if look_from_view := getattr(self.cell, "look_from_view", None):
+            look_from_view()
         while judged < args.boxes:
             self.cell.look()
             tried_exit = False  # 이번 차례에 벨트를 돌렸는데도 판정이 끝난 박스가 나가지 않았는가

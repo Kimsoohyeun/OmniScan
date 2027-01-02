@@ -29,6 +29,7 @@ arm1:
   axis_xy: [-125, 150]
   facing: -90
   park_pan: 90
+  view_pose: [2, -92, 8, 44, 0]  # 위 카메라로 볼 때 Arm 1을 비켜 세우는 자세
   pusher: null
   fork: [24, 8]  # 손끝 폭, 손가락 한 판의 두께 (mm)
 

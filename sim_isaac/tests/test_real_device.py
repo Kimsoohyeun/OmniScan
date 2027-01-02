@@ -40,7 +40,7 @@ class Rig:
             self.device.home()
 
     def tracked(self, **kw):
-        return TrackedCell(self.device, self.cfg, self.world.segment, depth_noise=False, **kw)
+        return TrackedCell(self.device, self.cfg, self.world.segment, **kw)
 
 
 class DeviceTest(unittest.TestCase):
@@ -344,7 +344,7 @@ class ThreadTest(DeviceTest):
         self.addCleanup(device.close)
         device.start()
         device.home()
-        cell = TrackedCell(device, cfg, world.segment, depth_noise=False)
+        cell = TrackedCell(device, cfg, world.segment)
         cell.look()
         self.assertEqual(len(cell.pile()), 3)
         cell.belt_run(1)

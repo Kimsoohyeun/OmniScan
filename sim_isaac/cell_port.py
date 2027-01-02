@@ -47,6 +47,18 @@ class Unconfirmed(RuntimeError):
         super().__init__(f"{name} {ask.value} 확인 {verdict.check.value} ({verdict.reason})")
 
 
+CAMERA_DOWN_STREAK = 3
+
+
+class CameraDown(Exception):
+    """같은 카메라가 재촬영까지 연속 실패해 공정을 멈추고 사람을 불러야 할 때 일으킨다."""
+
+    def __init__(self, camera: str, failures: int = CAMERA_DOWN_STREAK) -> None:
+        self.camera = camera
+        self.failures = failures
+        super().__init__(f"{camera} 카메라가 연속 {failures}번 빈 영상을 돌려주어 중단한다. 카메라를 확인하세요")
+
+
 class ArmPort(Protocol):
     """관절 배열은 모델의 관절 순서이며 그리퍼는 별도 또는 마지막 값이다."""
 

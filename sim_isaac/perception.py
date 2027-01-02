@@ -34,9 +34,22 @@ from incline import input_area
 HERE = Path(__file__).resolve().parent
 TOP_BAND = 4.0  # 윗면으로 볼 높이 폭 (mm)
 PLANE_TOL = 3.0  # 윗면 평면에서 이만큼 안의 점을 윗면으로 본다 (mm). Astra S 잡음은 600mm에서 표준편차 약 2mm
+TOP_HALF = 6.0  # 가운데값으로 윗면을 잴 때 윗면으로 볼 위아래 폭 (mm). 600mm에서 잡음 표준편차 2.2mm의 약 3배
 TILT_MIN = 5.0  # 윗면 평면이 이보다 더 기울면 기운 박스로 계산한다 (도)
 TILTED_MORE = 1.3  # 기운 평면에 놓인 점이 수평 띠(TOP_BAND)의 점보다 이 배수 넘게 많아야 기운 박스로 본다
 MIN_FACE = 22.0  # 기운 윗면의 짧은 변이 이보다 짧으면 (가장 작은 면 25mm) 옆면 조각으로 보고 쓰지 않는다
+
+# identify의 문턱값. 저장된 Isaac 장면에서 top_median으로 잰 오차(5~95%)에서 정했다: 윗면 높이 -0.1~0.0mm,
+# 가로세로 -2.8~+1.4mm(침식한 마스크와 화소 가운데 때문에 조금 작다). 높이는 받침과의 틈 1mm와 보정 뒤 남는 오차까지 넣어 넓힌다.
+HEIGHT_SIGMA = 1.2  # 상자 높이로 설명되지 않는 높이 차이의 크기 (mm)
+FACE_SIGMA = 1.0  # 치우침을 뺀 윗면 한 변의 오차 크기 (mm). 같은 장면에서 표준편차 0.8mm
+FACE_BIAS = 1.5  # 마스크를 한 화소 깎고 화소 가운데로 재어 윗면 한 변이 작게 나오는 만큼. Isaac 장면 1,526개에서 1~99%가 0~3mm (mm)
+TOP_EDGE = 2.5  # 둘레 5화소를 평균한 높이가 윗면에서 이만큼 벗어나면 비스듬히 보인 옆면이다 (mm). 평균한 잡음(0.5mm)의 5배
+TILTED_SIGMA = 1.5  # 기운 윗면은 깎인 만큼과 옆면이 섞인 만큼이 비겨 치우침이 없고 더 흩어진다. 60개에서 5~95%가 -2.3~2.9mm (mm)
+FIT_MAX = 3.0  # 오차 크기의 이 배수를 넘게 어긋나면 그 종류로 설명되지 않는다
+FIT_MARGIN = 1.0  # 두 번째 설명이 이보다 덜 나쁘면 어느 쪽인지 모른다. 상자들의 치수 차이는 가장 작은 것이 5mm(약 3배)다
+STAND_COST = 1.0  # 끝면으로 선 상자보다 누운 상자가 쌓인 것으로 먼저 본다. 자세를 고를 때만 쓰고 확실한지는 정하지 않는다
+HIDE_MM, HIDE_PIXELS = 12.0, 5  # 옆 화소가 윗면보다 이만큼 높으면 가리는 물체로 본다. 깊이 잡음(2.2mm)의 5배가 넘는다
 
 # 놓을 자리 빈자리 확인(깊이) 문턱값 근거:
 # 상부 카메라는 벨트 위 600mm(z0=60, eye_z=660)에 있고 640x480(hfov 60도)에서 벨트면 픽셀 크기는 약 1.08mm/px다.
@@ -144,9 +157,40 @@ def top_plane(pts: np.ndarray, rng: np.random.Generator, iters: int = 80, *,
     return n, c, np.abs((pts - c) @ n) < PLANE_TOL
 
 
-def measure(cam: dict, depth: np.ndarray, mask: np.ndarray, z0: float, rng: np.random.Generator | None = None) -> dict | None:
+def _flat_top(cam: dict, depth: np.ndarray, mask: np.ndarray, high_z: float) -> tuple[np.ndarray, float]:
+    """반듯한 윗면에 속한 점과 그 높이의 가운데값. 점은 잡음이 섞인 깊이 대신 시선이 그 높이의 평면과 만나는 자리로 옮긴다.
+
+    카메라에서 먼 상자는 옆면도 보인다. 화소 하나로는 잡음과 옆면의 처음 몇 mm를 구별할 수 없어 둘레를 평균한 높이로 가른다."""
+    pixels = mask & np.isfinite(depth) & (depth > 0)
+    pts = to_world(cam, depth, pixels)
+    z = high_z
+    for _ in range(4):
+        near = np.abs(pts[:, 2] - z) <= TOP_HALF
+        if not near.any():
+            return pts[near], z
+        z = float(np.median(pts[near, 2]))
+    height = np.zeros(depth.shape, np.float32)
+    height[pixels] = pts[:, 2] - z
+    weight = cv2.blur(pixels.astype(np.float32), (5, 5))[pixels]
+    smooth = cv2.blur(height, (5, 5))[pixels] / weight
+    flat = np.c_[pts[:, :2] - pts[near, :2].mean(axis=0), np.ones(len(pts))]
+    on = near
+    for _ in range(3):  # 조금 기운 윗면의 양 끝을 잃지 않게 맞춘 면에서 벗어난 만큼으로 본다
+        fit = np.linalg.lstsq(flat[on], pts[on, 2] - z, rcond=None)[0]
+        kept = np.abs(smooth - flat @ fit) <= TOP_EDGE
+        if kept.sum() < 10:
+            break
+        on = kept
+    z = float(np.median(pts[on, 2]))
+    ray = pts[on] - cam["eye"]
+    return cam["eye"] + ray * ((z - cam["eye"][2]) / ray[:, 2:]), z
+
+
+def measure(cam: dict, depth: np.ndarray, mask: np.ndarray, z0: float, rng: np.random.Generator | None = None,
+            *, top_median: bool = False) -> dict | None:
     """마스크 하나의 윗면 (가운데, 방향, 가로세로, 높이). 윗면이 TILT_MIN보다 기울었으면 (다른 박스에 기댄 박스)
-    평면 좌표로 윗면을 재고 기울기와 법선을 함께 돌려준다."""
+    평면 좌표로 윗면을 재고 기울기와 법선을 함께 돌려준다.
+    top_median: 반듯한 윗면의 높이를 95퍼센타일(깊이 잡음만큼 약 3mm 높다) 대신 윗면 점의 가운데값으로 잰다."""
     m = cv2.erode(mask.astype(np.uint8), np.ones((3, 3), np.uint8)).astype(bool)
     pts = to_world(cam, depth, m if m.sum() > 20 else mask)
     if len(pts) < 15:
@@ -169,7 +213,10 @@ def measure(cam: dict, depth: np.ndarray, mask: np.ndarray, z0: float, rng: np.r
         if min(a, b) >= MIN_FACE:
             return {"xy": center[:2], "top": (max(a, b), min(a, b)), "yaw": math.atan2(long_axis[1], long_axis[0]),
                     "top_h": float(center[2] - z0), "points": top, "normal": n, "tilt": math.degrees(math.acos(min(1.0, n[2])))}
-    top = pts[pts[:, 2] > top_z - TOP_BAND]
+    if top_median:
+        top, top_z = _flat_top(cam, depth, m if m.sum() > 20 else mask, top_z)
+    else:
+        top = pts[pts[:, 2] > top_z - TOP_BAND]
     if len(top) < 10:
         return None
     (cx, cy), (a, b), ang = cv2.minAreaRect(top[:, :2].astype(np.float32))
@@ -226,6 +273,54 @@ def classify(found: list[dict], cfg: dict, *, cam=None, depth=None, masks=None) 
                     best = (err, kind, h, s)
         top_center = np.array([*f["xy"], f["top_h"]])
         f.update(type=best[1], height=best[2], layer=int(best[3] > 0), center=top_center - f["normal"] * best[2] / 2, fit_err=best[0])
+
+
+def _occluded(cam: dict, depth: np.ndarray, mask: np.ndarray, points: np.ndarray, top_z: float) -> bool:
+    """윗면 바로 바깥에 윗면보다 높은 물체나 영상 끝이 닿아 있어 윗면이 잘려 보일 수 있는가. 옆면만 가린 것은 세지 않는다."""
+    top = np.zeros(mask.shape, np.uint8)
+    u, v = np.floor(project(cam, points)).astype(int).T
+    top[v.clip(0, mask.shape[0] - 1), u.clip(0, mask.shape[1] - 1)] = 1
+    grown = cv2.dilate(top, np.ones((9, 9), np.uint8)).astype(bool)  # 윗면 점은 마스크를 한 화소 깎고 쟀다
+    if grown[[0, -1]].any() or grown[:, [0, -1]].any():
+        return True
+    return np.count_nonzero(to_world(cam, depth, grown & ~mask)[:, 2] > top_z + HIDE_MM) >= HIDE_PIXELS
+
+
+def identify(found: list[dict], cfg: dict, floors: list[list], *, cam: dict, depth: np.ndarray, masks: list[np.ndarray]) -> None:
+    """관측에 들어맞는 (종류, 눕힌 방향, 받침)을 모두 찾아, 하나뿐이고 알려진 받침에 놓였을 때만 종류를 확실하다(sure)고 적는다.
+
+    classify는 어긋남이 커도 가장 가까운 종류를 고른다. 그래서 겹쳐 하나로 보이는 두 상자를 벨트 위에 떠 있는 다른 종류로 본 적이 있다.
+    floors: 검출마다 바닥이 될 수 있는 면 [(한 점, 법선)]. 보이지 않는 상자 위에 놓였다는 설명은 자세 계산에만 쓰고 확실하다고 하지 않는다.
+    """
+    classify(found, cfg, cam=cam, depth=depth, masks=masks)
+    cands = shapes(cfg)
+    heights = {h for _, _, h in cands}
+    for f, planes in zip(found, floors):
+        top = np.array([*f["xy"], cfg["plane_height"] + f["top_h"]])
+        gaps = [float((top - p) @ n) for p, n in planes if f["normal"] @ n >= math.cos(math.radians(TILT_MIN))]
+        known = [(g, 0.0) for g in gaps]
+        known += [(f["top_h"] - o["top_h"], o["top_h"]) for o in found if o["top_h"] < f["top_h"] - 10 and f["tilt"] < TILT_MIN
+                  and np.linalg.norm(o["xy"] - f["xy"]) < (max(o["top"]) + max(f["top"])) / 2]
+        hidden = [(g - h, h) for g in gaps for h in heights]
+        cut = _occluded(cam, depth, masks[f["mask_index"]], f["points"], top[2])
+        bias, sigma = (FACE_BIAS, FACE_SIGMA) if f["tilt"] == 0 else (0.0, TILTED_SIGMA)
+        fits: dict = {}
+        for (gap, support), seen in [(k, True) for k in known] + [(u, False) for u in hidden]:
+            for kind, face, h in cands:
+                off = [(measured - side + bias) / sigma for measured, side in zip(f["top"], face)]
+                # 잘려 보일 수 있으면 더 큰 상자도 들어맞는다. 그래도 자세를 정할 때는 덜 잘린 쪽을 고른다.
+                err = math.hypot((gap - h) / HEIGHT_SIGMA, *(max(v, 0.0) if cut else v for v in off))
+                rank = err + (0.3 * sum(max(-v, 0.0) for v in off) if cut else 0.0) + (STAND_COST if h > face[0] else 0.0)
+                if err <= FIT_MAX and rank < fits.get((kind, h), (math.inf,))[0]:
+                    fits[kind, h] = rank, not seen or math.hypot(*off) > FIT_MAX, support, err
+        f["sure"] = False
+        if not fits:
+            continue
+        ranked = sorted((*fit, kind, h) for (kind, h), fit in fits.items())
+        _, unproven, support, err, kind, h = ranked[0]
+        f["sure"] = not unproven and (len(ranked) == 1 or not cut and min(r[3] for r in ranked[1:]) > err + FIT_MARGIN)
+        f.update(type=kind, height=h, layer=int(support > 0), fit_err=err,
+                 center=np.array([*f["xy"], f["top_h"]]) - f["normal"] * h / 2)
 
 
 def perceive(cfg: dict, depth: np.ndarray, masks: list[np.ndarray]) -> list[dict]:

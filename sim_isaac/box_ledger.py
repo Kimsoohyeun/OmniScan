@@ -21,8 +21,10 @@ STALL_COST = 0.5  # 명령 오차 밖의 정지는 관측 대응이 더 잘 설�
 AMBIGUITY_COST = 0.45  # 무차원 대응 비용 차이. 쌓인 상자가 무너지는 경우를 포함한다. 실측 필요.
 POSITION_MM = 8.0  # 정지 후 중심점 차이 허용값. 실측 필요.
 DIMENSION_MM = 5.0  # 윗면 치수 차이 허용값. 실측 필요.
+FLAT_RAD = np.deg2rad(3)  # 이보다 덜 기울었으면 바닥의 한 높이로 받침을 비교한다.
 YAW_RAD = np.deg2rad(12)  # 놓기·이웃 확인에서 긴 변의 방향 허용값. 실측 필요.
 DEPTH_MM = 12.0  # 600 mm 합성 깊이의 한 장 표준편차는 약 2.2 mm. 실측 필요.
+SUPPORT_MM = 4.0  # 드러난 받침면과 상자 바닥의 허용 차이. 윗면 높이 오차 0.5 mm와 받침 틈 1~2 mm보다 크고 상자 높이 차이(5 mm)보다 작다.
 KEEP_FRACTION = 0.7  # 상자 화소의 이 비율이 같은 깊이면 그대로, 바닥 깊이면 빈자리로 본다. 실측 필요.
 RIM_MM = 3.5  # 가장자리 화소 섞임과 1~2 mm 밀림이 만드는 띠의 폭. 실측 필요.
 DEPTH_PATCH_PIXELS = 4  # 연결된 높이 차이만 증거로 사용한다. 단일 튐을 제외한다.
@@ -30,7 +32,6 @@ MIN_BOX_FACE_MM2 = 30 * 25  # 가장 작은 상자의 끝면. 다른 셀에서�
 BLOB_FACE_FRACTION = 0.25  # 기움·부분 가림·사선 투영을 고려해 끝면의 1/4부터 물체로 본다.
 FOOTPRINT_MARGIN_MM = 5.0  # 상부 인지의 상자 가장자리 위치 오차 여유. 실측 필요.
 MIN_PIXELS = 9  # 투영 영역의 최소 유효 픽셀 수. 실측 필요.
-MAX_NUDGE_MM = 27.0  # 집기 도중 평평한 이웃이 밀릴 수 있는 최대 수평 거리. 실측 필요.
 CARRY_MATCH_MM = 15.0  # 목표와 같은 강체 이동을 따라간 이웃을 함께 들림으로 보는 허용 거리.
 
 Zone = Literal["belt", "table", "storage", "plate", "spot"]
@@ -43,6 +44,7 @@ class Detection:
     zone: Zone = "belt"
     top_label: str | None = None  # 영상으로 구별한 윗면의 비교 가능한 표지
     mask: np.ndarray | None = None  # 깊이와 정합한 이 상자의 관측 픽셀
+    sure: bool = True  # 알려진 받침에 놓인 상자로 종류가 하나로 정해졌다
 
 
 @dataclass(frozen=True)
@@ -146,9 +148,8 @@ class DepthSurface:
             return False
         valid = pixels & np.isfinite(self.height)
         high = valid & (self.height > region.z + DEPTH_MM)
-        for peer in peers:
-            # 가리지 않은, 이름이 확실한 다른 상자의 윗면과 사선으로 보이는 자기 옆면만 출구에서 제외한다.
-            high &= ~(self.silhouette(peer) & (self.height <= peer.top + DEPTH_MM))
+        # 가리지 않은, 이름이 확실한 다른 상자의 윗면과 사선으로 보이는 자기 옆면만 출구에서 제외한다.
+        high &= ~self.explained([(peer, peer.pose.top) for peer in peers])
         return (np.count_nonzero(valid) >= MIN_PIXELS
                 and not self.has_blob(pixels & ~valid, region.z)
                 and not _has_patch(high, DEPTH_PATCH_PIXELS)
@@ -215,6 +216,9 @@ class _Grip:
     dropped: bool = False
     goal: Box | None = None  # 놓을 계획 자세. None이면 아직 손에 있다.
     goal_empty: bool = False  # 집기 전 영상에서 놓을 자리가 비어 있었다.
+    bare: np.ndarray | None = None  # 집기 전까지 받침면이 드러난 것을 본 화소
+    turned: np.ndarray | None = None  # 집은 뒤 턴테이블이 돌았으면 그 중심축의 한 점
+    lifted: tuple[int, Verdict] | None = None  # 목표만 떠난 것을 확인한 때의 사건 번호와 답
 
 
 @dataclass(frozen=True)
@@ -268,23 +272,30 @@ def _shifted(a: Box, b: Box) -> bool:
     return bool(gaps.min(axis=1).max() > RIM_MM)
 
 
+def _left_place(old: Box, new: Box) -> bool:
+    """손끝에 밀린 정도가 아니라 자리를 옮겼는가. 중심이 옛 윤곽을 벗어났거나 얹힌 높이가 달라졌는지로 본다."""
+    local = np.abs(np.array(old.axes()) @ (new.center - old.center)[:2])
+    return bool(np.any(local > np.array(old.dims[:2]) / 2)) or abs(new.bottom - old.bottom) > DEPTH_MM
+
+
 def _carried_with(old_target: Box, new_target: Box | None, old_peer: Box, new_peer: Box) -> bool:
     """이웃이 살짝 밀린 것이 아니라 목표와 함께 들려 옮겨졌거나 크게 밀려났는지 본다."""
-    delta_xy = float(np.linalg.norm((new_peer.center - old_peer.center)[:2]))
-    if old_peer.tilt <= np.deg2rad(12) and delta_xy > MAX_NUDGE_MM:
+    if old_peer.tilt <= np.deg2rad(12) and _left_place(old_peer, new_peer):
         return True
-    if new_target is None or delta_xy <= POSITION_MM:
+    delta_xy = float(np.linalg.norm((new_peer.center - old_peer.center)[:2]))
+    if new_target is None:
         return False
-    if float(np.linalg.norm((new_target.center - old_target.center)[:2])) < 15.0:
-        return False
+    far = float(np.linalg.norm((new_target.center - old_target.center)[:2])) >= CARRY_MATCH_MM
     period = np.pi / 2 if abs(old_target.dims[0] - old_target.dims[1]) <= DIMENSION_MM else np.pi
     base_d = new_target.yaw - old_target.yaw
     rel = (old_peer.center - old_target.center)[:2]
+    # 목표를 가까이 옮겼거나 이웃이 함께 돌아 제자리 가까이에 내려앉으면 이동이 짧다. 그때는 제자리보다 이 설명에 더 가까워야 함께 들린 것이다.
+    reach = CARRY_MATCH_MM if far and delta_xy > POSITION_MM else min(CARRY_MATCH_MM, delta_xy)
     for step in range(round(2 * np.pi / period)):
         ang = base_d + step * period
         c, s = np.cos(ang), np.sin(ang)
         pred = new_target.center[:2] + np.array([c * rel[0] - s * rel[1], s * rel[0] + c * rel[1]])
-        if float(np.linalg.norm(new_peer.center[:2] - pred)) <= CARRY_MATCH_MM:
+        if float(np.linalg.norm(new_peer.center[:2] - pred)) <= reach:
             return True
     return False
 
@@ -344,7 +355,9 @@ class BoxLedger:
         self._tracks: dict[str, Track] = {}
         self._seen: dict[str, Detection] = {}
         self._uncertainty: dict[str, float] = {}
-        self._last_motion = self._last_frame = -1
+        self._last_motion = self._last_frame = self._last_turn = -1
+        self._events = 0  # 상자가 움직였을 수 있는 사건의 수
+        self._bare: np.ndarray | None = None  # 벨트 밖에서 받침면이 드러난 것을 보았고 그 뒤 덮이지 않은 화소
         self._frame: Observation | None = None
         self._empty_prev: Observation | None = None
         self._still: dict[str, int] = {}  # 깊이가 그대로인 이름과 묶은 검출 번호
@@ -359,6 +372,11 @@ class BoxLedger:
         if tick < max(self._last_motion, self._last_frame):
             raise ValueError("이동 틱은 장부의 최신 틱보다 빠를 수 없습니다.")
         self._last_motion = tick
+        self._events += 1
+
+    def disturb(self):
+        """장부에 넣을 만큼은 아니지만 상자를 건드렸을 수 있는 일이 있었다. 앞서 확인한 답을 다시 쓰지 않는다."""
+        self._events += 1
 
     def _held(self) -> _Grip:
         if self._grip is None or self._grip.goal is not None:
@@ -386,7 +404,7 @@ class BoxLedger:
 
     def observe(self, frame: Observation) -> tuple[str, ...]:
         """이동 뒤 새 프레임을 반영하고 검출 순서대로 이름을 돌려준다."""
-        if frame.tick <= max(self._last_motion, self._last_frame):
+        if frame.tick <= max(self._last_motion, self._last_frame) or frame.tick < self._last_turn:
             return ()
         self._empty_prev = self._frame if self._frame is not None and not self._frame.detections else None
         reference = (self._frame, self._seen)
@@ -397,6 +415,7 @@ class BoxLedger:
         if not frame.valid:
             self._tracks = {n: replace(t, occluded=True) for n, t in self._tracks.items()}
             return ()
+        self._remember_bare(frame)
         names = list(self._tracks)
         assigned, ambiguous, uncertain_detections = self._match(names, frame, *reference)
         self._unsure = {names[i] for i in ambiguous}
@@ -431,6 +450,17 @@ class BoxLedger:
             self._tracks[name] = track
         return tuple(detected_names[j] for j in range(len(frame.detections)))
 
+    def _remember_bare(self, frame: Observation):
+        """팔에 가려지는 트레이·턴테이블이 비어 있던 것을 기억한다. 벨트는 늘 보이고 상자가 움직이므로 기억하지 않는다."""
+        height, z = frame.surface.height, frame.work_area.z
+        belt = frame.surface.region(frame.work_area)
+        if self._bare is None or self._bare.shape != height.shape:
+            self._bare = np.zeros(height.shape, bool)
+        self._bare |= height <= z + DEPTH_MM
+        for hidden in (belt, *(d.mask for d in frame.detections)):
+            if hidden is not None:
+                self._bare &= ~hidden
+
     def _at_goal(self, found: Detection) -> bool:
         grip = self._grip
         if grip.goal is None:
@@ -443,7 +473,7 @@ class BoxLedger:
         if before is None or self._shift is not None or not before.surface.same_camera(frame.surface):
             return
         for name, old in seen.items():
-            if name in self._tracks and _keeps_depth(before, frame, old.mask):
+            if name in self._tracks and not self._turned(name) and _keeps_depth(before, frame, old.mask):
                 overlap, j = max(((np.count_nonzero(old.mask & new.mask) / np.count_nonzero(old.mask), j)
                                   for j, new in enumerate(frame.detections)
                                   if (new.kind, new.zone) == (old.kind, old.zone) and new.mask is not None
@@ -458,10 +488,24 @@ class BoxLedger:
                    for a in moved for b in spare):
                 del self._still[name]
 
+    def _turned(self, name) -> bool:
+        """집은 뒤 턴테이블과 함께 돌아 집기 전 자리와 비교할 수 없는 상자인가."""
+        grip = self._grip
+        return (grip is not None and grip.turned is not None and name != grip.name
+                and grip.detections.get(name, self._tracks[name]).zone == "table")
+
+    def _only_turned(self, name) -> bool:
+        """집은 뒤 턴테이블과 함께 돌기만 했는가. 돌아도 중심축까지의 거리와 높이는 그대로다."""
+        old, new, pivot = self._grip.detections[name].pose, self._seen.get(name), self._grip.turned
+        if new is None or new.zone != "table":
+            return False
+        reach = [np.linalg.norm(p.center[:2] - pivot[:2]) for p in (old, new.pose)]
+        return abs(reach[1] - reach[0]) <= POSITION_MM and abs(new.pose.top - old.top) <= POSITION_MM
+
     def _anchors(self, name):
         """이 상자가 있을 수 있는 (중심, 구역, 오차 없이 허용할 거리, 한계 거리, 추가 비용)."""
         track, grip = self._tracks[name], self._grip
-        if grip is None or grip.before is None or name not in grip.detections:
+        if grip is None or grip.before is None or name not in grip.detections or self._turned(name):
             slack = self._uncertainty.get(name, 0.0)
             pose, zone = track.pose, track.zone
             if zone == "hand":
@@ -485,7 +529,8 @@ class BoxLedger:
         if grip is not None and grip.before is not None and before.surface.same_camera(frame.surface):
             # 집기 전부터 있던 물체와 목표를 받치던 상자는 옮겨 온 상자가 아니다.
             taken |= {j for j, d in enumerate(frame.detections)
-                      if _supports(d.pose, grip.origin.pose) or _keeps_depth(before, frame, d.mask)}
+                      if not (grip.turned is not None and d.zone == "table")
+                      and (_supports(d.pose, grip.origin.pose) or _keeps_depth(before, frame, d.mask))}
         candidates = []
         for name in names:
             track = self._tracks[name]
@@ -547,7 +592,7 @@ class BoxLedger:
 
     def reidentify(self, observed_tick: int, name: str):
         """흐름이 신원을 독립적으로 확인한 현재 검출을 다시 확실하게 표시한다."""
-        frame = self._fresh()
+        frame = self._fresh(name)
         track = self._tracks[name]
         if frame is None or observed_tick != frame.tick or name not in self._seen or track.zone == "hand":
             raise ValueError("마지막 이동 뒤의 관측에서 본 상자만 다시 식별할 수 있습니다.")
@@ -595,14 +640,15 @@ class BoxLedger:
         if self._grip is not None and self._grip.goal is None:
             raise ValueError("이미 집기 결과를 추적 중입니다.")
         origin = self._tracks[name]
-        before = self._fresh() if name in self._seen and origin.certain else None
+        before = self._fresh(name) if name in self._seen and origin.certain else None
         detections = dict(self._seen) if before is not None else {}
         self._move(tick)
         self._travel.pop(name, None)
         self._before_turn.pop(name, None)
         if self._shift is not None:
             self._shift.origins.pop(name, None)
-        self._grip = _Grip(name, before, detections, origin, np.array(relative, copy=True))
+        self._grip = _Grip(name, before, detections, origin, np.array(relative, copy=True), bare=self._bare)
+        self._bare = None  # 옮긴 결과를 확인하기 전에는 무엇이 어디에 떨어졌는지 모른다.
         self.move_hand(tick, hand)
 
     def move_hand(self, tick: int, hand: np.ndarray):
@@ -638,35 +684,68 @@ class BoxLedger:
         surface, target = grip.before.surface, grip.detections[grip.name]
         pixels = surface.region(_footprint(grip.goal, grip.goal.top))
         empty = surface.height <= grip.goal.bottom + DEPTH_MM
+        if grip.bare is not None:
+            empty |= grip.bare
         if target.mask is not None and target.pose.bottom <= grip.goal.bottom + DEPTH_MM:
             empty |= target.mask  # 같은 받침에 있던 목표 밑에는 다른 상자가 없다.
         return pixels is not None and bool(empty[pixels].mean() >= KEEP_FRACTION)
 
     def turntable_rotate(self, tick: int, pivot, radians: float):
-        """턴테이블 위 자세를 작업 셀의 수직축 주위로 회전시켜 예측한다."""
-        scene = self._fresh()
-        self._move(tick)
-        self._end_grip()
+        """턴테이블 위 자세를 작업 셀의 수직축 주위로 회전시켜 예측한다. 다른 곳의 집기·놓기 기록은 그대로 둔다."""
+        if tick < max(self._last_motion, self._last_frame):
+            raise ValueError("이동 틱은 장부의 최신 틱보다 빠를 수 없습니다.")
+        scene = self._frame
+        on_table = {n: t for n, t in self._tracks.items() if t.zone == "table"}
+        still = {n for n in on_table if self._fresh(n) is not None}
+        self._last_turn = tick
+        if self._grip is not None:
+            self._grip.turned = np.asarray(pivot, float)
+            if self._grip.goal is not None and self._grip.name in on_table:
+                self._grip = None
         c, s = np.cos(radians), np.sin(radians)
         rotation = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]])
         pivot = np.asarray(pivot)
-        for name, track in self._tracks.items():
-            if track.zone != "table":
-                continue
+        for name, track in on_table.items():
             self._before_turn.pop(name, None)
-            if scene is not None and track.certain and name in self._seen:
+            if name in still and track.certain and name in self._seen:
                 self._before_turn[name] = self._seen[name]
+            if self._bare is not None and scene is not None:
+                reach = np.linalg.norm(track.pose.footprint() - pivot[:2], axis=1).max() + FOOTPRINT_MARGIN_MM
+                turn = np.linspace(0, 2 * np.pi, 24, endpoint=False)
+                circle = np.column_stack((pivot[0] + reach * np.cos(turn), pivot[1] + reach * np.sin(turn)))
+                swept = scene.surface.raster(np.vstack([np.column_stack((circle, np.full(24, z)))
+                                                        for z in (pivot[2], track.pose.top)]), clip=True)
+                self._bare = np.zeros_like(self._bare) if swept is None else self._bare & ~swept
             center = pivot + rotation @ (track.pose.center - pivot)
             pose = replace(track.pose, center=center, rot=rotation @ track.pose.rot)
             self._tracks[name] = replace(track, pose=pose, source="predicted")
 
-    def _fresh(self) -> Observation | None:
-        frame = self._frame
-        return frame if frame is not None and frame.valid and frame.tick > self._last_motion else None
+    def _fresh(self, name: str | None = None) -> Observation | None:
+        """마지막 이동 뒤의 유효한 관측. 턴테이블 위 상자에게는 마지막 회전 뒤여야 한다."""
+        frame, last = self._frame, self._last_motion
+        if name is not None and self._tracks[name].zone == "table":
+            last = max(last, self._last_turn)
+        return frame if frame is not None and frame.valid and frame.tick > last else None
 
     def _observed(self, name: str) -> Detection | None:
         track = self._tracks[name]
         return self._seen.get(name) if track.certain and not track.occluded else None
+
+    def confirm_placed(self, name: str) -> Verdict:
+        """목표만 떠났고 놓을 자리에 있는지 본다. 앞의 것은 한 번 확인한 뒤 아무 사건이 없었다면 그 답을 다시 쓴다."""
+        lift, place, grip = self.confirm_lift(name), self.confirm_place(name), self._grip
+        if grip is not None and grip.name == name:
+            if lift.check is Check.YES:
+                grip.lifted = self._events, lift
+            elif lift.check is Check.UNKNOWN and grip.lifted is not None and grip.lifted[0] == self._events:
+                lift = grip.lifted[1]
+        for check in (Check.NO, Check.UNKNOWN):
+            failed = [v for v in (lift, place) if v.check is check]
+            if failed:
+                return Verdict(check, " ".join(v.reason for v in failed), lift.neighbors if lift.check is Check.NO else ())
+        if grip.bare is not None:  # 목표만 옮겨졌으므로 놓은 자리 밖은 집기 전에 본 대로다.
+            self._bare |= grip.bare & ~self._frame.surface.silhouette(grip.goal)
+        return Verdict(Check.YES, f"{lift.reason} {place.reason}", lift.neighbors, _copy(self._seen[name].pose))
 
     def confirm_lift(self, name: str) -> Verdict:
         """목표가 원래 자리를 떠났고 집기 전에 있던 다른 상자가 모두 설명되는지 확인한다."""
@@ -683,32 +762,38 @@ class BoxLedger:
         # 가까이 옮긴 목표는 원래 화소를 다시 덮을 수 있으므로 놓을 자리에서 본 상자가 우선한다.
         if name in self._still and (found is None or not self._at_goal(found)):
             return Verdict(Check.NO, "목표가 집기 전 자리에 있습니다.")
-        others = [n for n in grip.detections if n != name]
+        others = [n for n in grip.detections if n != name and not self._turned(n)]
         moved = tuple(n for n in others if n in self._seen and _shifted(grip.detections[n].pose, self._seen[n].pose))
-        carried = tuple(n for n in moved if _carried_with(
+        suspects = tuple(n for n in moved if _carried_with(
             target.pose, None if found is None else found.pose, grip.detections[n].pose, self._seen[n].pose))
+        # 일부만 보인 상자는 윤곽이 달라 보이는 것만으로 옮겨졌다고 하지 않는다. 자기 화소의 깊이가 그대로면 모른다고 한다.
+        carried = tuple(n for n in suspects
+                        if n not in self._still or grip.detections[n].sure and self._seen[n].sure)
         if carried:
             return Verdict(Check.NO, "집기 전에 있던 이웃이 목표와 함께 옮겨졌습니다.", carried)
         absent = [n for n in others if n not in self._still and n not in self._seen]
         gone = tuple(n for n in absent if np.mean((old - new)[grip.detections[n].mask] > DEPTH_MM) >= .5)
         if gone:
             return Verdict(Check.NO, "집기 전에 있던 이웃이 사라졌습니다.", gone)
-        if absent or self._unsure.intersection(others):
+        if absent or suspects or self._unsure.intersection(others) or any(
+                not self._seen[n].sure for n in moved if n not in self._still):
             return Verdict(Check.UNKNOWN, "이웃이 가려졌거나 움직인 이웃을 구분할 수 없습니다.")
+        if not all(self._only_turned(n) for n in grip.detections if n != name and self._turned(n)):
+            return Verdict(Check.UNKNOWN, "턴테이블 위 상자가 돌기만 했는지 확인할 수 없습니다.")
         if not self._tracks[name].certain:
             return Verdict(Check.UNKNOWN, "집기 대상의 이름을 구분할 수 없습니다.")
         if found is not None and not self._at_goal(found):
             return Verdict(Check.NO, "목표가 집기 전 자리 가까이에 있습니다.")
         if found is None and grip.goal is not None and self._tracks[name].zone == "belt":
             return Verdict(Check.UNKNOWN, "벨트의 놓을 자리에서 목표를 찾지 못했습니다.")
-        if any(n not in grip.detections and not _supports(d.pose, target.pose)
+        if any(n not in grip.detections and not (grip.turned is not None and d.zone == "table") and not _supports(d.pose, target.pose)
                and not _keeps_depth(grip.before, frame, d.mask) for n, d in self._seen.items()):
             return Verdict(Check.UNKNOWN, "작업 영역에 집기 전에 없던 상자가 새로 관측됩니다.")
 
         area, z = before.region(grip.before.work_area), grip.before.work_area.z
         if area is None:
             return Verdict(Check.UNKNOWN, "작업 영역 전체가 카메라 시야에 들어와야 합니다.")
-        area = np.logical_or.reduce([area, *(d.mask for d in grip.detections.values())])
+        area = np.logical_or.reduce([area, target.mask, *(grip.detections[n].mask for n in others)])
         # 제자리인 상자는 깊이 변화를 설명하지 않는다. 옮긴 상자와 움직인 이웃만 자기 높이까지 설명한다.
         left = [(d, d.pose.top) for d in (target, *(grip.detections[n] for n in moved))]
         if before.has_blob(area & (old - new > DEPTH_MM) & ~before.explained(left), z, rim=True):
@@ -728,26 +813,36 @@ class BoxLedger:
         support = target.mask & (np.abs(new - target.pose.bottom) <= DEPTH_MM)
         if target.pose.bottom > z + DEPTH_MM and not after.holds(support, target.pose):
             return Verdict(Check.UNKNOWN, "목표를 받치던 물체가 보이지 않습니다.")
+        # 집기 전 윗면에서 드러난 면까지가 상자 하나의 높이여야 한다. 겹쳐 하나로 보인 두 상자가 함께 옮겨진 것을 여기서 가린다.
+        level = target.pose.tilt <= FLAT_RAD and np.count_nonzero(support) >= MIN_PIXELS
+        if level and abs(float(np.median(new[support])) - target.pose.bottom) > SUPPORT_MM:
+            return Verdict(Check.UNKNOWN, "사라진 높이가 상자 하나의 높이와 다릅니다.")
+        if not level and not target.sure:
+            return Verdict(Check.UNKNOWN, "집기 전 종류가 불확실했고 받치던 면으로도 확인할 수 없습니다.")
         return Verdict(Check.YES, "목표만 원래 자리를 떠났고 다른 상자는 모두 확인됩니다.", moved)
 
     def confirm_place(self, name: str) -> Verdict:
         """집기 전에 비어 있던 목적지에서 옮긴 상자와 계획한 놓기 자세를 확인한다."""
-        frame, grip = self._fresh(), self._grip
+        frame, grip = self._fresh(name), self._grip
         if frame is None or grip is None or grip.name != name or grip.goal is None or grip.before is None:
             return Verdict(Check.UNKNOWN, "집기 전과 놓은 뒤의 유효한 관측이 필요합니다.")
         if frame.surface.clear(_footprint(grip.goal, grip.goal.bottom)):
             return Verdict(Check.NO, "놓으려던 자리에 받침면이 드러나 있습니다.")
         found = self._observed(name)
         if found is None or not grip.goal_empty:
-            return Verdict(Check.UNKNOWN, "놓인 상자의 시야, 이름 또는 놓기 전 빈자리를 확인할 수 없습니다.")
+            why = ("놓인 상자가 다 보이지 않거나 이름을 구분할 수 없습니다." if found is None
+                   else "놓기 전에 그 자리가 비어 있었는지 확인할 수 없습니다.")
+            return Verdict(Check.UNKNOWN, why)
+        if not found.sure:
+            return Verdict(Check.UNKNOWN, "놓인 상자의 종류를 하나로 정할 수 없습니다.")
         if not _same_pose(grip.goal, found.pose):
             return Verdict(Check.NO, "관측한 상자가 계획한 놓기 자세에서 벗어났습니다.")
         return Verdict(Check.YES, "비어 있던 목적지에서 종류와 놓기 자세가 일치합니다.")
 
     def confirm_arrival(self, name: str, center) -> Verdict:
         """안착 후 관측한 상자 중심을 목적지와 비교한다."""
-        frame, found = self._fresh(), self._observed(name)
-        if frame is None or found is None:
+        frame, found = self._fresh(name), self._observed(name)
+        if frame is None or found is None or not found.sure:
             return Verdict(Check.UNKNOWN, "이동 뒤 이름이 확실한 상자의 윗면이 보여야 합니다.")
         if np.linalg.norm(found.pose.center - center) > POSITION_MM:
             return Verdict(Check.NO, "관측한 상자가 목적지에 도달하지 않았습니다.")
@@ -766,7 +861,7 @@ class BoxLedger:
         sweep = Region(np.array([[x0, y0], [exit_x, y0], [exit_x, y1], [x0, y1]]), exit_region.z)
         if origin[:, 0].min() + travel.lower_mm - FOOTPRINT_MARGIN_MM < exit_x:
             return Verdict(Check.UNKNOWN, "이동 거리의 하한으로는 상자 전체의 출구 통과를 보장할 수 없습니다.")
-        peers = [found.pose for n in travel.peers - {name}
+        peers = [found for n in travel.peers - {name}
                  if n in self._tracks and (found := self._observed(n)) is not None]
         if name in self._seen or not frame.surface.clear(sweep, peers=peers):
             return Verdict(Check.UNKNOWN, "마지막 위치부터 출구까지 빈 벨트를 확인할 수 없습니다.")
@@ -810,10 +905,17 @@ class BoxLedger:
             return Verdict(Check.UNKNOWN, "두 관측 모두에서 벨트 전체가 보여야 합니다.")
         return Verdict(Check.YES, "서로 다른 두 관측에서 벨트 전체가 비어 있습니다.")
 
+    def seen_near_plan(self, name: str) -> bool:
+        """놓은 상자가 계획한 자리나 집기 전 자리 가까이에 확실한 종류와 이름으로 보이는가."""
+        grip, found = self._grip, self._observed(name)
+        if self._fresh(name) is None or grip is None or grip.name != name or grip.goal is None or found is None:
+            return False
+        return found.sure and min(np.linalg.norm(found.pose.center - p.center) for p in (grip.goal, grip.origin.pose)) <= MATCH_MM
+
     def confirm_top_changed(self, name: str) -> Verdict:
         """전후 윗면 치수 또는 영상으로 식별된 면을 비교한다."""
-        frame, before, after = self._fresh(), self._before_turn.get(name), self._observed(name)
-        if frame is None or before is None or after is None:
+        frame, before, after = self._fresh(name), self._before_turn.get(name), self._observed(name)
+        if frame is None or before is None or after is None or not (before.sure and after.sure):
             return Verdict(Check.UNKNOWN, "같은 상자의 전후 윗면을 확인할 수 없습니다.")
         if before.top_label is not None and after.top_label is not None:
             if before.top_label == after.top_label:
