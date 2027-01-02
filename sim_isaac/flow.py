@@ -41,7 +41,7 @@ import numpy as np
 from arm_motion import Unreachable
 from box_model import ean13
 from cell_logic import WALL_MARGIN, Box, Gallery, Tray, _blocked, decide, face_frame, grasps, grip_depth, judge, project, rect, show_pose
-from cell_port import ArmPort, Ask, CellPort, Check, Unconfirmed, Verdict
+from cell_port import CAMERA_DOWN_STREAK, ArmPort, Ask, CameraDown, CellPort, Check, Unconfirmed, Verdict
 from config import HERE, KNOWN, OUT as OUT_ROOT, known_products, load_config
 from place_path import CLEAR_ABOVE, arc_points, high_place_candidates, release_offset
 from scan_geometry import flatten_top
@@ -294,18 +294,6 @@ def box_answer(cell: CellPort, name: str) -> dict | None:
     if not any(k in entry for k in ("product", "barcode", "damage", "damage_face")):
         return None
     return entry
-
-
-CAMERA_DOWN_STREAK = 3
-
-
-class CameraDown(Exception):
-    """같은 카메라가 재촬영까지 연속 실패해 공정을 멈추고 사람을 불러야 할 때 일으킨다."""
-
-    def __init__(self, camera: str, failures: int = CAMERA_DOWN_STREAK) -> None:
-        self.camera = camera
-        self.failures = failures
-        super().__init__(f"{camera} 카메라가 연속 {failures}번 빈 영상을 돌려주어 중단한다. 카메라를 확인하세요")
 
 
 # ---- 동작 ----

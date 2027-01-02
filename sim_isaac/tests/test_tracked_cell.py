@@ -16,13 +16,14 @@ if _SIM not in sys.path:
     sys.path.insert(0, _SIM)
 
 import flow_line
-from box_ledger import BoxLedger, Check, DepthSurface, Detection, Observation, Region
+from box_ledger import Check
 from cell_logic import Box, grip_depth
-from cell_port import Ask, Unconfirmed, Verdict
+from cell_port import CAMERA_DOWN_STREAK, Ask, CameraDown, Unconfirmed
 from config import load_config
 from mock_cell import Fault, MockCell
 from so101 import GRIP_DEPTH
-from tracked_cell import BlindDevice, TrackedCell, shuffled_box_masks
+from mock_device import BlindDevice, shuffled_box_masks
+from tracked_cell import TURN_SETTLE_S, TrackedCell
 
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 HAS_ARM_MODEL = (FIXTURES / "so101_new_calib.urdf").is_file() or bool(os.environ.get("SO101_DIR"))
@@ -34,11 +35,11 @@ def _test_cfg(pile: list[dict]) -> dict:
     return cfg
 
 
-def _make_pair(pile: list[dict], faults=(), *, seed: int = 7, top_label=None):
+def _make_pair(pile: list[dict], faults=(), *, seed: int = 7, top_label=None, height_bias_mm: float = 0.0):
     cfg = _test_cfg(pile)
     raw = MockCell(cfg, faults)
     rng = np.random.default_rng(seed)
-    tracked = TrackedCell(BlindDevice(raw), cfg, shuffled_box_masks(rng), rng=rng, top_label=top_label)
+    tracked = TrackedCell(BlindDevice(raw, rng, height_bias_mm=height_bias_mm), cfg, shuffled_box_masks(rng), top_label=top_label)
     return cfg, raw, tracked
 
 
@@ -338,7 +339,12 @@ class TrackedCellTests(unittest.TestCase):
             line.place(arm2, scan_box.id, bg, tuple(cfg["turntable"]["center_xy"]), 0.0, line.z0, zone="table")
         self.assertIs(tracked.confirm(Ask.PLACED, scan_box.id, arm=arm2).check, Check.YES)
         tracked.turn_to(30.0)
+        self.assertIs(tracked.confirm(Ask.ARRIVED, scan_box.id).check, Check.UNKNOWN)  # 아직 멈추지 않았다
+        tracked.wait(TURN_SETTLE_S)
+        self._aside(cfg, tracked)  # 대기 자세의 팔은 턴테이블 위 상자 바로 옆까지 가린다
         self.assertIs(tracked.confirm(Ask.ARRIVED, scan_box.id).check, Check.YES)
+        for arm in tracked.arms.values():
+            arm.park()
 
         # 밀기(touched) 후 ARRIVED 확인
         rem = tracked.pile()
@@ -381,6 +387,214 @@ class TrackedCellTests(unittest.TestCase):
         with patch.object(arm1._arm, "joints", return_value=nan_joints):
             self.assertIs(tracked.confirm(Ask.LIFTED, b.id, arm=arm1).check, Check.UNKNOWN)
             self.assertIs(tracked.confirm(Ask.HELD, b.id, arm=arm1).check, Check.UNKNOWN)
+
+    # -- 모름을 줄인 뒤의 약속 --
+    @staticmethod
+    def _aside(cfg, tracked, *names):
+        """이 팔들을 위 카메라를 가리지 않는 보는 자세로 비킨다."""
+        for name in names or ("arm1", "arm2"):
+            arm = tracked.arms[name]
+            arm.move(arm.kin.expand(np.radians(cfg[name]["view_pose"])))
+
+    def _to_tray(self, faults=(), *, seed=51, look_first=True):
+        """스캔 자리의 상자를 Arm 2로 바코드 불량 트레이에 놓는다. 처음에 비켜서 한 번 보면 트레이가 빈 것을 안다."""
+        pile = [dict(type="small", product=2, xy=[250, 0], layer=0, yaw=0, barcode="top"),
+                dict(type="standard", product=0, xy=[-20, 0], layer=0, yaw=0, barcode="side")]
+        cfg, raw, tracked = _make_pair(pile, faults, seed=seed)
+        line = flow_line.LineFlow(cfg, cell=tracked)
+        if look_first:
+            self._aside(cfg, tracked)
+            tracked.look()
+            for arm in tracked.arms.values():
+                arm.park()
+        tracked.look()
+        boxes = tracked.pile()
+        b = max(boxes, key=lambda x: x.center[0])
+        tray = next(t["xy"] for t in cfg["isolation"]["trays"] if t["name"] == "barcode_damage")
+        verdict = self._pick_place(line, tracked, "arm2", b.id, line.reachable("arm2", b, boxes), tuple(tray), 0.0, line.z0, "storage")
+        return cfg, raw, tracked, b.id, verdict
+
+    def test_two_stacked_flats_lifted_together_are_never_yes(self):
+        """25mm 두 장이 한 덩어리로 보여 50mm 상자 하나와 헷갈려도, 함께 옮긴 것을 맞다고 하지 않는다."""
+        pile = [dict(type="flat", product=5, xy=[60, 0], layer=0, yaw=0, barcode="top"),
+                dict(type="flat", product=5, xy=[60, 0], layer=1, z=25, yaw=0, barcode="top"),
+                dict(type="cube", product=4, xy=[-20, 25], layer=0, yaw=0, barcode="top")]
+        for seed in range(6):
+            for bias in (-2.0, 0.0, 2.0):
+                with self.subTest(seed=seed, bias=bias):
+                    cfg, raw, tracked = _make_pair(pile, [Fault("함께 들림", "*", occurrence=1)], seed=seed, height_bias_mm=bias)
+                    line = flow_line.LineFlow(cfg, cell=tracked)
+                    tracked.look()
+                    boxes = tracked.pile()
+                    b = max(boxes, key=lambda x: x.top)
+                    v = self._pick_place(line, tracked, "arm1", b.id, line.arm1_grasps(b, boxes), (0.0, 0.0), 0.0, line.z0,
+                                         "belt", prefer_high=True)
+                    self.assertIsNot(v.check, Check.YES)
+
+    def test_height_bias_of_two_millimeters_keeps_answers(self):
+        """카메라 높이 보정이 2mm 어긋나도 같은 영상의 벨트 면을 기준으로 재므로 정상 놓기를 확인한다."""
+        pile = [dict(type="standard", product=0, xy=[-30, -25], layer=0, yaw=12, barcode="top"),
+                dict(type="small", product=2, xy=[65, 25], layer=0, yaw=-15, barcode="side")]
+        for bias in (-2.0, 2.0):
+            with self.subTest(bias=bias):
+                cfg, raw, tracked = _make_pair(pile, seed=11, height_bias_mm=bias)
+                line = flow_line.LineFlow(cfg, cell=tracked)
+                boxes = tracked.pile()
+                b = min(boxes, key=lambda x: x.center[0])
+                v = self._pick_place(line, tracked, "arm1", b.id, line.arm1_grasps(b, boxes), (line.free_slot(boxes, b.id), 0.0),
+                                     0.0, line.z0, "belt", prefer_high=True)
+                self.assertIs(v.check, Check.YES)
+                self.assertLess(abs(v.pose.center[2] - raw.box("pile0").center[2]), 1.5)
+
+    def test_shoot_hides_answer_labels_and_loaded_boxes_are_first_seen(self):
+        pile = [dict(type="standard", product=0, xy=[0, 0], layer=0, yaw=0, barcode="top"),
+                dict(type="small", product=2, xy=[70, 0], layer=0, yaw=0, barcode="top")]
+        _, _, tracked = _make_pair(pile)
+        self.assertNotIn("seg", tracked.shoot("top", depth=True, segment=True))
+        loaded = tracked.loaded_boxes()
+        self.assertEqual(sorted(loaded), sorted(b.id for b in tracked.pile()))
+        self.assertFalse(set(loaded) & {"pile0", "pile1"})
+        tracked.look()
+        self.assertEqual(tracked.loaded_boxes(), loaded)
+
+    def test_belt_place_is_confirmed_while_turntable_turns(self):
+        """턴테이블이 도는 동안에도 벨트에서 집고 놓은 것을 확인하고, 돌고 있는 상자는 모른다고 한다."""
+        pile = [dict(type="standard", product=0, xy=[-30, -20], layer=0, yaw=0, barcode="top"),
+                dict(type="small", product=2, xy=[45, 20], layer=0, yaw=0, barcode="side"),
+                dict(type="mini", product=6, xy=[0, 0], layer=0, yaw=0, barcode="top")]
+        cfg, raw, tracked = _make_pair(pile, seed=52)
+        raw.teleport("pile2", (*cfg["turntable"]["center_xy"], raw.z0 + 60.0), 0.4)
+        raw.land("pile2")
+        line = flow_line.LineFlow(cfg, cell=tracked)
+        boxes = tracked.pile()
+        on_table = next(tracked.ledger.box(n).pose for n in tracked.observed if tracked.ledger.box(n).zone == "table")
+        belt = [b for b in boxes if b.id != on_table.id]
+        target = min(belt, key=lambda b: b.center[0])
+
+        class Spin:
+            def on_tick(self):
+                tracked.turn_to(tracked.turn_angle + 0.5)
+
+        spin = Spin()
+        raw.jobs.append(spin)
+        v = self._pick_place(line, tracked, "arm1", target.id, line.arm1_grasps(target, belt), (line.free_slot(belt, target.id), 0.0),
+                             0.0, line.z0, "belt", prefer_high=True)
+        self.assertIs(v.check, Check.YES)
+        self.assertNotIn(on_table.id, v.neighbors)
+        self.assertIs(tracked.confirm(Ask.ARRIVED, on_table.id).check, Check.UNKNOWN)
+        raw.jobs.remove(spin)
+        tracked.wait(TURN_SETTLE_S)
+        after = tracked.confirm(Ask.ARRIVED, on_table.id)
+        self.assertIs(after.check, Check.YES)
+        self.assertLess(float(np.linalg.norm(after.pose.center - raw.box("pile2").center)), 6.0)
+
+    def test_turntable_box_taken_along_while_turning_is_not_yes(self):
+        """도는 턴테이블 위 상자가 회전으로 갈 수 없는 자리로 옮겨졌으면 벨트에서 놓은 것도 맞다고 하지 않는다."""
+        pile = [dict(type="tiny", product=7, xy=[158, 22], layer=0, yaw=0, barcode="top"),
+                dict(type="flat", product=5, xy=[-3, -2], layer=0, yaw=0, barcode="top"),
+                dict(type="tiny", product=7, xy=[0, 0], layer=0, yaw=0, barcode="top")]
+        for moved_mm, expected in ((0.0, Check.YES), (30.0, Check.UNKNOWN)):
+            with self.subTest(moved_mm=moved_mm):
+                cfg, raw, tracked = _make_pair(pile, seed=55)
+                cx, cy = cfg["turntable"]["center_xy"]
+                raw.teleport("pile2", (cx, cy, raw.z0 + 60.0), 0.0)
+                raw.land("pile2")
+                line = flow_line.LineFlow(cfg, cell=tracked)
+                boxes = tracked.pile()
+                b = max(boxes, key=lambda x: x.center[0])
+                arm1 = tracked.arms["arm1"]
+                bg = flow_line.flow.Flow.grasp_box(line, arm1, b.id, line.arm1_grasps(b, boxes), record=False, attempts=1)
+                line.lift_to_carry(arm1, line.z0 + 40, b.id, bg)
+                tracked.turn_to(30.0)
+                raw.teleport("pile2", (cx, cy + moved_mm, raw.z0 + 60.0), 0.5)
+                raw.land("pile2")
+                line.place(arm1, b.id, bg, (105.0, 0.0), 0.0, line.z0, prefer_high=True, zone="belt")
+                self.assertIs(tracked.confirm(Ask.PLACED, b.id, arm=arm1).check, expected)
+
+    def test_view_pose_reveals_tray_after_unknown(self):
+        cfg, _, tracked, name, first = self._to_tray()
+        self.assertIs(first.check, Check.UNKNOWN)  # 대기 자세의 Arm 2가 트레이를 가린다
+        self._aside(cfg, tracked)
+        self.assertIs(tracked.confirm(Ask.PLACED, name, arm=tracked.arms["arm2"]).check, Check.YES)
+
+    def test_tray_never_seen_empty_stays_unknown(self):
+        cfg, _, tracked, name, first = self._to_tray(look_first=False)
+        self._aside(cfg, tracked)
+        self.assertIs(first.check, Check.UNKNOWN)
+        self.assertIs(tracked.confirm(Ask.PLACED, name, arm=tracked.arms["arm2"]).check, Check.UNKNOWN)
+
+    def test_remembered_departure_is_dropped_after_any_event(self):
+        """"목표만 떠났다"를 기억한 뒤 벨트, 회전, 다른 팔 동작이 있으면 그 기억을 쓰지 않는다."""
+        def belt(cfg, tracked):
+            tracked.belt_run(1)
+            tracked.tick()
+            tracked.belt_stop()
+            tracked.wait(0.3)
+
+        def reach(cfg, tracked):
+            arm = tracked.arms["arm1"]
+            q = arm.park_q.copy()
+            q[0] -= math.radians(25.0)
+            arm.move(q)
+
+        for event, keeps in ((None, True), (belt, False), (reach, False)):
+            with self.subTest(event=getattr(event, "__name__", "없음")):
+                cfg, _, tracked, name, _ = self._to_tray()
+                grip = tracked.ledger._grip
+                self.assertEqual(grip.lifted[0], tracked.ledger._events)
+                if event is not None:
+                    event(cfg, tracked)
+                self.assertEqual(tracked.ledger._grip is grip and grip.lifted[0] == tracked.ledger._events, keeps)
+
+    def test_mixed_clear_poses_are_accepted_and_other_poses_are_not(self):
+        pile = [dict(type="standard", product=0, xy=[0, 0], layer=0, yaw=0, barcode="top")]
+        cfg, _, tracked = _make_pair(pile, seed=53)
+        tracked.look()
+        name = tracked.pile()[0].id
+        for names in (("arm1",), ("arm2",), ("arm1", "arm2")):
+            for arm in tracked.arms.values():
+                arm.park()
+            self._aside(cfg, tracked, *names)
+            self.assertIs(tracked.confirm(Ask.ARRIVED, name).check, Check.YES)
+        arm = tracked.arms["arm1"]
+        arm.move(arm.kin.expand(np.radians(np.add(cfg["arm1"]["view_pose"], [8, 0, 0, 0, 0]))))
+        self.assertIs(tracked.confirm(Ask.ARRIVED, name).check, Check.UNKNOWN)
+
+    def test_view_poses_keep_joint_margin_and_show_every_place(self):
+        cfg = load_config("workcell_line.yaml")
+        for name, arm in MockCell(dict(cfg, pile=[])).arms.items():
+            q = np.radians(cfg[name]["view_pose"])
+            lo, hi = arm.kin.lower[:len(q)], arm.kin.upper[:len(q)]
+            self.assertGreaterEqual(math.degrees(float(np.minimum(q - lo, hi - q).min())), 5.0)
+        import tracked_check
+        for row in tracked_check.measure_zone_visibility(cfg):
+            if row["arms"] == "두 팔 보는 자세":
+                for kind, (seen, spots) in row["seen"].items():
+                    self.assertEqual(seen, spots, (row["zone"], kind))
+
+    def test_top_camera_that_stays_blind_stops_the_cell(self):
+        pile = [dict(type="standard", product=0, xy=[0, 0], layer=0, yaw=0, barcode="top")]
+        blanks = [Fault("빈 영상", "top", occurrence=n) for n in range(3, 40)]
+        _, raw, tracked = _make_pair(pile, blanks, seed=54)
+        tracked.look()
+        name = tracked.pile()[0].id
+        self.assertIs(tracked.confirm(Ask.ARRIVED, name).check, Check.YES)
+        tracked.belt_run(1)
+        for _ in range(CAMERA_DOWN_STREAK + 1):  # 찍지 않고 답한 것은 고장으로 세지 않는다
+            self.assertIs(tracked.confirm(Ask.ARRIVED, name).check, Check.UNKNOWN)
+        tracked.belt_stop()
+        for _ in range(CAMERA_DOWN_STREAK - 1):
+            self.assertIs(tracked.confirm(Ask.ARRIVED, name).check, Check.UNKNOWN)
+        with self.assertRaises(CameraDown):
+            tracked.confirm(Ask.ARRIVED, name)
+
+    def test_wrong_box_fault_never_picks_the_support_of_the_target(self):
+        """목표를 받치는 상자를 집으면 목표도 함께 들린다. 그 경우는 '함께 들림'이지 '다른 상자를 집음'이 아니다."""
+        pile = [dict(type="standard", product=0, xy=[0, 0], layer=0, yaw=0, barcode="top"),
+                dict(type="cube", product=4, xy=[0, 0], layer=1, z=40, yaw=0, barcode="top")]
+        raw = MockCell(_test_cfg(pile))
+        self.assertEqual(raw._supporters("pile1"), {"pile0"})
+        self.assertEqual(raw._supporters("pile0"), set())
 
 
 if __name__ == "__main__":

@@ -11,56 +11,17 @@ import numpy as np
 import perception as perc
 from box_ledger import BoxLedger, DepthSurface, Detection, MIN_PIXELS, Observation, Region
 from cell_logic import Box
-from cell_port import ArmPort, Ask, Check, Verdict
-from incline import belt_center, in_normal_spot, input_area, spot_z, table_z, tray_z
+from cell_port import CAMERA_DOWN_STREAK, ArmPort, Ask, CameraDown, Check, Verdict
+from incline import belt_center, flip_edge_y, in_normal_spot, input_area, spot_z, table_z, tray_z
 from so101 import JAW_CLOSED, finger_spec, grip_offset
 
 DEFAULT_BELT_ERROR_MM = 5.0  # 벨트 정지 고정 오차 한계(mm, 실측 전 가정)
 DEFAULT_BELT_ERROR_RATIO = 0.05  # 벨트 이동량 비례 오차 한계(실측 전 가정)
 DEFAULT_EXIT_STRIP_MM = 20.0  # 출구 앞 확인 띠 폭(mm)
 DEFAULT_EMPTY_JAW_MARGIN_DEG = 2.0  # 빈손 각에서 이 안쪽이면 빈손으로 본다(도, 실측 전 가정)
-PARK_TOL_RAD = math.radians(5.0)  # 대기 자세 허용 오차(rad)
-
-_DEVICE_METHODS = frozenset({
-    "has_camera", "shoot", "camera_model", "tick", "wait",
-    "belt_run", "belt_stop", "turn_to", "add_fixed_camera", "belt_slope", "close",
-})
-_DEVICE_ATTRS = frozenset({
-    "arms", "ticks", "recorder", "movies", "jobs", "parking_yaw", "turn_angle",
-})
-
-
-class BlindDevice:
-    """정답 접근(box, pile, confirm, meta, track_bodies, 순간 이동 등)을 막는 장치 감싸기."""
-
-    def __init__(self, device) -> None:
-        object.__setattr__(self, "_raw", device)
-
-    def __getattr__(self, name: str):
-        if name in _DEVICE_METHODS or name in _DEVICE_ATTRS:
-            return getattr(object.__getattribute__(self, "_raw"), name)
-        raise PermissionError(f"정답을 숨긴 셀에서 장치의 '{name}' 접근은 금지되어 있습니다.")
-
-    def __setattr__(self, name: str, value) -> None:
-        if name in ("recorder", "movies", "jobs", "turn_angle"):
-            setattr(object.__getattribute__(self, "_raw"), name, value)
-            return
-        raise PermissionError(f"정답을 숨긴 셀에서 장치의 '{name}' 수정은 금지되어 있습니다.")
-
-
-def shuffled_box_masks(rng: np.random.Generator) -> Callable[[dict], list[np.ndarray]]:
-    """모의 셀의 분할 영상에서 상자 마스크만 이름 없이 추출해 순서를 섞어 돌려준다."""
-
-    def segment(shot: dict) -> list[np.ndarray]:
-        ids, labels = shot["seg"]
-        masks = [ids == k for k, v in labels.items() if "/Boxes/" in str(v)]
-        masks = [m for m in masks if np.count_nonzero(m) >= 15]
-        if not masks:
-            return []
-        order = rng.permutation(len(masks))
-        return [masks[int(i)] for i in order]
-
-    return segment
+PARK_TOL_RAD = math.radians(5.0)  # 비켜 있는 자세 허용 오차(rad)
+TURN_SETTLE_S = 0.5  # 턴테이블 명령이 끝나고 상자가 멈추기까지. 흐름의 턴테이블 촬영과 같은 시간이다.
+BELT_BAND_MM = 10.0  # 벨트 면 높이를 잴 때 쓰는 화소의 범위. 가장 낮은 상자(25mm)보다 낮고 보정 오차(2~3mm)보다 넓다.
 
 
 class _TrackedArm:
@@ -134,16 +95,13 @@ class TrackedCell:
         cfg: dict,
         segment: Callable[[dict], list[np.ndarray]],
         *,
-        rng: np.random.Generator | None = None,
-        depth_noise: bool = True,
         top_label: Callable[[dict, Box, np.ndarray], str | None] | None = None,
         person: Callable[[str, Box | None, str], None] | None = None,
     ) -> None:
         self._device = device
         self.cfg = cfg
         self._segment = segment
-        self._rng = np.random.default_rng(0) if rng is None else rng
-        self._depth_noise = bool(depth_noise)
+        self._rng = np.random.default_rng(0)  # 기운 면 찾기(RANSAC)용
         self._top_label = top_label
         self._person = person  # (이름, 마지막으로 아는 자세, 까닭)을 알리고, 사람이 치웠다고 하면 돌아오는 함수
 
@@ -160,6 +118,14 @@ class TrackedCell:
         a_half = float(area["width"]) / 2
         self._work_area = Region(np.array([[a_lo, -a_half], [a_hi, -a_half],
                                            [a_hi, a_half], [a_lo, a_half]], float), self.z0)
+
+        # 검출이 놓일 수 있는 면 (한 점, 법선). 뒤집기 받침은 벨트 앞 가장자리에서 먼 쪽으로 올라가는 경사판이다.
+        level = np.array([0.0, 0.0, self.z0]), np.array([0.0, 0.0, 1.0])
+        self._planes = {zone: [(np.array([0.0, 0.0, height]), level[1])] for zone, height in self._floors.items()}
+        if plate := cfg.get("flip_plate"):
+            slope = math.radians(plate.get("incline", 0))
+            edge = np.array([0.0, flip_edge_y(cfg), self.z0])
+            self._planes["plate"] = [(edge, np.array([0.0, math.sin(slope), math.cos(slope)])), level]
 
         belt = cfg["belt"]
         self._belt_speed = float(belt["speed"])
@@ -184,6 +150,9 @@ class TrackedCell:
         self._belt_start_tick = 0
         self._belt_goals: dict[str, np.ndarray] = {}
         self._turn_deg = 0.0
+        self._turned_tick = -math.inf
+        self._loaded: list[str] | None = None  # 처음 본 벨트 위 상자
+        self._blind_looks = 0  # 다시 찍어도 쓸 수 없었던 횟수(연속)
         self.turn_angle = 0.0
 
         self._pending_grip: tuple[str, str] | None = None
@@ -191,13 +160,15 @@ class TrackedCell:
         self._released_pending = False
 
         self.arms: dict[str, ArmPort] = {name: _TrackedArm(arm, self) for name, arm in device.arms.items()}
+        # 위 카메라를 가리지 않게 비켜 있는 자세
+        self._clear_q = {name: [arm.park_q] + ([arm.kin.expand(np.radians(view))] if (view := cfg[name].get("view_pose")) else [])
+                         for name, arm in device.arms.items()}
         self.meta: dict[str, dict] = {}
         self.park_slot: dict[str, int] = {}
         self.parking_yaw: float = float(getattr(device, "parking_yaw", 90.0))
         self.hidden_names: list[str] = []
         self.observed: dict[str, Box] = {}
         self.track_bodies: dict[str, str] = {}
-        self._loaded: list[str] | None = None
 
     @property
     def ledger(self) -> BoxLedger:
@@ -294,15 +265,14 @@ class TrackedCell:
             return "belt"
         return None
 
-    def _observe_now(self) -> tuple[str, ...]:
+    def _observe_now(self) -> bool:
+        """한 장 찍어 장부에 넣는다. 쓸 수 있는 영상이었으면 True."""
         if self.ticks <= self._last_ledger_tick:
             self._device.tick()
         tick = self._event_tick()
         shot = self._device.shoot("top", depth=True, segment=True)
         raw_depth = shot["depth"]
-        depth_mm = np.where(np.isfinite(raw_depth) & (raw_depth > 0), raw_depth * 1000.0, 0.0).astype(np.float32)
-        sigma = float(self.cfg.get("depth_sigma_scale", 1.0))
-        depth = perc.astra_noise(depth_mm, self._rng, sigma) if self._depth_noise and sigma > 0 else depth_mm
+        depth = np.where(np.isfinite(raw_depth) & (raw_depth > 0), raw_depth * 1000.0, 0.0).astype(np.float32)
         masks = [np.asarray(m, dtype=bool) for m in self._segment(shot)]
 
         surface = DepthSurface(depth, self._cam, min_box_face_mm2=self._min_face_mm2)
@@ -312,9 +282,15 @@ class TrackedCell:
 
         detections: list[Detection] = []
         if valid:
+            # 카메라 높이 보정이 몇 mm 어긋나도 같은 영상의 벨트 면에서 잰 높이로 상자를 잰다.
+            belt = surface.height[work_px & (np.abs(surface.height - self.z0) <= BELT_BAND_MM)]
+            if len(belt) >= perc.SLOT_DEPTH_MIN_PTS:
+                offset = float(np.median(belt)) - self.z0
+                depth[depth > 0] += offset
+                surface.height -= offset
             measured = []
             for i, m in enumerate(masks):
-                r = perc.measure(self._cam, depth, m, self.z0, rng=self._rng)
+                r = perc.measure(self._cam, depth, m, self.z0, rng=self._rng, top_median=True)
                 if r is None:
                     continue
                 zone = self._zone_of(r["xy"], self.z0 + float(r["top_h"]))
@@ -323,31 +299,50 @@ class TrackedCell:
                 r["mask_index"] = i
                 r["zone"] = zone
                 measured.append(r)
-            # 높이와 층은 그 구역의 바닥에서 잰다
-            for floor in sorted({self._floors[r["zone"]] for r in measured}, reverse=True):
-                group = [r for r in measured if self._floors[r["zone"]] == floor]
-                for r in group:
-                    r["top_h"] += self.z0 - floor
-                perc.classify(group, self.cfg | {"plane_height": floor}, cam=self._cam, depth=depth, masks=masks)
-                for f in group:
-                    pose = perc.perceived_box(f, "", self.cfg, floor)
+            if measured:
+                perc.identify(measured, self.cfg, [self._planes[f["zone"]] for f in measured],
+                              cam=self._cam, depth=depth, masks=masks)
+                for f in measured:
+                    pose = perc.perceived_box(f, "", self.cfg, self.z0)
                     mask = masks[f["mask_index"]]
                     label = self._top_label(shot, pose, mask) if self._top_label is not None else None
-                    detections.append(Detection(f["type"], pose, zone=f["zone"], top_label=label, mask=mask))
+                    detections.append(Detection(f["type"], pose, zone=f["zone"], top_label=label, mask=mask, sure=f["sure"]))
 
         obs = Observation(tick, tuple(detections), surface, self._work_area, valid=valid)
         names = self._ledger.observe(obs)
         self.observed = {n: self._ledger.box(n).pose for n in names} if valid else {}
-        return names
+        if names and self._loaded is None:
+            self._loaded = [n for n in names if self._ledger.box(n).zone == "belt"]
+        return valid
+
+    def _count_blind(self, usable: bool) -> None:
+        """다시 찍은 것까지 쓸 수 없는 일이 이어지면 흐름의 다른 카메라와 같은 횟수에서 멈춘다."""
+        self._blind_looks = 0 if usable else self._blind_looks + 1
+        if self._blind_looks >= CAMERA_DOWN_STREAK:
+            raise CameraDown("top", self._blind_looks)
 
     def look(self) -> None:
         self._belt_goals.clear()
-        names = self._observe_now()
-        if self._loaded is None and names:
-            self._loaded = [n for n in names if self._ledger.box(n).zone == "belt"]
+        self._count_blind(self._observe_now() or self._observe_now())
+
+    def look_from_view(self) -> None:
+        """빈 팔을 보는 자세로 비켜 처음 관측한 다음 대기 자세로 돌아간다."""
+        arms = [(arm, self._clear_q[name][1]) for name, arm in self.arms.items()
+                if len(self._clear_q[name]) > 1 and np.allclose(arm.target[:-1], arm.park_q)]
+        try:
+            for arm, q in arms:
+                arm.move(q)
+            if arms:
+                self.wait(0.2)
+            self.look()
+        finally:
+            for arm, _ in arms:
+                arm.park()
 
     def loaded_boxes(self) -> list[str]:
-        """처음 본 벨트 위 상자. 가려져 있던 상자는 나중에 보일 때 흐름이 더한다."""
+        """처음 본 벨트 위 상자 이름. 아직 본 적이 없으면 지금 본다."""
+        if self._loaded is None:
+            self.look()
         return list(self._loaded or ())
 
     # -- 동작 알림 --
@@ -385,7 +380,12 @@ class TrackedCell:
             self._sample_grip_contact(arm)
             self._released_pending = True
 
+    def _is_clear(self, arm: ArmPort, q) -> bool:
+        return any(float(np.max(np.abs(q - clear))) <= PARK_TOL_RAD for clear in self._clear_q[arm.name])
+
     def _after_arm_move(self, arm: ArmPort, *, parked: bool = False) -> None:
+        if not self._is_clear(arm, arm.target[:-1]):
+            self._ledger.disturb()  # 비켜 서는 것 말고 다른 곳으로 간 팔은 상자를 건드렸을 수 있다.
         if self._held is None or self._held[0] != arm.name:
             return
         if self._released_pending:
@@ -436,15 +436,18 @@ class TrackedCell:
             self._ledger.arm_touch(self._event_tick(), valid)
 
     # -- 확인 --
-    def _ready_to_observe(self) -> Verdict | None:
+    def _ready_to_observe(self, name: str) -> Verdict | None:
         if self._belt_dir != 0:
             return Verdict(Check.UNKNOWN, "벨트가 움직이는 중에는 관측으로 확인할 수 없습니다.")
+        if (self._has_track(name) and self._ledger.box(name).zone == "table"
+                and self.ticks - self._turned_tick < TURN_SETTLE_S * 60):
+            return Verdict(Check.UNKNOWN, "턴테이블이 멈추기 전에는 그 위 상자를 확인할 수 없습니다.")
         for arm in self.arms.values():
             try:
                 q = arm.joints()[:-1]
                 if not np.all(np.isfinite(q)):
                     return Verdict(Check.UNKNOWN, f"{arm.name} 관절 각도를 읽을 수 없습니다.")
-                if float(np.max(np.abs(q - arm.park_q))) > PARK_TOL_RAD:
+                if not self._is_clear(arm, q):
                     return Verdict(Check.UNKNOWN, f"{arm.name}이 비키지 않아 관측으로 확인할 수 없습니다.")
             except Exception:
                 return Verdict(Check.UNKNOWN, f"{arm.name} 관절 각도를 읽을 수 없습니다.")
@@ -472,64 +475,37 @@ class TrackedCell:
     def confirm(self, ask: Ask, name: str, *, arm: ArmPort | None = None) -> Verdict:
         if ask in (Ask.LIFTED, Ask.HELD):
             return self._confirm_jaw(ask, name, arm)
-        blocked = self._ready_to_observe()
+        blocked = self._ready_to_observe(name)
         if blocked is not None:
             return blocked
 
-        verdict = Verdict(Check.UNKNOWN, "확인 결과를 얻지 못했습니다.")
-        for attempt in range(2):
-            if attempt > 0:
-                self._device.tick()
-            self._observe_now()
-            if not self._has_track(name):
-                verdict = Verdict(Check.UNKNOWN, "장부에 없는 상자입니다.")
-                continue
-
-            if ask is Ask.PLACED:
-                lift = self._ledger.confirm_lift(name)
-                place = self._ledger.confirm_place(name)
-                if lift.check is Check.YES and place.check is Check.YES:
-                    return Verdict(Check.YES, f"{lift.reason} {place.reason}", lift.neighbors, self._ledger.box(name).pose)
-                if lift.check is Check.NO or place.check is Check.NO:
-                    neighbors = lift.neighbors if lift.check is Check.NO else ()
-                    reasons = " ".join(v.reason for v in (lift, place) if v.check is Check.NO)
-                    return Verdict(Check.NO, reasons, neighbors)
-                reasons = " ".join(v.reason for v in (lift, place) if v.check is Check.UNKNOWN)
-                verdict = Verdict(Check.UNKNOWN, reasons)
-            elif ask is Ask.ARRIVED:
-                if name in self._belt_goals:
-                    res = self._ledger.confirm_arrival(name, self._belt_goals[name])
-                    if res.check is Check.YES:
-                        self._belt_goals.pop(name, None)
-                        return Verdict(Check.YES, res.reason, res.neighbors, self._ledger.box(name).pose)
-                    if res.check is Check.NO:
-                        self._belt_goals.pop(name, None)
-                        return res
-                    verdict = res
-                else:
-                    pose = self._ledger.box(name).pose
-                    res = self._ledger.confirm_arrival(name, pose.center)
-                    if res.check is Check.YES:
-                        return Verdict(Check.YES, "이름이 확실하고 관측됩니다.", (), pose)
-                    verdict = Verdict(Check.UNKNOWN, res.reason)
-            elif ask is Ask.ROLLED:
-                res = self._ledger.confirm_top_changed(name)
-                if res.check is Check.YES:
-                    return Verdict(Check.YES, res.reason, res.neighbors, self._ledger.box(name).pose)
-                if res.check is Check.NO:
-                    pose = self._ledger.box(name).pose
-                    seen = self._ledger.confirm_arrival(name, pose.center).check is Check.YES
-                    return Verdict(Check.NO, res.reason, res.neighbors, pose if seen else None)
-                verdict = res
-            elif ask is Ask.EXITED:
-                res = self._ledger.remove(self._last_ledger_tick, name, self._exit_region)
-                if res.check is Check.YES:
-                    self._belt_goals.pop(name, None)
-                    return res
-                if res.check is Check.NO:
-                    return res
-                verdict = res
+        verdict, usable = Verdict(Check.UNKNOWN, "확인 결과를 얻지 못했습니다."), False
+        for _ in range(2):
+            usable |= self._observe_now()
+            verdict = self._answer(ask, name)
+            if verdict.check is not Check.UNKNOWN:
+                break
+        self._count_blind(usable)
         return verdict
+
+    def _answer(self, ask: Ask, name: str) -> Verdict:
+        """방금 본 것으로 답한다. 장부의 판단에 본 자세를 붙인다."""
+        if not self._has_track(name):
+            return Verdict(Check.UNKNOWN, "장부에 없는 상자입니다.")
+        pose = self._ledger.box(name).pose
+        if ask is Ask.PLACED:
+            return self._ledger.confirm_placed(name)
+        if ask is Ask.EXITED:
+            return self._ledger.remove(self._last_ledger_tick, name, self._exit_region)
+        if ask is Ask.ARRIVED:
+            goal = self._belt_goals.get(name)
+            res = self._ledger.confirm_arrival(name, pose.center if goal is None else goal)
+            if res.check is not Check.UNKNOWN:
+                self._belt_goals.pop(name, None)
+            return replace(res, pose=pose) if res.check is Check.YES else res
+        res = self._ledger.confirm_top_changed(name)
+        # 굴렸는지 몰라도 상자가 예상한 자리에 보이면 자세를 붙인다. 흐름은 이 자세로 손목 카메라를 보낸다.
+        return replace(res, pose=pose) if self._ledger.seen_near_plan(name) else res
 
     # -- 벨트 · 턴테이블 · 장치 위임 --
     def _flush_belt(self) -> None:
@@ -558,8 +534,8 @@ class TrackedCell:
         self._device.turn_to(deg)
         delta = float(deg) - self._turn_deg
         self._turn_deg = float(deg)
+        self._turned_tick = self.ticks
         if abs(delta) > 1e-9 and (table := self.cfg.get("turntable")):
-            # 턴테이블 위 상자가 있을 때만 장부에 회전 사건을 기록한다.
             if any(t.zone == "table" for t in self._ledger._tracks.values()):
                 pivot = np.array([*table["center_xy"], self._floors["table"]], float)
                 self._ledger.turntable_rotate(self._event_tick(), pivot, math.radians(delta))
@@ -568,7 +544,10 @@ class TrackedCell:
         return bool(self._device.has_camera(name))
 
     def shoot(self, cam: str, depth: bool = False, segment: bool = False, subframes: int = 16, res=None) -> dict:
-        return self._device.shoot(cam, depth=depth, segment=segment, subframes=subframes, res=res)
+        """영상만 넘긴다. 시뮬레이션 장치의 분할에는 정답 이름이 들어 있어 빼고 준다."""
+        shot = dict(self._device.shoot(cam, depth=depth, segment=segment, subframes=subframes, res=res))
+        shot.pop("seg", None)
+        return shot
 
     def camera_model(self, cam: str) -> dict:
         return self._device.camera_model(cam)

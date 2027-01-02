@@ -72,13 +72,14 @@ class FallingBoxTests(unittest.TestCase):
     def cells(self, exit_by, faults=()):
         from config import load_config
         from mock_cell import MockCell
-        from tracked_cell import BlindDevice, TrackedCell, shuffled_box_masks
+        from mock_device import BlindDevice, shuffled_box_masks
+        from tracked_cell import TrackedCell
 
         cfg = load_config("workcell_line.yaml")
         cfg["pile"], cfg["belt"]["exit_by"] = self.PILE, exit_by
         raw = MockCell(cfg, faults, falls_off=True)
         rng = np.random.default_rng(5)
-        return cfg, raw, TrackedCell(BlindDevice(raw), cfg, shuffled_box_masks(rng), rng=rng)
+        return cfg, raw, TrackedCell(BlindDevice(raw), cfg, shuffled_box_masks(rng))
 
     def test_box_falls_when_its_center_passes_the_end(self):
         _, raw, _ = self.cells("whole")

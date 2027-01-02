@@ -25,7 +25,7 @@ from real.motion import BeltCalibration, FirmwareInfo, MotionController, MotionS
 from so101_io import FIELDS, JointMap
 from test_real_arms import FakeFollower, FakeTime
 from test_real_motion import FakeArduinoSerial, _fast_config
-from tracked_cell import shuffled_box_masks
+from mock_device import shuffled_box_masks
 
 UNITS = 4096 / 360  # 서보 눈금/도
 ENCODER_STEPS = True  # 끄면 눈금으로 반올림하지 않는다 (결과 차이가 눈금 때문인지 가를 때)

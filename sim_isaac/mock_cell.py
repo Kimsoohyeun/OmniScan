@@ -355,6 +355,17 @@ class MockCell(GroundTruthConfirmation):
                 return min(0.0, abs(inner) - (points[:, 1] * side).max()) * side
         return 0.0
 
+    def _supporters(self, name):
+        """이 상자를 받치고 있는 상자들. 받침의 받침까지 넣는다."""
+        found, todo = set(), [name]
+        while todo:
+            b = self._boxes[todo.pop()]
+            below = {n for n in self._active if n not in found and n != b.id and self._boxes[n].top <= b.bottom + 4
+                     and self._boxes[n].top > b.bottom - 4 and _sep_axis_overlap(b.footprint(), self._boxes[n].footprint(), -1.5)}
+            found |= below
+            todo += below
+        return found
+
     def _lower(self, b, excluded=(), dropped=False):
         dz = self._support(b, excluded, dropped) + 1 - b.bottom
         self._boxes[b.id] = replace(b, center=b.center + [0, 0, dz]) if abs(dz) > 1e-6 else b
@@ -445,7 +456,10 @@ class MockCell(GroundTruthConfirmation):
             return
         if fault and fault.kind in ("함께 들림", "다른 상자를 집음"):
             others = [n for n in self._active if n != name and n not in held]
-            other = fault.other or min(others, key=lambda n: np.linalg.norm(self.box(n).center - self.box(name).center), default=None)
+            # 목표를 받치는 상자만 빼 가면 목표가 그 자리로 그대로 내려앉는다. 실제로는 일어날 수 없다.
+            below = self._supporters(name) if fault.kind == "다른 상자를 집음" else ()
+            other = fault.other or min((n for n in others if n not in below),
+                                       key=lambda n: np.linalg.norm(self.box(n).center - self.box(name).center), default=None)
             if other in others:
                 self._bind(arm, other, hand, stop)
                 if fault.kind == "다른 상자를 집음":

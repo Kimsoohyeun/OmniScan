@@ -324,6 +324,36 @@ class LedgerTest(unittest.TestCase):
                 self.assertEqual(result.neighbors, (neighbor,))
                 self.assertTrue(ledger.box(neighbor).certain)
 
+    def test_neighbor_carried_back_near_its_place(self):
+        """목표와 함께 들려 돌면 이웃이 제자리에서 몇 mm 떨어진 곳에 내려앉을 수 있다."""
+        turned = np.array([[0, 1, 0], [-1, 0, 0], [0, 0, 1]], float)  # -90도
+        for spot, check in (((76, -10), Check.NO), ((84, -18), Check.YES)):  # 함께 돈 자리, 반대쪽으로 살짝 밀린 자리
+            with self.subTest(spot=spot):
+                world = World(target=detection(0), neighbor=small(80, -14), far=detection(300))
+                ledger, (target, neighbor, _) = self.carry(
+                    world, detection(90, y=70, rot=turned), {"neighbor": small(*spot)})
+                result = ledger.confirm_lift(target)
+                self.assertIs(result.check, check)
+                self.assertEqual(result.neighbors, (neighbor,))
+
+    def test_neighbor_carried_with_a_short_move(self):
+        """목표를 조금만 옮겨도 함께 들린 이웃은 알아보고, 다른 쪽으로 밀린 이웃과는 구분한다."""
+        for spot, check in (((90, 12), Check.NO), ((97, -7), Check.YES)):
+            with self.subTest(spot=spot):
+                world = World(target=detection(0), neighbor=detection(90), far=detection(300))
+                ledger, (target, neighbor, _) = self.carry(
+                    world, detection(0, y=12), {"neighbor": detection(*spot)})
+                result = ledger.confirm_lift(target)
+                self.assertIs(result.check, check, result.reason)
+                self.assertEqual(result.neighbors, (neighbor,))
+
+    def test_partly_seen_neighbor_carried_with_a_short_move(self):
+        """종류가 불확실한 이웃은 깊이가 대부분 그대로여도 목표와 같이 움직였으면 제자리라고 하지 않는다."""
+        world = World(target=detection(0), neighbor=replace(detection(90), sure=False), far=detection(300))
+        ledger, (target, *_) = self.carry(
+            world, detection(0, y=8), {"neighbor": replace(detection(90, 8), sure=False)})
+        self.assertIs(ledger.confirm_lift(target).check, Check.UNKNOWN)
+
     def test_leaning_neighbor_falls_after_pick(self):
         world = World(target=detection(0), lean=detection(66, z=42, kind="long", size=(100, 40, 30), rot=lean(35)))
         ledger, (target, neighbor) = self.carry(
