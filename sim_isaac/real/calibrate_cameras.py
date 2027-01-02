@@ -4,7 +4,8 @@
     python -m real.calibrate_cameras board --out out/boards
     python -m real.calibrate_cameras lens top --config real/cameras.yaml --board large
     python -m real.calibrate_cameras pose top --config real/cameras.yaml --board large \\
-        --fit live@-118,-30,43,90,up --fit live@80,-30,73,90,up --check live@-20,-30,43,90,up
+        --fit live@-118,-51,43,90,up --fit live@80,-51,73,90,up \\
+        --fit live@-118,-51,73,87,up --check live@-20,-51,43,90,up
     python -m real.calibrate_cameras wrist wrist --config real/cameras.yaml --dataset out/wrist.json
 """
 
@@ -30,6 +31,8 @@ import yaml
 from real.cameras import CameraConfigError, CameraError, CameraManager, has_complete_intrinsics, load_camera_config
 
 A4_MM = (210.0, 297.0)
+A4_PATTERN_TOP_MM = 24.0
+A4_PATTERN_AREA_HEIGHT_MM = 228.0
 SCALE_BAR_MM = 100.0
 MIN_CORNERS = 6
 DEFAULT_DPI = 254  # 10 px/mm (mm 정수 치수에 반올림 오차 0)
@@ -124,7 +127,7 @@ def render_board_page(spec: BoardSpec, dpi: int = DEFAULT_DPI) -> np.ndarray:
     raw_pat = board.generateImage((spec.cols * sq_px, spec.rows * sq_px), marginSize=0, borderBits=1)
     pattern = raw_pat if raw_pat.shape[:2] == (bh, bw) else cv2.resize(raw_pat, (bw, bh), interpolation=cv2.INTER_AREA)
     ox = (pw - bw) // 2
-    oy = int(round(24.0 * ppm)) + max(0, (int(round(228.0 * ppm)) - bh) // 2)
+    oy = int(round(A4_PATTERN_TOP_MM * ppm)) + max(0, (int(round(A4_PATTERN_AREA_HEIGHT_MM * ppm)) - bh) // 2)
     page[oy : oy + bh, ox : ox + bw] = cv2.cvtColor(pattern, cv2.COLOR_GRAY2RGB)
 
     # 외곽 안내선, 원점 O/+X/+Y 화살표, 중심 눈금선 (패턴 밖 여백에 그려 검출 방해 방지)

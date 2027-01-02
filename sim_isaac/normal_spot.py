@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 import numpy as np
 
 from arm_motion import park_q
+from arm_stands import stand_blocks
 from cell_logic import Box, _sep_axis_overlap
 from incline import flip_edge_y, in_normal_spot, side_guides, spot_z
 from place_path import CLEAR_ABOVE, release_offset
@@ -112,6 +113,8 @@ class SpotPlanner:
         self._known: dict = {}
         # 지나가는 높이: 든 상자 바닥이 구역 둘레의 가장 높은 물체보다 위
         self.over = max([cfg["plane_height"], *(b.center[2] + (np.abs(b.rot) @ b.size / 2)[2] for b in self.blocks)])
+        # 받침 옆으로 지나갈 수 있으므로 받침의 높이를 정상 자리의 수직 진입 높이에 더하지 않는다.
+        self.blocks += stand_blocks(cfg, "arm1") + stand_blocks(cfg, "arm2")
         boxes = collision_boxes(self.trim, self.thickness)
         self.links = [(n, np.array(c, float), np.eye(3), np.array(s, float) / 2)
                       for n in ("upper_arm_link", "lower_arm_link", "wrist_link") for _, c, s, _ in boxes[n]]

@@ -77,3 +77,82 @@ def high_place_candidates(kin, tcp, release, start, cur_yaw, goal, yaw, held, of
     # (예: x=105에서 fy=+90도는 z=105mm까지만 닿아 2층 더미를 밀어 버리지만 fy=-90도/0도는 z=160~170mm까지 올라간다)
     candidates.sort(key=lambda c: (-round(min(c[4][2], c[5][2]) / 5), -round(c[4][2] / 5), c[6]))
     return candidates
+
+
+def _descend_heights(hi: float, lo: float, step: float = 5.0) -> list[float]:
+    """hi에서 lo까지 step 간격으로 내린 높이 목록. lo는 끝에 포함한다."""
+    if hi < lo - 1e-9:
+        return []
+    out = []
+    z = hi
+    while z > lo + 1e-6:
+        out.append(z)
+        z -= step
+    out.append(lo)
+    return out
+
+
+def stand_place_candidates(kin, tcp, release, start, start_q, cur_yaw, goal, yaw, held,
+                           box_size, box_in_grip, held_h: float, turns, want: float, side_z: float,
+                           stands, *, prefer_high: bool = False):
+    """받침 설정이 있을 때 경로가 지나는 받침 윗면 위로 넘어가는 운반·놓기 후보를 고른다.
+    받침을 넘는 높이에 닿지 못하는 손가락 방향은 후보에서 뺀다. 하나도 남지 않으면 부르는 쪽이 Unreachable을 낸다
+    (받침에 부딪힐 것을 알면서 낮게 지나가지 않는다)."""
+    from arm_stands import stand_clear_z
+
+    offset = box_in_grip[:3, 3]
+    min_z = min(float(start[2]), float(goal[2]))
+    candidates = []
+    for turn in turns:
+        finger_yaw = math.remainder(yaw - held + turn, 2 * math.pi)
+        point = goal - rot_z(finger_yaw) @ offset
+        release_tcp = release(point, finger_yaw)
+        if release_tcp is None:
+            continue
+        solve = lambda p, fy=finger_yaw: kin.solve_down(p, fy, tcp)  # noqa: E731
+        if solve(point) is None:
+            continue
+        stand_bottom = stand_clear_z(stands, kin, tcp, box_size, box_in_grip, start, point, finger_yaw, start_q=start_q)
+        stand_carry = None if stand_bottom is None else stand_bottom + held_h
+        cand_want = want if stand_carry is None else max(want, stand_carry)
+        floor_z = max(float(point[2]) + 10.0, side_z)
+        dyaw = abs(math.remainder(finger_yaw - cur_yaw, 2 * math.pi))
+
+        def arc_ok(z_start: float, z_end: float) -> bool:
+            lift_p, above_p = np.array([*start[:2], z_start]), np.array([*point[:2], z_end])
+            return (solve(lift_p) is not None and solve(above_p) is not None
+                    and all(solve(p) is not None for p in arc_points(kin, lift_p, above_p)))
+
+        found = None
+        for z in _descend_heights(cand_want, floor_z if stand_carry is None else max(floor_z, stand_carry)):
+            if arc_ok(z, z):
+                found = (np.array([*start[:2], z]), np.array([*point[:2], z]))
+                break
+        if found is None and prefer_high:
+            c_start, c_end = cand_want, cand_want
+            floor_start = min(float(start[2]), float(point[2]) + 10.0)
+            while c_start > floor_start and solve([*start[:2], c_start]) is None:
+                c_start -= 5
+            while c_end > point[2] + 10 and solve([*point[:2], c_end]) is None:
+                c_end -= 5
+            while not arc_ok(c_start, c_end):
+                if c_end > point[2] + 10 and c_end >= c_start:
+                    c_end -= 5
+                elif c_start > min_z + 5:
+                    c_start -= 5
+                elif c_end > point[2] + 10:
+                    c_end -= 5
+                else:
+                    c_start = None
+                    break
+            if c_start is not None and (stand_carry is None or min(c_start, c_end) >= stand_carry - 1e-6):
+                found = (np.array([*start[:2], c_start]), np.array([*point[:2], c_end]))
+        if found is None:
+            continue
+        lift, above = found
+        candidates.append((finger_yaw, point, release_tcp, solve, lift, above, dyaw))
+    if prefer_high:
+        candidates.sort(key=lambda c: (-round(min(c[4][2], c[5][2]) / 5), -round(c[4][2] / 5), c[6]))
+    else:
+        candidates.sort(key=lambda c: c[6])
+    return candidates

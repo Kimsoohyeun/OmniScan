@@ -26,11 +26,21 @@ SIM_ISAAC = Path(__file__).resolve().parents[1]
 if str(SIM_ISAAC) not in sys.path:
     sys.path.insert(0, str(SIM_ISAAC))
 
+from arm_stands import stand_blocks
+from config import load_config
+from incline import flip_edge_y, side_guides, side_rails
 from real import calibrate_cameras as cc
 from real import cameras as rc
 
 
 # ---- 합성 ChArUco 영상 렌더러 (물리 투영 + 렌즈 왜곡 + 센서 잡음) ----
+
+
+def _a4_from_pattern() -> tuple[np.ndarray, np.ndarray]:
+    """ChArUco 무늬 중심에서 본 A4 중심과 네 귀퉁이."""
+    w, h = cc.A4_MM
+    center = np.array([0.0, h / 2 - (cc.A4_PATTERN_TOP_MM + cc.A4_PATTERN_AREA_HEIGHT_MM / 2), 0.0])
+    return center, center + np.array([[x, y, 0.0] for x in (-w / 2, w / 2) for y in (-h / 2, h / 2)])
 
 
 def _rot_xyz(rx_deg: float, ry_deg: float, rz_deg: float) -> np.ndarray:
@@ -426,11 +436,47 @@ class RealCalibrationTest(unittest.TestCase):
         k_true = np.array([[554.0, 0.0, 319.5], [0.0, 554.0, 239.5], [0.0, 0.0, 1.0]], dtype=np.float64)
         dist_true = np.array([-0.12, 0.04, 0.0, 0.0, 0.0], dtype=np.float64)
         intr = {"fx": 554.0, "fy": 554.0, "cx": 319.5, "cy": 239.5, "dist": dist_true.tolist()}
-        eye = np.array([0.0, 60.0, 600.0])
-        r_c2w = _cam_rot_from_look_up(np.array([0.0, 0.0, -1.0]), np.array([0.0, 1.0, 0.0]))
+        cfg = load_config("workcell_real_setup.yaml")
+        top = cfg["cameras"]["top"]
+        eye = np.asarray(top["eye"], float)
+        r_c2w = _cam_rot_from_look_up(np.subtract(top["target"], eye), np.asarray(top["up"], float))
         spec = cc.effective_board("large")
         tex = _build_board_texture(spec)
-        places = [cc.BoardPlacement(c, y, "up") for c, y in (((-118.0, -30.0, 43.0), 90.0), ((80.0, -30.0, 73.0), 90.0), ((-118.0, -30.0, 73.0), 75.0), ((-20.0, -30.0, 43.0), 90.0))]
+        places = [cc.BoardPlacement(c, y, "up") for c, y in (
+            ((-118.0, -51.0, 43.0), 90.0), ((80.0, -51.0, 73.0), 90.0),
+            ((-118.0, -51.0, 73.0), 87.0), ((-20.0, -51.0, 43.0), 90.0),
+        )]
+        page_center, page = _a4_from_pattern()
+        z0 = cfg["plane_height"]
+        stands = stand_blocks(cfg, "arm1") + stand_blocks(cfg, "arm2")
+        guides_and_rails = side_guides(cfg["belt"], z0) + side_rails(cfg["belt"], z0)
+        plate = cfg["flip_plate"]
+        run = flip_edge_y(cfg) - (plate["center_xy"][1] - plate["size"][1] / 2)
+        max_belt_obstacle = max(z0 + run * math.tan(math.radians(plate["incline"])),
+                                *(c[2] + size[2] / 2 for c, size in guides_and_rails))
+        for place in places:
+            r_b2w, _ = cc.board_to_cell_transform(spec, place)
+            corners = page @ r_b2w.T + place.center_mm
+            # 판 전체가 가이드·강재 턱·뒤집기 받침 위, 두 합판 받침의 앞쪽에 있어야 한다.
+            self.assertGreater(z0 + place.center_mm[2] - 3, max_belt_obstacle)
+            self.assertGreater(min(b.y[0] for b in stands) - corners[:, 1].max(), 6)
+            x, y, _ = place.center_mm
+            support = np.array([[x - 65, 0], [x + 130, 0], [min(x, 10), -115]], dtype=np.float32)
+            actual_center = np.asarray(place.center_mm) + r_b2w @ page_center
+            self.assertGreater(cv2.pointPolygonTest(support, tuple(actual_center[:2]), True), 0)
+            for index, sxy in enumerate(support):
+                for sx, sy in (sxy + [dx, dy] for dx in (-10, 10) for dy in (-10, 10)):
+                    local = ((np.array([sx - x, sy - y, 0.0]) @ r_b2w) - page_center)[:2]
+                    self.assertTrue(np.all(np.abs(local) < (105, 148.5)), (place, local))
+                    if index < 2:
+                        self.assertLess(abs(sx - cfg["belt"]["center_x"]), cfg["belt"]["length"] / 2)
+                        self.assertLess(abs(sy), cfg["belt"]["width"] / 2)
+                    else:
+                        self.assertLess(sx, plate["center_xy"][0] - plate["size"][0] / 2)
+                        self.assertLess(sy, -cfg["belt"]["width"] / 2 - cfg["belt"]["side_rail_mm"][0])
+            # 보정한 뒤에도 A4 네 귀퉁이가 화면 안에 남는다.
+            px, _ = cv2.projectPoints((corners - eye) @ r_c2w, np.zeros(3), np.zeros(3), k_true, np.zeros(5))
+            self.assertTrue(np.all((px > 2) & (px < np.array(res) - 2)), px)
 
         def shoot(place: cc.BoardPlacement, off, rng) -> np.ndarray:
             real = cc.BoardPlacement(tuple(np.asarray(place.center_mm) + off), place.yaw_deg + float(rng.normal(0, 0.5)), "up")
@@ -440,6 +486,10 @@ class RealCalibrationTest(unittest.TestCase):
         for seed in range(3):
             rng = np.random.default_rng(seed)
             shots = [(shoot(p, rng.normal(0, 1.0, 3), rng), p) for p in places]
+            for image, _ in shots:
+                detected = cc.detect_board(image, spec)
+                self.assertIsNotNone(detected)
+                self.assertEqual(len(detected["ids"]), (spec.cols - 1) * (spec.rows - 1))
             out = cc.calibrate_fixed_pose(shots[:3], shots[3:], spec, intr)
             self.assertTrue(out["ok"], out["reasons"])
             self.assertLess(float(np.linalg.norm(np.asarray(out["pose"]["eye"]) - eye)), 6.0)
@@ -447,6 +497,39 @@ class RealCalibrationTest(unittest.TestCase):
         # 한 자리를 12mm 잘못 적으면 저장하지 않는다
         shots[1] = (shoot(places[1], np.array([0.0, 12.0, 0.0]), rng), places[1])
         self.assertFalse(cc.calibrate_fixed_pose(shots[:3], shots[3:], spec, intr)["ok"])
+
+    def test_assist_example_keeps_the_entire_board_in_view(self) -> None:
+        cfg = load_config("workcell_real_setup.yaml")
+        assist = cfg["cameras"]["assist"]
+        stands = stand_blocks(cfg, "arm1")
+        res = tuple(n // 2 for n in assist["resolution"])
+        w, h = res
+        focal = w / 2 / math.tan(math.radians(assist["hfov"] / 2))
+        k = np.array([[focal, 0, (w - 1) / 2], [0, focal, (h - 1) / 2], [0, 0, 1]], dtype=float)
+        dist = np.zeros(5)
+        eye = np.array(assist["eye"], float)
+        r_c2w = _cam_rot_from_look_up(np.subtract(assist["target"], eye), np.array([0, 0, 1]))
+        spec = cc.effective_board("large")
+        texture = _build_board_texture(spec)
+        _, page = _a4_from_pattern()
+        rng = np.random.default_rng(13)
+        shots = []
+        for center, yaw in (((-118, -51, 43), 90), ((-118, -51, 73), 87), ((-145, -51, 63), 93), ((-112, -51, 53), 90)):
+            place = cc.BoardPlacement(center, yaw, "up")
+            r_b2w, t_b2w = cc.board_to_cell_transform(spec, place)
+            world = page @ r_b2w.T + center
+            self.assertGreater(min(b.y[0] for b in stands) - world[:, 1].max(), 5.8)
+            corners = (world - eye) @ r_c2w
+            px, _ = cv2.projectPoints(corners, np.zeros(3), np.zeros(3), k, dist)
+            self.assertTrue(np.all((px > 2) & (px < np.array(res) - 2)), px)
+            pixels = _render_board_image(texture, res, k, dist, r_c2w.T @ r_b2w, r_c2w.T @ (t_b2w - eye), rng, noise_sigma=2.0)
+            found = cc.detect_board(pixels, spec)
+            self.assertIsNotNone(found)
+            self.assertEqual(len(found["ids"]), 24)
+            shots.append((pixels, place))
+        intr = {"fx": focal, "fy": focal, "cx": k[0, 2], "cy": k[1, 2], "dist": dist.tolist()}
+        result = cc.calibrate_fixed_pose(shots[:3], shots[3:], spec, intr)
+        self.assertTrue(result["ok"], result["reasons"])
 
     def test_live_capture_keeps_photos_and_asks_again(self) -> None:
         """장수를 채워도 조건이 남으면 더 찍고, 찍은 사진은 거절돼도 남는다. 판이 안 보이면 같은 자리를 다시 찍는다."""

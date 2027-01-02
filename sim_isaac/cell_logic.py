@@ -493,11 +493,12 @@ class ShowPose:
 
 def show_pose(arm, tcp, box_in_grip: np.ndarray, size, face: str, cam: dict, keep_above: float,
               keep_out: list[tuple[np.ndarray, float, float]], min_px: float = 2.2, min_dist: float = 150.0,
-              max_roll: float = 10.0, grid=None) -> ShowPose | None:
+              max_roll: float = 10.0, grid=None, pose_clear=None) -> ShowPose | None:
     """든 박스의 face가 카메라를 가장 똑바로 보는 팔 자세.
 
     box_in_grip: 잡는 점 좌표계에서 본 박스 자세 (4, 4). cam: eye, look, up, hfov, res
     keep_above: 박스의 가장 낮은 꼭짓점이 이보다 높아야 한다. keep_out: 박스가 들어가면 안 되는 원기둥 (가운데, 반지름, 윗면)
+    pose_clear: 자세와 든 박스의 자세를 받아 고정물과 떨어졌는지 검사하는 함수.
     max_roll: 잡는 점 y축(두 손가락을 잇는 선과 그리퍼 방향에 수직)이 수평에서 벗어나도 되는 각(도).
       40mm를 잡으면 움직이는 턱이 기울어 선으로 닿으므로, 박스는 두 손가락을 잇는 선을 축으로 쉽게 돈다.
       y축이 수평이면 박스 무게가 그 축을 돌리지 않는다 (Isaac에서 이 제한 없이 38도 돌아감)
@@ -536,6 +537,8 @@ def show_pose(arm, tcp, box_in_grip: np.ndarray, size, face: str, cam: dict, kee
                         if px.min() < 20 or px[:, 0].max() > cam["res"][0] - 20 or px[:, 1].max() > cam["res"][1] - 20:
                             continue
                         if best is None or view[3] < best.angle:
+                            if pose_clear is not None and not pose_clear(q, box):
+                                continue
                             best = ShowPose(q, np.array([x, y, z]), view[2], view[3], view[4])
     return best
 
