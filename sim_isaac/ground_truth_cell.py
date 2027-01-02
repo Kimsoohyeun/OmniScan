@@ -32,9 +32,10 @@ class GroundTruthConfirmation:
     def touched(self, names: tuple[str, ...]) -> None:
         """시뮬레이션은 접촉을 자체적으로 처리한다."""
 
-    def ask_person(self, name: str, why: str) -> None:
+    def ask_person(self, name: str, why: str, *, also: tuple[str, ...] = ()) -> None:
         """사람이 바로 치운 것으로 본다."""
-        self.put_away(name)
+        for each in (name, *also):
+            self.put_away(each)
 
     def hand_over(self, arm: ArmPort, name: str, why: str, open_angle: float) -> bool:
         """받아 줄 사람이 없다. 흐름이 하던 대로 손을 벌린다."""

@@ -19,7 +19,7 @@ from box_model import barcode_scale
 from ground_truth_cell import GroundTruthConfirmation
 from cell_logic import Box, _sep_axis_overlap
 from config import box_size, known_products, product_size
-from incline import belt_center, desk_z, flip_edge_y, geometry, input_area, resting_z, side_guides
+from incline import belt_center, desk_z, flip_edge_y, geometry, input_area, resting_z, side_guides, table_z, tray_z
 from mock_render import Frame, Solid, fixtures, textures
 from so101 import (FIXED_FINGER_X, PUSHER_X, So101, collision_boxes, finger_spec,
                    finger_tip_z, hand_parts, jaw_angle, jaw_origin, rot_z, rpy_matrix)
@@ -313,9 +313,12 @@ class MockCell(GroundTruthConfirmation):
         rail, drop = self.cfg["belt"].get("side_rail_mm", (0, 0))
         if rail and self._on_belt(b, rail, feed=True) and abs(y) > self._belt_bounds[2]:
             return self.z0 - drop  # 가운데가 고무면을 벗어나면 낮은 강재 턱에 걸친다
-        if self._on_belt(b, min(self.cfg["belt"].get("side_ledge_mm", 0), 10), feed=True) or self._on_table(b) or any(
-                self._center_in(b, t["xy"], iso["size"]) for t in iso.get("trays", ())):
+        if self._on_belt(b, min(self.cfg["belt"].get("side_ledge_mm", 0), 10), feed=True):
             return self.z0
+        if self._on_table(b):
+            return table_z(self.cfg)
+        if any(self._center_in(b, t["xy"], iso["size"]) for t in iso.get("trays", ())):
+            return tray_z(self.cfg)
         plate = self.cfg.get("flip_plate")
         if plate and self._center_in(b, plate["center_xy"], plate["size"]):
             beta = math.radians(plate.get("incline", 0))
@@ -543,11 +546,11 @@ class MockCell(GroundTruthConfirmation):
 
     def turn_to(self, deg):
         if (table := self.cfg.get("turntable")) and self._turn != deg:
-            center = np.array([*table["center_xy"], self.z0])
+            center = np.array([*table["center_xy"], table_z(self.cfg)])
             rot = rot_z(math.radians(deg - self._turn))
             held = self._held_names()
             for b in self._boxes.values():
-                if b.id not in held and abs(b.bottom - self.z0) < 4 and self._on_table(b):
+                if b.id not in held and abs(b.bottom - center[2]) < 4 and self._on_table(b):
                     self._boxes[b.id] = replace(b, center=center + rot @ (b.center - center), rot=rot @ b.rot)
         if self._last_turn_tick + 1 == self.ticks and self._turn_command is not None:
             self._turn_command["goal"] = float(deg)

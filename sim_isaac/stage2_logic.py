@@ -733,7 +733,7 @@ class OneGripPlan:
     action:
       - "direct_turntable": 내려놓지 않고 바로 턴테이블로 옮겨 Stage 3 시작
       - "direct_tray": 내려놓지 않고 바로 Arm 2 격리 트레이로 옮김 (다시 올린 예외 상자)
-      - "direct_exit": 내려놓지 않고 벨트 하류 배출 자리에 바로 놓음 (정상)
+      - "direct_exit": 내려놓지 않고 벨트 하류 배출 자리(정상 자리를 켰으면 그 자리)에 바로 놓음 (정상)
       - "place_scan": 스캔 지점에 놓은 뒤 정상 배출 처리
       - "place_scan_then_stage3": 스캔 지점에 내려놓고 기존 stage3 규칙 수행 (턴테이블 사용 중·긴 상자·Arm 1 트레이)
     """
@@ -775,6 +775,7 @@ def plan_one_grip(
     inspect_code_unrollable: bool,
     inspect_found_new_code: bool,
     can_place_exit: bool,
+    exit_to_spot: bool = False,
     tray_map: dict[str, str] | None = None,
     tray_arm: dict[str, str] | None = None,
 ) -> OneGripPlan:
@@ -786,6 +787,8 @@ def plan_one_grip(
     trays = tray_map or DEFAULT_TRAY_MAP
     arms = tray_arm or DEFAULT_TRAY_ARM
 
+    if result == "normal" and exit_to_spot:
+        return OneGripPlan("direct_exit", "정상 상자를 책상 위 정상 자리에 바로 놓음")
     if result == "normal":
         can_direct_exit = code_on_top or (inspect_found_new_code and inspect_code_unrollable)
         if can_direct_exit and can_place_exit:
@@ -823,6 +826,7 @@ def run_one_grip_flow(
     turntable_gap: float,
     reinducted: bool,
     can_place_exit_fn,
+    exit_to_spot: bool = False,
 ) -> dict:
     """one-grip 켜짐 상태에서 검사 카메라 촬영 → 판정 → 직접 이동/내려놓기 전체 분기.
 
@@ -862,7 +866,7 @@ def run_one_grip_flow(
     box_in_grip, yaw0, turns = held
 
     table_busy = ops.is_table_busy()
-    can_exit = bool(can_place_exit_fn(name, box_in_grip, yaw0, turns)) if verdict["result"] == "normal" else False
+    can_exit = bool(can_place_exit_fn(name, box_in_grip, yaw0, turns)) if verdict["result"] == "normal" and not exit_to_spot else False
     plan = plan_one_grip(
         verdict,
         dims=dims,
@@ -873,6 +877,7 @@ def run_one_grip_flow(
         inspect_code_unrollable=inspect_code_unrollable,
         inspect_found_new_code=inspect_found_new_code,
         can_place_exit=can_exit,
+        exit_to_spot=exit_to_spot,
     )
 
     if plan.action == "direct_turntable":

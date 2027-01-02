@@ -5,6 +5,8 @@
 | 파일 | 설명 | 출처 | 커밋 | 날짜 | 크기 |
 | --- | --- | --- | --- | --- | --- |
 | [cad_layout_clearance.png](cad_layout_clearance.png) | 발주 v2와 최종 배치의 전체 평면, 05·16 모서리 및 12a 높이판 | CAD 명목 배치 | 이 변경 | 2026-12-23 | 166 KB |
+| [normal_spot_where.png](normal_spot_where.png) | 바닥판 전체에서 정상 상자를 놓는 자리가 어디인지 위에서 본 배치도 (설계 치수, 실물에서 잰 것 아님) | workcell_real_setup.yaml | 이 변경 | 2026-12-27 | 90 KB |
+| [normal_spot_map.png](normal_spot_map.png) | 정상 상자를 내려놓는 책상 위 구역과, 상자 크기마다 고른 자리·가장 좁은 틈 (시뮬레이션 계산) | `normal_spot.py` 계산, workcell_real_setup.yaml | 이 변경 | 2026-12-24 | 110 KB |
 | [flip_inside.png](flip_inside.png) | 박스를 앞뒤로 넘길 때 속 물건(공과 네모)이 쏠리는 모습 | box_motion_test.py --flip | 1fd12bf | 2026-12-11 | 464KB |
 | [line_flow.png](line_flow.png) | 일렬 배치 흐름: 더미 도착, Arm 1 줄 세우기, 손목 카메라 바코드 탐색, 굴려 뒤집기, 신상품 턴테이블 촬영, 끝 | flow_line.py | 1b3a976 | 2026-12-14 | 764KB |
 | [line_layout.png](line_layout.png) | 일렬 배치와 카메라 화면: 전체, 상부 카메라, 보조 카메라, Arm 2 손목 카메라 (턴테이블 카메라를 넣기 전) | workcell_scene.py --config workcell_line.yaml | 1b3a976 | 2026-12-14 | 727KB |

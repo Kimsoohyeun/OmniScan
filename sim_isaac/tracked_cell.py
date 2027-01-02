@@ -12,7 +12,7 @@ import perception as perc
 from box_ledger import BoxLedger, DepthSurface, Detection, MIN_PIXELS, Observation, Region
 from cell_logic import Box
 from cell_port import ArmPort, Ask, Check, Verdict
-from incline import belt_center, input_area
+from incline import belt_center, in_normal_spot, input_area, spot_z, table_z, tray_z
 from so101 import JAW_CLOSED, finger_spec, grip_offset
 
 DEFAULT_BELT_ERROR_MM = 5.0  # 벨트 정지 고정 오차 한계(mm, 실측 전 가정)
@@ -148,6 +148,8 @@ class TrackedCell:
         self._person = person  # (이름, 마지막으로 아는 자세, 까닭)을 알리고, 사람이 치웠다고 하면 돌아오는 함수
 
         self.z0 = float(cfg["plane_height"])
+        # 구역마다 상자가 놓이는 바닥이 다르다 (설정에 높이가 없으면 모두 벨트와 같다)
+        self._floors = {"belt": self.z0, "plate": self.z0, "table": table_z(cfg), "storage": tray_z(cfg), "spot": spot_z(cfg)}
         self._trim, _ = finger_spec(cfg)
         self._cam = perc.camera(cfg, "top")
         self._min_face_mm2 = float(min(np.prod(sorted(size)[:2]) for size in cfg["box_types"].values()))
@@ -264,10 +266,13 @@ class TrackedCell:
 
     # -- 관측 --
     def _zone_of(self, xy: np.ndarray, top_z: float) -> str | None:
-        """작업 구역 안의 검출만 구역 이름으로 분류한다. 책상 구석 치운 상자는 제외한다."""
-        x, y = float(xy[0]), float(xy[1])
-        if top_z < self.z0 + 10.0:
-            return None
+        """작업 구역 안의 검출만 구역 이름으로 분류한다. 구역의 바닥보다 10mm도 높지 않은 것과 책상 구석 치운 상자는 제외한다."""
+        zone = self._zone_at(float(xy[0]), float(xy[1]))
+        return zone if zone is not None and top_z >= self._floors[zone] + 10.0 else None
+
+    def _zone_at(self, x: float, y: float) -> str | None:
+        if in_normal_spot(self.cfg, (x, y)):
+            return "spot"
         belt_half = float(self.cfg["belt"]["width"]) / 2
         if iso := self.cfg.get("isolation"):
             sx, sy = iso["size"]
@@ -318,10 +323,14 @@ class TrackedCell:
                 r["mask_index"] = i
                 r["zone"] = zone
                 measured.append(r)
-            if measured:
-                perc.classify(measured, self.cfg, cam=self._cam, depth=depth, masks=masks)
-                for f in measured:
-                    pose = perc.perceived_box(f, "", self.cfg, self.z0)
+            # 높이와 층은 그 구역의 바닥에서 잰다
+            for floor in sorted({self._floors[r["zone"]] for r in measured}, reverse=True):
+                group = [r for r in measured if self._floors[r["zone"]] == floor]
+                for r in group:
+                    r["top_h"] += self.z0 - floor
+                perc.classify(group, self.cfg | {"plane_height": floor}, cam=self._cam, depth=depth, masks=masks)
+                for f in group:
+                    pose = perc.perceived_box(f, "", self.cfg, floor)
                     mask = masks[f["mask_index"]]
                     label = self._top_label(shot, pose, mask) if self._top_label is not None else None
                     detections.append(Detection(f["type"], pose, zone=f["zone"], top_label=label, mask=mask))
@@ -552,7 +561,7 @@ class TrackedCell:
         if abs(delta) > 1e-9 and (table := self.cfg.get("turntable")):
             # 턴테이블 위 상자가 있을 때만 장부에 회전 사건을 기록한다.
             if any(t.zone == "table" for t in self._ledger._tracks.values()):
-                pivot = np.array([*table["center_xy"], self.z0], float)
+                pivot = np.array([*table["center_xy"], self._floors["table"]], float)
                 self._ledger.turntable_rotate(self._event_tick(), pivot, math.radians(delta))
 
     def has_camera(self, name: str) -> bool:
@@ -592,20 +601,22 @@ class TrackedCell:
     def put_away(self, name: str) -> None:
         """실물 셀은 상자를 순간 이동으로 치울 수 없다."""
 
-    def ask_person(self, name: str, why: str) -> None:
+    def ask_person(self, name: str, why: str, *, also: tuple[str, ...] = ()) -> None:
         """사람이 상자를 치우면 장부에서 지우고 새로 본다. 치우지 않은 상자는 새 이름으로 다시 나타난다."""
         self._make_safe_for_person(name, why)
-        self._person(name, self.box(name) if self._has_track(name) else None, why)
-        self._forget_removed(name)
+        pose, *others = (self.box(n) if self._has_track(n) else None for n in (name, *also))
+        self._person(name, pose, why, **({"also": others} if others else {}))
+        for n in (name, *also):
+            self._forget_removed(n)
         self.look()
 
     def hand_over(self, arm: ArmPort, name: str, why: str, open_angle: float) -> bool:
         """사람이 상자를 받친 다음에 손을 벌린다. 팔이 아직 상자 곁에 있으므로 새로 보는 것은 팔을 비킨 흐름이 한다."""
         self._make_safe_for_person(name, why)
         self._person(name, self.box(name) if self._has_track(name) else None,
-                     f"{why} {arm.name}이 상자를 쥐고 있습니다. 손으로 받친 다음 확인을 누르면 그리퍼를 벌립니다.")
+                     f"{why} {arm.name}이 상자를 쥐고 있습니다. 손으로 받친 다음 확인을 누르면 그리퍼를 벌립니다.", holding=arm.name)
         arm.gripper(open_angle, 0.5)
-        self._person(name, None, "그리퍼를 벌렸습니다. 상자를 빼고 손을 뺀 다음 확인을 누르세요.")
+        self._person(name, None, "그리퍼를 벌렸습니다. 상자를 빼고 손을 뺀 다음 확인을 누르세요.", holding=arm.name, opened=True)
         self._forget_removed(name)
         return True
 

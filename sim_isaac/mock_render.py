@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from box_model import FACES, box_mesh, make_atlas
-from incline import belt_center, desk_z, flip_edge_y, geometry, side_guides, side_rails
+from incline import belt_center, desk_z, flip_edge_y, geometry, side_guides, side_rails, table_z, tray_walls, tray_z
 from so101 import rpy_matrix
 
 _IDENTITY = np.eye(3)
@@ -166,10 +166,13 @@ def fixtures(cfg):
     if table := cfg.get("turntable"):
         d, h = table["diameter"], table["height"]
         x, y = table["center_xy"]
-        solids.extend((Solid((x, y, (z - h) / 2), (d + 10, d + 10, z - h)),
-                       Solid((x, y, z - h / 2), (d, d, h),
+        top = table_z(cfg)
+        solids.extend((Solid((x, y, (top - h) / 2), (d + 10, d + 10, top - h)),
+                       Solid((x, y, top - h / 2), (d, d, h),
                              tuple(round(c * 255) for c in table.get("color", (0.95,) * 3)))))
     isolation = cfg.get("isolation", {})
     for tray in isolation.get("trays", ()):
-        solids.append(Solid((*tray["xy"], z / 2), (*isolation["size"], z), (204, 140, 128)))
+        floor = tray_z(cfg)
+        solids.append(Solid((*tray["xy"], floor / 2), (*isolation["size"], floor), (204, 140, 128)))
+        solids += [Solid(center, size, (204, 140, 128)) for center, size in tray_walls(cfg, tray["xy"])]
     return solids
