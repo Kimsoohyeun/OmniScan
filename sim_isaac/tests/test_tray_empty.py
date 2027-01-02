@@ -66,6 +66,7 @@ class TrayEmptyFlowTests(unittest.TestCase):
             line.cell.ticks += round(seconds * 60)
 
         line.cell = SimpleNamespace(
+            has_camera=lambda name: False,
             arms={"arm1": driver(), "arm2": driver()},
             ticks=0,
             box=self.boxes.__getitem__,
@@ -79,6 +80,7 @@ class TrayEmptyFlowTests(unittest.TestCase):
             put_away=Mock(side_effect=put_away),
             wait=Mock(side_effect=wait),
         )
+        line.cell.ask_person = lambda name, why: line.cell.put_away(name)
         line.cfg = {
             "cameras": {"inspect": {}},
             "isolation": {

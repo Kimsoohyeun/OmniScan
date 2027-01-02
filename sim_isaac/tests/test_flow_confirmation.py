@@ -13,6 +13,7 @@ class FlowConfirmationTests(unittest.TestCase):
         self.line = flow_line.LineFlow.__new__(flow_line.LineFlow)
         self.arm = SimpleNamespace(name="arm2")
         self.line.cell = SimpleNamespace(
+            has_camera=lambda name: False,
             confirm=Mock(),
             box=Mock(side_effect=AssertionError("계획 자세를 확인에 사용함")),
             arms={"arm2": self.arm},
@@ -77,6 +78,7 @@ class FlowConfirmationTests(unittest.TestCase):
         cell.belt_run = lambda direction: events.append("벨트 켬")
         cell.belt_stop = lambda: events.append("벨트 멈춤")
         cell.tick = cell.wait = lambda *args: None
+        cell.put_away = lambda name: None
         line.cfg, line.stats = {"belt": {"speed": 60}}, {"belt_moves": 0}
         line.fail = Mock()
         for check in Check:
@@ -85,12 +87,27 @@ class FlowConfirmationTests(unittest.TestCase):
                 line.fail.reset_mock()
                 line.done, line.finished = {"pile0"}, set()
                 line._pending_exits, line.outcomes = {"pile0": 0}, [{"result": "배출 대기"}]
-                line.finish = line.finished.add
                 cell.confirm = lambda ask, name, *, arm=None: events.append(ask) or Verdict(check, "시험 응답")
                 line.run_belt(lambda: line.done <= line.finished, "내보냄")
                 self.assertEqual(events, ["벨트 켬", "벨트 멈춤", Ask.EXITED])
                 self.assertEqual(line.fail.called, check is not Check.YES)
                 self.assertEqual(line.outcomes[0]["result"], "normal" if check is Check.YES else "배출 대기")
+                self.assertEqual(line.finished, {"pile0"} if check is Check.YES else set())
+
+    def test_exit_waits_until_the_arm_is_out_of_the_way(self):
+        line, events = self.line, []
+        line.cell = SimpleNamespace(
+            has_camera=lambda name: False,
+            box=lambda name: SimpleNamespace(center=[flow_line.EXIT_X + 1, 0, 0]), put_away=lambda name: None,
+            belt_run=lambda direction: None, belt_stop=lambda: None, tick=lambda: None, wait=lambda s: None,
+            confirm=lambda ask, name, *, arm=None: events.append(ask) or Verdict(Check.YES, "시험 응답"))
+        line.cfg, line.stats = {"belt": {"speed": 60}}, {"belt_moves": 0}
+        line.done, line.finished, line._pending_exits = {"pile0"}, set(), {}
+        with patch.object(flow_line, "log"):
+            line.run_belt(line.all_exited, "손끝을 세우고 벨트 분리", confirm_exits=False)
+            self.assertEqual((events, line.leaving, line.finished), ([], ["pile0"], set()))
+            line.confirm_leaving()
+        self.assertEqual((events, line.leaving, line.finished), ([Ask.EXITED], [], {"pile0"}))
 
     def test_exit_is_not_normal_until_confirmed(self):
         line = self.line

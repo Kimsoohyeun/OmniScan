@@ -36,6 +36,7 @@ from sim_isaac.vision.unknown import UNAVAILABLE_MONOCHROME, AppearanceMatcher, 
 
 SIDE_VIEWS = ("far", "near", "plus_x", "minus_x")
 INSPECT_MATCH_THRESHOLD = 0.8  # 시뮬레이션 저장 사진 35장 × 밝기 3단계: 같은 상품 최저 0.883, 크기가 맞는 다른 상품 최고 0.726. 실물 사진으로 다시 정한다
+UNSURE_ROLL_LIMIT = 3  # 넘어갔는지 확인하지 못한 박스를 굴려 보는 횟수. 굴림 하나가 약 30초라 끝없이 되풀이하지 않는다
 _INSPECT_SKIP_RESULTS = ("집게가 닿아 가려짐", "그리퍼 쪽이라 보여 줄 수 없음", "보여 줄 자세 없음", "촬영 실패", "보지 못함", "떨어뜨림")
 
 
@@ -335,6 +336,29 @@ def run_find_barcode(
             entry["view"] = view
         return entry
 
+    def _read_unsure_roll(known: str | None, feature) -> tuple[str | None, object, list[dict], bool]:
+        """굴렸는데 넘어갔는지 확인하지 못한 박스를 마저 읽는다. 어느 면이 위인지 모르므로 면 이름으로 본 면을 가리지 않고
+        윗면과 먼 쪽 면을 새로 찍는다. 바코드가 안 보이면 다시 굴린다."""
+        n_rolls = rolled
+        for left in range(UNSURE_ROLL_LIMIT - 1, -1, -1):
+            code, feature = ops.scan(name)
+            shown.append(_shown_entry(face_toward(ops.box(name), (0, 0, 1)), code, n_rolls, "unsure_roll") | {"face": "-"})
+            if code:
+                ops.inspect_far(name, code)
+                return code, feature, shown, True
+            if known:
+                return known, feature, shown, False
+            far = face_toward(ops.box(name), (0, -1, 0))
+            known, _, _ = ops.wrist_read(name, "far")
+            shown.append(_shown_entry(far, known, n_rolls, "unsure_roll") | {"face": "-"})
+            if left == 0:
+                break
+            ops.log_stage2(name, f"{name}: 굴린 뒤 윗면에서 바코드를 못 읽었다. 먼 쪽 면을 위로 다시 굴린다 (남은 굴리기 {left}번)",
+                           left=left, code=known)
+            n_rolls += 1
+            ops.roll_up(name, far)
+        return known, feature, shown, False
+
     seen: dict[str, str | None] = {}
     shown: list[dict] = []
     known: str | None = None
@@ -438,6 +462,8 @@ def run_find_barcode(
                     if ready and (positioned is None or face_toward(positioned, (0, -1, 0)) == target):
                         rolled += 1
                         ok = ops.roll_up(name, target)
+                        if ok is None:
+                            return _read_unsure_roll(None, feature)
                         placed = ops.placed_pose()
                         if ok and (placed is None or face_toward(placed, (0, 0, 1)) == target):
                             code, feature = ops.scan(name)
@@ -493,11 +519,15 @@ def run_find_barcode(
                         if positioned is None or face_toward(positioned, (0, -1, 0)) == first:
                             rolled += 1
                             ok1 = ops.roll_up(name, first)
+                            if ok1 is None:
+                                return _read_unsure_roll(None, feature)
                             placed = ops.placed_pose()
                             b1 = placed if placed is not None else ops.box(name)
                             if ok1 and face_toward(b1, (0, -1, 0)) == target and _can_roll_box(ops, b1, roll_margin):
                                 rolled += 1
                                 ok2 = ops.roll_up(name, target)
+                                if ok2 is None:
+                                    return _read_unsure_roll(None, feature)
                                 positioned = ops.placed_pose()
                                 if ok2 and (positioned is None or face_toward(positioned, (0, 0, 1)) == target):
                                     code, feature = ops.scan(name)
@@ -646,7 +676,10 @@ def run_find_barcode(
             target=far,
         )
         rolled += 1
-        if not ops.roll_up(name, far):
+        ok = ops.roll_up(name, far)
+        if ok is None:
+            return _read_unsure_roll(known, feature)
+        if not ok:
             placed = ops.placed_pose()
             now_up = face_toward(placed, (0, 0, 1)) if placed is not None else None
             if known:

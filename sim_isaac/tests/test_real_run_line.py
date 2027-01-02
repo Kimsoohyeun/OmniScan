@@ -468,13 +468,32 @@ class PersonTest(unittest.TestCase):
             self.cell.ask_person(next(iter(self.cell.observed)), "시험")
 
     def test_nobody_is_called_while_an_arm_is_in_the_way(self):
-        keys = Typed("")
+        """셀이 먼저 빈 팔을 접지만, 접으라는 말만 믿지 않고 실제 각을 읽어 비켰을 때만 부른다."""
+        for who in ("접으라고 해도 오지 않는 팔", "셀을 거치지 않고 부름"):
+            with self.subTest(who):
+                self.rig = Rig()
+                self.addCleanup(self.rig.device.close)
+                keys = Typed("")
+                person = self.person(keys)
+                arm = self.rig.device.arms["arm1"]
+                arm.move(arm.park_q + np.radians([0, 30, 0, 0, 0]))
+                with patch.object(arm, "park") as park, self.assertRaisesRegex(DeviceStopped, "팔이 비켜 있지 않아"):
+                    if who.startswith("셀"):
+                        person("track0", None, "시험")
+                    else:
+                        self.cell.ask_person(next(iter(self.cell.observed)), "시험")
+                self.assertEqual(park.called, not who.startswith("셀"))
+                self.assertEqual(keys.asked, 0)
+
+    def test_free_arm_is_folded_before_the_person_is_called(self):
+        keys, clear = Typed(""), []
         self.person(keys)
+        keys.on_ask = lambda asked: clear.append(self.rig.device.arms_clear())
         arm = self.rig.device.arms["arm1"]
         arm.move(arm.park_q + np.radians([0, 30, 0, 0, 0]))
-        with self.assertRaisesRegex(DeviceStopped, "팔이 비켜 있지 않아"):
-            self.cell.ask_person(next(iter(self.cell.observed)), "시험")
-        self.assertEqual(keys.asked, 0)
+        self.assertFalse(self.rig.device.arms_clear())
+        self.cell.ask_person(next(iter(self.cell.observed)), "시험")
+        self.assertEqual(clear, [True])
 
     def test_place_words(self):
         cfg = self.rig.cfg

@@ -151,12 +151,19 @@ class CellPort(Protocol):
         ...
 
     def put_away(self, name: str) -> None:
-        """벨트 끝으로 나간 박스를 마무리한다. Isaac은 보관 위치로 즉시 옮기고, 실물은 이미 나갔으므로 할 일이 없다."""
+        """벨트 끝을 지난 박스를 시뮬레이션 장면에서 치운다. 벨트가 도는 중에도 부르며 나갔다는 확인이 아니다.
+        Isaac은 보관 위치로 즉시 옮기고, 실물은 저절로 떨어지므로 할 일이 없다. 나갔는지는 confirm(EXITED)으로 묻는다."""
         ...
 
     def ask_person(self, name: str, why: str) -> None:
-        """사람에게 이 박스를 치워 달라고 하고, 치웠다고 할 때까지 기다린다. 벨트가 멈추고 팔이 비켜 있을 때 부른다.
-        why는 사람이 읽을 짧은 까닭이다. 시뮬레이션은 put_away와 같다."""
+        """사람에게 이 박스를 치워 달라고 하고, 치웠다고 할 때까지 기다린다. 사람이 손을 넣기 전에 벨트를 멈추고,
+        턴테이블 촬영이 끝나기를 기다리고, 쥐지 않은 팔을 비키는 것은 셀이 맡는다. why는 사람이 읽을 짧은 까닭이다.
+        시뮬레이션은 put_away와 같다."""
+        ...
+
+    def hand_over(self, arm: ArmPort, name: str, why: str, open_angle: float) -> bool:
+        """팔이 공중에서 쥔 박스를 사람이 받친 다음 그리퍼를 open_angle(rad)까지 벌리고, 사람이 빼낼 때까지 기다린다.
+        안전하게 하는 일은 ask_person과 같다. 사람이 받아 갔으면 True. 시뮬레이션은 아무것도 하지 않고 False를 돌려준다."""
         ...
 
     def has_camera(self, name: str) -> bool:

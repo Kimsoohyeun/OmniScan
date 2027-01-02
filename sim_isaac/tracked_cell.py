@@ -594,17 +594,41 @@ class TrackedCell:
 
     def ask_person(self, name: str, why: str) -> None:
         """사람이 상자를 치우면 장부에서 지우고 새로 본다. 치우지 않은 상자는 새 이름으로 다시 나타난다."""
+        self._make_safe_for_person(name, why)
+        self._person(name, self.box(name) if self._has_track(name) else None, why)
+        self._forget_removed(name)
+        self.look()
+
+    def hand_over(self, arm: ArmPort, name: str, why: str, open_angle: float) -> bool:
+        """사람이 상자를 받친 다음에 손을 벌린다. 팔이 아직 상자 곁에 있으므로 새로 보는 것은 팔을 비킨 흐름이 한다."""
+        self._make_safe_for_person(name, why)
+        self._person(name, self.box(name) if self._has_track(name) else None,
+                     f"{why} {arm.name}이 상자를 쥐고 있습니다. 손으로 받친 다음 확인을 누르면 그리퍼를 벌립니다.")
+        arm.gripper(open_angle, 0.5)
+        self._person(name, None, "그리퍼를 벌렸습니다. 상자를 빼고 손을 뺀 다음 확인을 누르세요.")
+        self._forget_removed(name)
+        return True
+
+    def _make_safe_for_person(self, name: str, why: str) -> None:
+        """사람이 손을 넣기 전에 움직이는 것을 모두 멈춘다."""
         if self._person is None:
             raise RuntimeError(f"사람을 부를 방법이 없습니다 ({name}: {why}).")
         if self._belt_dir:
             self.belt_stop()
-        known = self._has_track(name)
-        self._person(name, self.box(name) if known else None, why)
-        if known:
+        while any(not getattr(job, "done", True) for job in self.jobs):  # 턴테이블을 돌리며 찍는 일은 정해진 시간 안에 끝난다
+            self.tick()
+        gripping = {grip[0] for grip in (self._held, self._pending_grip) if grip is not None}
+        for arm in self.arms.values():
+            if arm.name not in gripping and float(np.max(np.abs(arm.joints()[:-1] - arm.park_q))) > PARK_TOL_RAD:
+                arm.park()
+
+    def _forget_removed(self, name: str) -> None:
+        if self._has_track(name):
             self._ledger.forget(self._event_tick(), name)
         if self._held is not None and self._held[1] == name:
             self._held, self._released_pending = None, False
-        self.look()
+        if self._pending_grip is not None and self._pending_grip[1] == name:
+            self._pending_grip = None
 
     def clear_pile_for_reference_photos(self):
         raise NotImplementedError("TrackedCell은 시뮬레이션 등록 촬영 숨기기를 지원하지 않습니다.")
