@@ -480,8 +480,9 @@ class RealDevice:
         for arm in self.arms.values():
             arm.pace = float(pace)
 
-    def arms_clear(self, tolerance_rad: float = math.radians(5.0)) -> bool:
-        return all(float(np.abs(arm.joints()[:-1] - arm.park_q).max()) <= tolerance_rad for arm in self.arms.values())
+    def arms_clear(self, tolerance_rad: float = math.radians(5.0), but: str | None = None) -> bool:
+        """두 팔이 대기 자세에 있는가. but: 상자를 쥐고 사람을 기다리는 팔은 보지 않는다."""
+        return all(float(np.abs(arm.joints()[:-1] - arm.park_q).max()) <= tolerance_rad for name, arm in self.arms.items() if name != but)
 
     # ---- 벨트 ----
     def belt_slope(self) -> dict:

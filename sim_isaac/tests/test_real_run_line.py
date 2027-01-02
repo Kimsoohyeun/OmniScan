@@ -495,8 +495,44 @@ class PersonTest(unittest.TestCase):
         self.cell.ask_person(next(iter(self.cell.observed)), "시험")
         self.assertEqual(clear, [True])
 
+    def test_box_in_hand_is_taken_without_moving_that_arm(self):
+        """쥔 팔은 비키지 않고 버티고, 사람이 받쳤다고 한 다음에만 그리퍼가 벌어진다."""
+        keys = Typed("", "")
+        person = self.person(keys)
+        arm = self.rig.device.arms["arm2"]
+        arm.move(arm.park_q + np.radians([0, 30, 0, 0, 0]))
+        arm.gripper(0.0, 0.3)
+        name, before, jaws = next(iter(self.cell.observed)), arm.joints()[:-1], []
+        self.cell._pending_grip = ("arm2", name)
+        keys.on_ask = lambda asked: jaws.append(float(arm.joints()[-1]))
+        self.assertTrue(self.cell.hand_over(self.cell.arms["arm2"], name, "상자를 놓을 곳이 없습니다.", 0.8))
+        np.testing.assert_allclose(arm.joints()[:-1], before, atol=0.02)
+        self.assertLess(jaws[0], 0.1)
+        self.assertGreater(jaws[1], 0.7)
+        text = "\n".join(self.said)
+        self.assertIn("Arm 2(검은색)", text)
+        self.assertLess(text.index("받친 다음 Enter"), text.index("손을 완전히 뺀 다음 Enter"))
+        self.assertEqual(len(person.calls), 2)
+        other = self.rig.device.arms["arm1"]
+        other.move(other.park_q + np.radians([0, 30, 0, 0, 0]))
+        with self.assertRaisesRegex(DeviceStopped, "팔이 비켜 있지 않아"):  # 다른 팔이 나와 있으면 부르지 않는다
+            person._make_safe("arm2")
+
+    def test_several_boxes_are_asked_for_at_once(self):
+        keys = Typed("")
+        person = self.person(keys)
+        name, *others = self.cell.observed
+        self.cell.ask_person(name, "자리가 찼습니다", also=tuple(others))
+        self.assertEqual((keys.asked, person.calls), (1, [{"box": name, "why": "자리가 찼습니다", "count": 1 + len(others)}]))
+        self.assertIn(f"상자를 {1 + len(others)}개 치워", "\n".join(self.said))
+        self.assertFalse({name, *others} & {b.id for b in self.cell.pile()})  # 남아 있으면 새 이름으로 다시 본다
+
     def test_place_words(self):
         cfg = self.rig.cfg
+        real = load_config("workcell_real_setup.yaml")
+        for xy, words in (((280, -90), "정상 자리"), ((-289, 115), "왼쪽 격리 트레이"), ((275, 115), "오른쪽 격리 트레이")):
+            self.assertIn(words, where_is(real, SimpleNamespace(center=np.array([*xy, 20.0]))))
+        self.assertIn("5.5mm부터 164.5mm", run_check.spot_words(real["normal_spot"]))
         for xy, words in (((-150, 0), "벨트 왼쪽"), ((0, 0), "벨트 가운데"), ((0, 170), "턴테이블 위"), ((0, -100), "앞쪽(사람 쪽)")):
             box = SimpleNamespace(center=np.array([*xy, 90.0]))
             self.assertIn(words, where_is(cfg, box))

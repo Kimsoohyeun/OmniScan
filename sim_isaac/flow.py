@@ -450,6 +450,22 @@ class Flow:
             self.cell.look()
         return taken
 
+    @property
+    def table_z(self) -> float:
+        """턴테이블 윗면의 높이 (turntable.top_mm이 없으면 벨트와 같다)."""
+        return self.z0 + (self.cfg.get("turntable") or {}).get("top_mm", 0)
+
+    @property
+    def tray_z(self) -> float:
+        """격리 트레이 바닥의 높이 (isolation.floor_mm이 없으면 벨트와 같다)."""
+        return self.z0 + (self.cfg.get("isolation") or {}).get("floor_mm", 0)
+
+    def leaving_z(self, xy) -> float:
+        """든 상자가 xy에서 옆으로 떠날 때 넘어야 하는 윗면: 턴테이블 위면 턴테이블, 아니면 벨트."""
+        table = self.cfg.get("turntable")
+        on_table = table and self.table_z > self.z0 and math.dist(xy, table["center_xy"]) < table["diameter"] / 2
+        return self.table_z if on_table else self.z0
+
     def view_poses(self) -> dict[str, np.ndarray] | None:
         """빈 팔을 위 카메라에서 비켜 세울 자세(rad). 설정에 없거나 빈 팔이 일하던 중이면 None.
         대기 자세에 있는 팔만 움직인다. 벨트에 손끝을 세워 둔 팔을 여기서 휘두르면 옆 상자를 친다."""
@@ -683,9 +699,11 @@ class Flow:
         return release_offset(arm.kin, self.grip_offset, np.asarray(point, float), finger_yaw, width)
 
     def place(self, arm: ArmPort, name: str, box_in_grip: np.ndarray, center_xy, yaw: float, surface: float,
-              turns=None, prefer_high: bool = False, release_gap: float = OPEN_GAP, *, zone: str = "belt") -> None:
+              turns=None, prefer_high: bool = False, release_gap: float = OPEN_GAP, *, zone: str = "belt",
+              clear_z: float | None = None) -> None:
         """든 박스를 center_xy에 길이 방향 yaw로 내려놓고 팔을 뺀다. turns: 받아들이는 추가 회전 (기본은 180도, 끝면으로 선 박스는 90도마다).
-        prefer_high: True면 호 경로 전체가 풀리며 운반 높이가 가장 높은 손가락 방향을 먼저 고른다 (Stage 1 벨트 위 2층 더미 넘기기)."""
+        prefer_high: True면 호 경로 전체가 풀리며 운반 높이가 가장 높은 손가락 방향을 먼저 고른다 (Stage 1 벨트 위 2층 더미 넘기기).
+        clear_z: 놓을 자리 둘레 물체의 가장 높은 윗면. 든 상자가 이보다 위로 와서 곧게 내려가고, 빈손도 이보다 위까지 곧게 올라온다."""
         tcp = self.tcp_of(name)
         box = self._plan_box[name] if name in self._plan_box else self.cell.box(name)
         if turns is None:
@@ -695,7 +713,11 @@ class Flow:
         goal = np.array([*center_xy, surface + box.dims[2] / 2 + 1.0])
         current = arm.kin.grip(arm.target[:-1], tcp)
         start, cur_yaw = current[:3, 3], math.atan2(current[1, 0], current[0, 0])
-        want = self.carry_height(surface, exclude=name)
+        over = max(surface, self.leaving_z(start[:2]), surface if clear_z is None else clear_z)
+        want = self.carry_height(over, exclude=name)
+        # 벨트보다 낮은 곳에 놓을 때도 벨트 높이까지는 옆으로 움직이지 않는다: 바로 위에서 내려가고 곧게 올라온다
+        side_z = over + self.held_dims(name)[1] + 5
+        climb = 50 + math.ceil(max(0.0, self.z0 - surface)) if clear_z is None else math.ceil(clear_z + CLEAR_ABOVE - surface)
         candidates = []
         if prefer_high:
             candidates = high_place_candidates(
@@ -713,7 +735,7 @@ class Flow:
                 if release_tcp is None:
                     continue
                 carry = want
-                while carry > point[2] + 10 and (solve([*point[:2], carry]) is None or solve([*start[:2], carry]) is None):
+                while carry > max(point[2] + 10, side_z) and (solve([*point[:2], carry]) is None or solve([*start[:2], carry]) is None):
                     carry -= 5
                 lift, above = np.array([*start[:2], carry]), np.array([*point[:2], carry])
                 if solve(lift) is None or solve(above) is None or solve(point) is None:
@@ -748,7 +770,7 @@ class Flow:
                                             box.size, box.barcode), zone)
             release = lambda p, tcp_r=release_tcp: arm.kin.solve_down(p, finger_yaw, tcp_r)  # noqa: E731
             # 손가락이 박스 윗면 위로 빠져나오면 된다. 먼 자리에 키 큰 박스를 놓으면 50mm가 닿지 않아 닿는 만큼만 뺀다
-            rise = next((up for up in range(50, 24, -5) if release(point + [0, 0, up]) is not None), 25)
+            rise = next((up for up in range(climb, 24, -5) if release(point + [0, 0, up]) is not None), 25)
             self.let_go(name)
             arm.line(release, point, point + [0, 0, rise], 60)
             arm.park()
@@ -974,7 +996,7 @@ class Flow:
     def show_keep_out(self, name: str) -> list:
         """Stage 2에서 든 박스가 들어가면 안 되는 원기둥 (가운데, 반지름, 윗면): 턴테이블과 트레이"""
         tt = np.array(self.cfg["turntable"]["center_xy"], float)
-        return [(tt, self.cfg["turntable"]["diameter"] / 2 + 10, self.z0 + 10),
+        return [(tt, self.cfg["turntable"]["diameter"] / 2 + 10, self.table_z + 10),
                 (np.zeros(2), 150, self.carry_height(0, name) - self.grip_h)]
 
     # -- Core --
@@ -1027,7 +1049,7 @@ class Flow:
         if box_in_grip is None:
             raise RuntimeError(f"Arm 1이 스캔 슬롯의 {name}을 집지 못했다")
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
-        self.place(arm, name, box_in_grip, self.cfg["turntable"]["center_xy"], 0.0, self.z0, zone="table")
+        self.place(arm, name, box_in_grip, self.cfg["turntable"]["center_xy"], 0.0, self.table_z, zone="table")
         self.confirmed_pose(Ask.PLACED, name, arm=arm)
         log("Stage 3", f"Arm 1이 {name}을 턴테이블로 옮김", box=name)
 
@@ -1046,7 +1068,10 @@ class Flow:
         for k in range(12):
             if k:
                 self.rotate_turntable(30)
-            self.backgrounds.append(self.cell.shoot(self.table_cam, depth=True))
+            usable = False
+            while not usable:  # 빈 사진을 배경으로 쓰면 뒤의 자동 라벨이 모두 틀어진다. 계속 비면 CameraDown으로 멈춘다
+                shot, usable = self._shoot_usable(self.table_cam, depth=True)
+            self.backgrounds.append(shot)
         self.rotate_turntable(-self.cell.turn_angle)
         save("stage3/background.png", self.backgrounds[0]["rgb"])
 
@@ -1082,7 +1107,7 @@ class Flow:
                 closer = (bg["depth"] - shot["depth"]) > 0.003  # 배경보다 3mm 이상 가까운 곳
             # 턴테이블 위 공간만 본다. 트레이나 격리 트레이처럼 배경을 찍은 뒤 바뀐 곳을 물건으로 잡지 않게 한다
             pts = back_project(shot["depth"], cam)
-            above = (np.hypot(pts[..., 0] - tt[0], pts[..., 1] - tt[1]) < radius) & (pts[..., 2] > self.z0 + 1.5) & (pts[..., 2] < self.z0 + 150)
+            above = (np.hypot(pts[..., 0] - tt[0], pts[..., 1] - tt[1]) < radius) & (pts[..., 2] > self.table_z + 1.5) & (pts[..., 2] < self.table_z + 150)
             mask = self.largest(closer & above & np.isfinite(shot["depth"]))
             by_color = self.largest((np.abs(rgb.astype(int) - bg["rgb"].astype(int)).sum(axis=2) > 45) & self.color_roi(cam, rgb.shape))
             seg = shot.get("seg")
@@ -1137,7 +1162,7 @@ class Flow:
             raise RuntimeError(f"Arm 2가 턴테이블의 {name}을 집지 못했다")
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
         tray = next(t for t in self.cfg["isolation"]["trays"] if t["name"] == TRAYS[kind])
-        self.place(arm, name, box_in_grip, tray["xy"], 0.0, self.z0, zone="storage")
+        self.place(arm, name, box_in_grip, tray["xy"], 0.0, self.tray_z, zone="storage")
         self.confirmed_pose(Ask.PLACED, name, arm=arm)
         log("격리", f"Arm 2가 {name}을 {tray['name']} 트레이로 옮김", box=name, tray=tray["name"])
 

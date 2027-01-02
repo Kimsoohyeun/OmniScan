@@ -18,7 +18,7 @@ from ground_truth_cell import GroundTruthConfirmation
 from cell_logic import Box
 from cell_port import ArmPort, TickListener
 from config import known_products
-from incline import input_area, resting_z
+from incline import input_area, resting_z, table_z
 from isaacsim.core.experimental.prims import RigidPrim
 from pxr import Gf, PhysxSchema, UsdPhysics
 
@@ -90,7 +90,7 @@ class Cell(GroundTruthConfirmation):
         joint = UsdPhysics.RevoluteJoint.Define(stage, "/World/TurntableJoint")
         joint.CreateBody1Rel().SetTargets([prim.GetPath()])
         joint.CreateAxisAttr("Z")
-        joint.CreateLocalPos0Attr(Gf.Vec3f(tx / 1000, ty / 1000, (self.z0 - self.cfg["turntable"]["height"] / 2) / 1000))
+        joint.CreateLocalPos0Attr(Gf.Vec3f(tx / 1000, ty / 1000, (table_z(self.cfg) - self.cfg["turntable"]["height"] / 2) / 1000))
         joint.CreateLocalPos1Attr(Gf.Vec3f(0, 0, 0))
         drive = UsdPhysics.DriveAPI.Apply(joint.GetPrim(), "angular")
         drive.CreateStiffnessAttr(50.0)

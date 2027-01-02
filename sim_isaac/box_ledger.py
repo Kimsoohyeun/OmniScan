@@ -33,7 +33,7 @@ MIN_PIXELS = 9  # 투영 영역의 최소 유효 픽셀 수. 실측 필요.
 MAX_NUDGE_MM = 27.0  # 집기 도중 평평한 이웃이 밀릴 수 있는 최대 수평 거리. 실측 필요.
 CARRY_MATCH_MM = 15.0  # 목표와 같은 강체 이동을 따라간 이웃을 함께 들림으로 보는 허용 거리.
 
-Zone = Literal["belt", "table", "storage", "plate"]
+Zone = Literal["belt", "table", "storage", "plate", "spot"]
 
 
 @dataclass(frozen=True)

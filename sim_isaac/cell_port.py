@@ -131,7 +131,7 @@ class CellPort(Protocol):
         ...
 
     def placed(self, arm: ArmPort, name: str, goal: Box, zone: str) -> None:
-        """손가락을 연 직후 놓으려던 자세를 알린다. zone은 belt, table, storage, plate 중 하나다."""
+        """손가락을 연 직후 놓으려던 자세를 알린다. zone은 belt, table, storage, plate, spot(정상 자리) 중 하나다."""
         ...
 
     def touched(self, names: tuple[str, ...]) -> None:
@@ -155,8 +155,8 @@ class CellPort(Protocol):
         Isaac은 보관 위치로 즉시 옮기고, 실물은 저절로 떨어지므로 할 일이 없다. 나갔는지는 confirm(EXITED)으로 묻는다."""
         ...
 
-    def ask_person(self, name: str, why: str) -> None:
-        """사람에게 이 박스를 치워 달라고 하고, 치웠다고 할 때까지 기다린다. 사람이 손을 넣기 전에 벨트를 멈추고,
+    def ask_person(self, name: str, why: str, *, also: tuple[str, ...] = ()) -> None:
+        """사람에게 이 박스와 also의 박스를 한 번에 치워 달라고 하고, 치웠다고 할 때까지 기다린다. 사람이 손을 넣기 전에 벨트를 멈추고,
         턴테이블 촬영이 끝나기를 기다리고, 쥐지 않은 팔을 비키는 것은 셀이 맡는다. why는 사람이 읽을 짧은 까닭이다.
         시뮬레이션은 put_away와 같다."""
         ...

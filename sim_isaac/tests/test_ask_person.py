@@ -212,7 +212,8 @@ class TrackedCellPersonTests(unittest.TestCase):
         arm = self.grab(line, tracked, name)
         jaws = []
 
-        def person(box_id, pose, why):
+        def person(box_id, pose, why, *, holding, opened=False):
+            self.assertEqual((holding, opened), ("arm1", bool(jaws)))
             jaws.append(float(arm.joints()[-1]))
             if len(jaws) == 1:
                 self.assertIn("받친", why)

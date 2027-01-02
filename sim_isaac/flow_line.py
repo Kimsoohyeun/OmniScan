@@ -98,6 +98,7 @@ from arm_motion import PARK_GRIPPER_DEG, Unreachable, park_q  # noqa: E402
 from box_ledger import FOOTPRINT_MARGIN_MM  # noqa: E402
 from belt_split import END_MARGIN, BeltSplit  # noqa: E402
 from place_path import BELT_CLEAR  # noqa: E402
+from normal_spot import RELEASE_MORE, Held, SpotPlanner  # noqa: E402
 from box_model import FACES, ean13  # noqa: E402
 from cell_logic import FACE_KO, LOOK, MAX_TILT, Box, Tray, _sep_axis_overlap, covered, face_frame, face_normal, face_toward, grasps, grip_depth, judge, moved, project, rollable_faces, view_pose  # noqa: E402
 from cell_port import Ask, Check, LineCellPort, Unconfirmed, Verdict  # noqa: E402
@@ -213,6 +214,7 @@ def view_kind(which: str) -> str:
 
 
 FLAT_MARGIN = 6 * 8  # flow.flatten_face가 면 둘레에 남기는 여백 (6mm, 8px/mm). 파손 검사에서는 잘라 낸다
+SPOT_FULL_WHY = "정상 상자를 놓을 자리가 찼습니다. 검사 카메라 앞 테이프 안의 상자를 모두 치워 주세요."
 REMOVE_WHY = {  # 사람을 부르는 까닭(결과에 적는 말의 일부) -> 사람이 읽을 말
     "이중 들림": "상자를 들 때 이웃 상자까지 함께 들렸습니다",
     "집기 2회 실패": "상자를 두 번 집어 보았지만 잡히지 않습니다",
@@ -338,6 +340,8 @@ class LineFlow(Stage1Planning, flow.Flow):
 
     cell: LineCellPort
 
+    spot: SpotPlanner | None = None  # 정상 상자를 놓는 책상 위 구역. None이면 벨트 끝으로 내보낸다
+
     @staticmethod
     def _make_cell(cfg: dict) -> LineCellPort:
         from isaac_cell import LineCell
@@ -374,6 +378,10 @@ class LineFlow(Stage1Planning, flow.Flow):
         self.leaving: list[str] = []  # 이번 이동에 벨트 끝을 지났지만 나간 것을 아직 확인하지 않은 박스
         self._exit_slack: dict[str, float] = {}  # 판정이 끝난 박스 -> 지금까지의 이동에서 덜 갔을 수 있는 거리의 합(mm)
         self.tray_box: dict[str, str] = {}  # 격리 트레이 -> 거기 격리해 둔 박스
+        self.spot_boxes: dict[str, Box] = {}  # 책상 위 정상 자리에 놓은 박스 -> 놓고 나서 본 자세
+        if cfg.get("normal_spot"):
+            self.spot = SpotPlanner(cfg, self.cell.arms["arm2"].kin, self.grip_offset)
+            self.stats |= {"spot_placed": 0, "spot_emptied": 0, "spot_emptied_boxes": []}
         self.pick_fails: dict[str, tuple[int, np.ndarray]] = {}  # 박스 -> (이 자리에서 집기 실패한 횟수, 그때 위치)
         self.step = 0
         self.stats |= {"line_picks": 0, "belt_moves": 0, "scanned": 0, "rolls": 0, "roll_fails": 0, "roll_unsure": 0, "wrist_shots": 0, "misplaced": 0, "straightened": 0,
@@ -1533,7 +1541,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         tt = np.array(self.cfg["turntable"]["center_xy"], float)
         line = [(np.array([x, 0.0]), 60.0, self.z0 + 50) for x in np.arange(SLOT_MIN_X, self.scan_xy[0] - 60, 40.0)]
         riser2 = (self.riser[0][:2], 70.0, self.z0 + self.cfg["arm_riser"] + 10)
-        return [(tt, self.cfg["turntable"]["diameter"] / 2 + 10, self.z0 + 10), riser2, *line]
+        return [(tt, self.cfg["turntable"]["diameter"] / 2 + 10, self.table_z + 10), riser2, *line]
 
     def on_inspect_flat(self, name: str, face: str, flat: np.ndarray) -> None:
         if self.seen_flats is not None and self.seen_flats[0] == name:
@@ -2045,7 +2053,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             if box_in_grip is None:
                 raise RuntimeError(f"Arm 2가 스캔 지점의 {name}을 집지 못했다")
             self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
-            self.place(arm, name, box_in_grip, self.cfg["turntable"]["center_xy"], 0.0, self.z0, zone="table")
+            self.place(arm, name, box_in_grip, self.cfg["turntable"]["center_xy"], 0.0, self.table_z, zone="table")
         b = self.confirmed_pose(Ask.PLACED, name, arm=arm)
         off = float(np.linalg.norm(b.center[:2] - self.cfg["turntable"]["center_xy"])) if b is not None else 0.0
         if b is not None and (off > 20 or b.tilt > MAX_TILT):
@@ -2062,7 +2070,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         cam = self.cell.camera_model("table")
         tx, ty = self.cfg["turntable"]["center_xy"]
         r = (self.cfg["turntable"]["diameter"] / 2 + 10) if radius is None else radius
-        ring = [(tx + r * math.cos(a), ty + r * math.sin(a), self.z0 + h)
+        ring = [(tx + r * math.cos(a), ty + r * math.sin(a), self.table_z + h)
                 for a in np.linspace(0, 2 * math.pi, 32, endpoint=False) for h in (0.0, height)]
         px = project(cam["eye"], cam["look"], cam["up"], np.array(ring), cam["hfov"], cam["res"])
         return cv2.convexHull(px.astype(np.int32))
@@ -2078,9 +2086,9 @@ class LineFlow(Stage1Planning, flow.Flow):
         cam = self.cell.camera_model("table")
         pts = []
         for arm in self.cell.arms.values():
-            links = {"base_link": arm.kin.base, **arm.kin.links(arm.joints()[:-1])}
+            links = arm.kin.links(arm.joints()[:-1])
             for n, parts in self.col_boxes.items():
-                if n not in links:
+                if n not in links or n == "base_link":  # 받침은 기다려도 비키지 않고, 빈 턴테이블 사진에도 똑같이 있다
                     continue
                 for _, c, sz, _ in parts:
                     corners = np.array([[x, y, z] for x in (-.5, .5) for y in (-.5, .5) for z in (-.5, .5)]) * sz + c
@@ -2128,7 +2136,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             closer = (bg["depth"] - shot["depth"]) > 0.003
         pts = flow.back_project(shot["depth"], cam)
         above = (np.hypot(pts[..., 0] - tt[0], pts[..., 1] - tt[1]) < self.cfg["turntable"]["diameter"] / 2 + 15) & \
-                (pts[..., 2] > self.z0 + 1.5) & (pts[..., 2] < self.z0 + 150)
+                (pts[..., 2] > self.table_z + 1.5) & (pts[..., 2] < self.table_z + 150)
         by_depth = self.largest(closer & above & np.isfinite(shot["depth"]))
         seg = shot.get("seg")
         if seg is not None:
@@ -2343,7 +2351,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         if box_in_grip is None:
             raise RuntimeError(f"{arm_name}가 {name}을 집지 못했다 (다시 올리기)")
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
-        self.place(arm, name, box_in_grip, tuple(xy), 0.0, self.z0, zone=zone)
+        self.place(arm, name, box_in_grip, tuple(xy), 0.0, self.tray_z if zone == "storage" else self.z0, zone=zone)
 
     def count_reinduct(self, name: str, why: str, slot: float) -> None:
         verdict = self.confirm(Ask.PLACED, name, arm=self.cell.arms["arm1"])
@@ -2392,7 +2400,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
             if arm_name == "arm2":
                 self._inspect_dirty = True
-            self.place(arm, name, box_in_grip, tray["xy"], 0.0, self.z0, zone="storage")
+            self.place(arm, name, box_in_grip, tray["xy"], 0.0, self.tray_z, zone="storage")
         self.confirmed_pose(Ask.PLACED, name, arm=arm)
         if name not in self.finished:  # 놓다가 떨어뜨린 박스는 이미 치워졌다
             self.finished.add(name)
@@ -3389,7 +3397,87 @@ class LineFlow(Stage1Planning, flow.Flow):
             )
         return verdict, seen_for_table
 
+    # -- 정상 자리: 벨트 끝으로 흘려 보낼 수 없는 셀에서 Arm 2가 정상 상자를 내려놓는 책상 위 구역 (설정의 normal_spot) --
+    def boxes_in_spot(self, but: str = "") -> dict[str, Box]:
+        """정상 자리에 있는 상자. 셀이 보고 있으면 본 자세를, 아니면 놓고 나서 본 자세를 쓴다."""
+        seen = {n: b for n, b in self.cell.observed.items() if self.spot.inside(b)}
+        return {n: b for n, b in (self.spot_boxes | seen).items() if n != but}
+
+    def empty_spot(self) -> None:
+        """정상 자리의 상자를 사람이 한 번에 모두 비운다. 공정 뒤의 일이라 사람 개입 집계에 넣지 않는다."""
+        names = sorted(self.boxes_in_spot())
+        self.cell.ask_person(names[0], SPOT_FULL_WHY, also=tuple(names[1:]))
+        self.spot_boxes.clear()
+        self.cell.wait(0.3)
+        self.stats["spot_emptied"] += 1
+        self.stats["spot_emptied_boxes"] += names
+        log("정상 자리", f"사람이 정상 자리의 상자 {len(names)}개를 비움: {', '.join(names)}", boxes=names, reason="spot_full")
+
+    def _spot_grasps(self, name: str) -> list:
+        """스캔 지점의 상자를 정상 자리에 놓을 수 있게 집는 방법. 긴 상자는 가운데에서 비껴 집어야 손이 검사 카메라 집에 닿지 않는다."""
+        b, placed, out = self.cell.box(name), list(self.boxes_in_spot(but=name).values()), []
+        for g in self.reachable("arm2", b, self.cell.pile()):
+            in_grip, turn = np.eye(4), rot_z(-g.finger_yaw)
+            in_grip[:3, :3], in_grip[:3, 3] = turn @ b.rot, turn @ (b.center - g.point)
+            if self.spot.find(Held(g.end_width or b.dims[1], float(g.point[2] - b.bottom), in_grip, b), placed) is not None:
+                out.append(g)
+                if len(out) == 2:  # 하나가 막히면 쓸 다음 후보까지만 찾는다
+                    break
+        return out
+
+    def carry_to_spot(self, name: str) -> None:
+        """스캔 지점에 놓인 정상 상자를 정상 자리로 옮긴다. 자리가 없으면 팔이 빈손일 때 사람을 불러 구역을 비운다."""
+        options = self._spot_grasps(name)
+        if not options and self.boxes_in_spot(but=name):
+            self.empty_spot()
+            options = self._spot_grasps(name)
+        if not options:
+            raise RuntimeError(f"정상 자리에 {name}을 놓을 곳이 없다")
+        box_in_grip = self.grasp_box(self.cell.arms["arm2"], name, options, record=False)
+        if box_in_grip is None:
+            raise RuntimeError(f"Arm 2가 정상 자리로 옮길 {name}을 집지 못했다")
+        if not self._place_held_to_spot(name, box_in_grip):
+            self._place_held_at_scan(name, box_in_grip, self.scan_yaw, (0.0, math.pi), "정상 자리에 놓지 못한 뒤")
+            raise RuntimeError(f"정상 자리에 {name}을 놓을 곳이 없다")
+
+    def _place_held_to_spot(self, name: str, box_in_grip: np.ndarray) -> bool:
+        """든 정상 상자를 정상 자리에 내려놓고, 놓인 것을 확인한 뒤에만 정상 완료로 적는다. 놓을 자리가 없으면 든 채로 False."""
+        arm = self.cell.arms["arm2"]
+        width, height = self.held_dims(name)
+        spot = self.spot.find(Held(width, height, box_in_grip, self.cell.box(name)), list(self.boxes_in_spot(but=name).values()))
+        if spot is None:
+            return False
+        self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
+        if self.check_hold(arm, name, box_in_grip, "정상 자리로 옮기기 직전") > 40:
+            self.dropped(name, "정상 자리로 옮기기")
+            return True
+        self._inspect_dirty = True  # 검사 카메라 바로 앞이다. 다음에 쓰기 전에 가리지 않았는지 본다
+        try:
+            self.place(arm, name, box_in_grip, spot.xy, spot.yaw, self.spot.floor, turns=(0.0,),
+                       release_gap=width + RELEASE_MORE, zone="spot", clear_z=self.spot.over)
+        except Unreachable as error:  # 놓기 전에 경로가 막히면 상자를 아직 들고 있다
+            if not self.is_holding("arm2"):
+                raise
+            log("정상 자리", f"{name}을 놓으러 가는 경로가 풀리지 않음 ({error})", box=name)
+            return False
+        now = self.confirmed_pose(Ask.PLACED, name, arm=arm) or self.cell.box(name)
+        off = float(np.linalg.norm(now.center[:2] - np.array(spot.xy)))
+        if off > 20 or now.tilt > MAX_TILT:
+            raise RuntimeError(f"정상 자리에 놓기: {name}이 목표에서 {off:.0f}mm, {math.degrees(now.tilt):.0f}도 기운 채 놓임")
+        self.spot_boxes[name] = now
+        self.finished.add(name)
+        self.stats["spot_placed"] += 1
+        again = "다시 올린 뒤 " if self.reinducted.get(name) else ""
+        self.outcome(name, "normal", f"{again}정상 자리에 놓음")
+        log("정상 자리", f"Arm 2가 {name}을 정상 자리 ({spot.xy[0]:.0f}, {spot.xy[1]:.0f})에 놓음: 목표에서 {off:.1f}mm, "
+                       f"계산한 가장 좁은 틈 {spot.gap:.1f}mm, 지금 {len(self.boxes_in_spot())}개",
+            box=name, xy=list(spot.xy), yaw=math.degrees(spot.yaw), gap=spot.gap, off=off, count=len(self.boxes_in_spot()))
+        return True
+
     def _finish_normal_on_belt(self, name: str) -> None:
+        if self.spot is not None:
+            self.carry_to_spot(name)
+            return
         ans = self.answer(name)
         self.discharge(name)
         up = face_toward(self.cell.box(name), (0, 0, 1))
@@ -3426,6 +3514,11 @@ class LineFlow(Stage1Planning, flow.Flow):
         return None
 
     def _place_held_to_exit(self, name: str, box_in_grip: np.ndarray, yaw0: float, turns: tuple[float, ...]) -> None:
+        if self.spot is not None:
+            if not self._place_held_to_spot(name, box_in_grip):
+                self._place_held_at_scan(name, box_in_grip, yaw0, turns)
+                self.carry_to_spot(name)
+            return
         arm = self.cell.arms["arm2"]
         xy = self._exit_spot_for_held(name, box_in_grip, yaw0, turns)
         if xy is None:
@@ -3466,7 +3559,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             if self.check_hold(arm, name, box_in_grip, "한 번 집기 턴테이블 이동 직전") > 40:
                 self.dropped(name, "한 번 집기 턴테이블 이동")
                 return
-            self.place(arm, name, box_in_grip, self.cfg["turntable"]["center_xy"], 0.0, self.z0, zone="table")
+            self.place(arm, name, box_in_grip, self.cfg["turntable"]["center_xy"], 0.0, self.table_z, zone="table")
         b = self.confirmed_pose(Ask.PLACED, name, arm=arm)
         off = float(np.linalg.norm(b.center[:2] - self.cfg["turntable"]["center_xy"])) if b is not None else 0.0
         if b is not None and (off > 20 or b.tilt > MAX_TILT):
@@ -3485,7 +3578,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                 self.dropped(name, "한 번 집기 격리 트레이 이동")
                 return
             self._inspect_dirty = True
-            self.place(arm, name, box_in_grip, tray["xy"], 0.0, self.z0, zone="storage")
+            self.place(arm, name, box_in_grip, tray["xy"], 0.0, self.tray_z, zone="storage")
         self.confirmed_pose(Ask.PLACED, name, arm=arm)
         if name not in self.finished:  # 놓다가 떨어뜨린 박스는 이미 치워졌다
             self.finished.add(name)
@@ -3622,6 +3715,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                 turntable_gap=gap,
                 reinducted=bool(self.reinducted.get(name)),
                 can_place_exit_fn=lambda n, bg, y0, tr: self._exit_spot_for_held(n, bg, y0, tr) is not None,
+                exit_to_spot=self.spot is not None,
             )
             return
         if need_inspect:

@@ -48,7 +48,7 @@ from pxr import Gf, PhysxSchema, Sdf, UsdGeom, UsdLux, UsdPhysics, UsdShade
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from arms import add_arm, ensure_usd
 from config import HERE, OUT, box_size, load_config, product_size
-from incline import belt_center, desk_z, flip_edge_y, geometry, side_guides, side_rails
+from incline import belt_center, desk_z, flip_edge_y, geometry, side_guides, side_rails, table_z, tray_walls, tray_z
 from box_model import Content, box_mass_properties, box_mesh, content_inertia, make_atlas, sample_content
 from so101 import GRIP_DEPTH, So101, collision_boxes, finger_spec, wrist_camera_mount
 
@@ -390,7 +390,10 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
         s.block(f"/World/BeltGuide{i}", center, size, (0.43, 0.51, 0.59))
     iso = cfg["isolation"]
     for tray in iso["trays"]:
-        s.block(f"/World/Isolation/{tray['name']}", (*tray["xy"], z0 / 2), (*iso["size"], z0), (0.8, 0.55, 0.5))
+        floor = tray_z(cfg)
+        s.block(f"/World/Isolation/{tray['name']}", (*tray["xy"], floor / 2), (*iso["size"], floor), (0.8, 0.55, 0.5))
+        for i, (center, size) in enumerate(tray_walls(cfg, tray["xy"])):
+            s.block(f"/World/Isolation/{tray['name']}_wall{i}", center, size, (0.8, 0.55, 0.5))
 
     links = {}
     for name, usd in arm_usd.items():
@@ -421,9 +424,9 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
 
     if tt := cfg.get("turntable"):
         tx, ty = tt["center_xy"]
-        stand = tt["diameter"] + 10
-        s.block("/World/TurntableStand", (tx, ty, z0 / 2 - tt["height"] / 2), (stand, stand, z0 - tt["height"]), gray)
-        s.cylinder("/World/Turntable", (tx, ty, z0 - tt["height"] / 2), tt["diameter"] / 2, tt["height"], tuple(tt.get("color", (0.95, 0.95, 0.95))))
+        stand, top = tt["diameter"] + 10, table_z(cfg)
+        s.block("/World/TurntableStand", (tx, ty, top / 2 - tt["height"] / 2), (stand, stand, top - tt["height"]), gray)
+        s.cylinder("/World/Turntable", (tx, ty, top - tt["height"] / 2), tt["diameter"] / 2, tt["height"], tuple(tt.get("color", (0.95, 0.95, 0.95))))
 
     motion = cfg["content"]["motion"]
     if motion not in ("fixed", "loose"):
@@ -444,7 +447,7 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
     if sb:
         placed.append(("slot", sb, (sx, sy, z_rest)))
     if tb:
-        placed.append(("table", tb, (*cfg["turntable"]["center_xy"], z_rest)))
+        placed.append(("table", tb, (*cfg["turntable"]["center_xy"], z_rest + table_z(cfg) - z0)))
     boxes = []
     for name, b, center in placed:
         size = box_size(cfg, b)

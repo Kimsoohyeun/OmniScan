@@ -129,6 +129,8 @@ def check_files(path: str | Path, *, need_arms: bool = True, need_motion: bool =
         report.bad(str(exc), f"{shown(Path(path))}의 workcell에 sim_isaac 폴더에 있는 작업 셀 설정 이름을 적으세요. 예: workcell_real_setup.yaml")
         return report, got
     report.good(f"작업 셀 설정 {got.run.workcell}")
+    if spot := got.workcell.get("normal_spot"):
+        report.look(f"정상 상자를 놓을 자리: {spot_words(spot)}", "책상에 테이프로 표시하고 그 안을 비워 두세요. (docs/실물/실행.md 1번)")
     _cameras(report, got, NEEDED_CAMERAS if need_arms else DEPTH_CAMERAS)
     if need_arms:
         _arms(report, got)
@@ -142,6 +144,14 @@ def check_files(path: str | Path, *, need_arms: bool = True, need_motion: bool =
         report.skip("상품 등록 사진과 손가락 가림 파일. 파일 이름이 카메라 보정값으로 정해져 보정이 끝난 뒤에 봅니다.")
     _segment(report, got, features=need_arms)
     return report, got
+
+
+def spot_words(spot: dict) -> str:
+    """정상 자리의 크기와 위치를 셀 앞에 선 사람이 자로 잴 수 있는 말로 바꾼다."""
+    (x0, x1), (y0, y1) = spot["area_x"], spot["area_y"]
+    house = next(k for k in spot["keep_out"] if k["name"] == "검사 카메라 집")
+    return (f"검사 카메라 집 앞면에서 사람 쪽으로 {house['y'][0] - y1:g}mm부터 {house['y'][0] - y0:g}mm까지, "
+            f"집 왼쪽 면보다 {house['x'][0] - x0:g}mm 왼쪽부터 오른쪽으로 {x1 - x0:g}mm")
 
 
 def _missing_file(report: Report, path: Path, word: str, example: str, guide: str) -> bool:

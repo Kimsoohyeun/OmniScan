@@ -65,3 +65,37 @@ def desk_z(cfg, x):
 
 def resting_z(cfg, x, height, half_width=25):
     return max(desk_z(cfg, x - half_width), desk_z(cfg, x + half_width)) + height / 2 + 1
+
+
+def table_z(cfg):
+    """턴테이블 윗면. turntable.top_mm은 벨트 윗면에서 잰 높이이고 없으면 벨트와 같다."""
+    return cfg["plane_height"] + (cfg.get("turntable") or {}).get("top_mm", 0)
+
+
+def tray_z(cfg):
+    """격리 트레이 바닥. isolation.floor_mm은 벨트 윗면에서 잰 높이이고 없으면 벨트와 같다."""
+    return cfg["plane_height"] + (cfg.get("isolation") or {}).get("floor_mm", 0)
+
+
+def tray_walls(cfg, xy):
+    """격리 트레이 네 벽 [(중심, 크기)]. isolation.wall_mm = [두께, 바닥에서 잰 높이]가 없으면 빈 목록."""
+    isolation = cfg["isolation"]
+    if not (wall := isolation.get("wall_mm")):
+        return []
+    thick, high = wall
+    (length, width), (x, y), floor = isolation["size"], xy, tray_z(cfg)
+    z = (floor + high) / 2  # 책상에서 벽 윗면까지
+    return [((x + sx * (length + thick) / 2, y + sy * (width + thick) / 2, z),
+             (thick if sx else length + 2 * thick, thick if sy else width, floor + high))
+            for sx, sy in ((-1, 0), (1, 0), (0, -1), (0, 1))]
+
+
+def spot_z(cfg):
+    """정상 상자를 놓는 구역의 바닥 (normal_spot.floor_mm)."""
+    return cfg["plane_height"] + (cfg.get("normal_spot") or {}).get("floor_mm", 0)
+
+
+def in_normal_spot(cfg, xy):
+    """xy가 정상 상자를 놓는 구역(normal_spot) 안인가."""
+    spot = cfg.get("normal_spot")
+    return bool(spot) and all(lo <= v <= hi for v, (lo, hi) in zip(xy, (spot["area_x"], spot["area_y"])))

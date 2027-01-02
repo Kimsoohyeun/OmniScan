@@ -189,6 +189,22 @@ class UnusablePhotoFlowTests(unittest.TestCase):
             self.assertEqual(ctx.exception.failures, 3)
             self.assertNotIsInstance(ctx.exception, RuntimeError)
 
+    def test_blank_photo_never_becomes_a_turntable_background(self) -> None:
+        good, blank = {"rgb": _textured_rgb()}, {"rgb": np.zeros((120, 160, 3), np.uint8)}
+        line = flow_line.LineFlow.__new__(flow_line.LineFlow)
+        line.backgrounds, line.table_cam = [], "table"
+        line.rotate_turntable = Mock()
+        shots = [good, blank, blank, good] + [good] * 10  # 두 번째 각도에서 다시 찍은 것까지 비어 있다
+        line.cell = SimpleNamespace(shoot=Mock(side_effect=shots), turn_angle=330.0)
+        with patch.object(flow_line.flow, "log"), patch.object(flow_line, "log"), patch.object(flow_line.flow, "save"):
+            line.empty_turntable()
+            self.assertEqual(len(line.backgrounds), 12)
+            self.assertTrue(all(shot is good for shot in line.backgrounds))
+            line.backgrounds = []
+            line.cell.shoot = Mock(return_value=blank)
+            with self.assertRaises(flow_line.CameraDown):
+                line.empty_turntable()
+
     def test_camera_down_stops_belt_parks_only_free_arm_and_keeps_pending_exit(self) -> None:
         arm1 = SimpleNamespace(name="arm1", park=Mock())
         arm2 = SimpleNamespace(name="arm2", park=Mock())

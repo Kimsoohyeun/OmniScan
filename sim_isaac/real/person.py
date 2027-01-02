@@ -7,15 +7,17 @@ import os
 import select
 import sys
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 import cv2
 import numpy as np
 
 import perception as perc
 from cell_logic import Box
+from incline import in_normal_spot
 from surface_check import is_unusable_image
 
+ARM_WORDS = {"arm1": "Arm 1(흰색)", "arm2": "Arm 2(검은색)"}
 CLEAR_WAIT_S = 3.0  # 벨트가 멎고 팔이 비킨 것을 이만큼 기다려 확인한다
 
 
@@ -65,12 +67,12 @@ class Keyboard:
         return None
 
 
-def mark_boxes(rgb: np.ndarray, cam: dict, boxes: list[Box], target: Box | None = None) -> np.ndarray:
+def mark_boxes(rgb: np.ndarray, cam: dict, boxes: list[Box], targets: Sequence[Box] = ()) -> np.ndarray:
     """위 카메라 사진에 상자 윗면을 노란 선으로, 치울 상자는 굵은 빨간 선과 화살표로 그린다."""
     out = rgb.copy()
     for box in boxes:
         cv2.polylines(out, [_top(cam, box)], True, (255, 220, 0), 2, cv2.LINE_AA)
-    if target is not None:
+    for target in targets:
         quad = _top(cam, target)
         cv2.polylines(out, [quad], True, (255, 0, 0), 4, cv2.LINE_AA)
         x, y = quad.mean(axis=0).astype(int)
@@ -91,6 +93,12 @@ def where_is(cfg: dict, pose: Box | None) -> str:
     table = cfg.get("turntable")
     if table and math.hypot(x - table["center_xy"][0], y - table["center_xy"][1]) <= table["diameter"] / 2 + 10:
         return "턴테이블 위의 상자"
+    if in_normal_spot(cfg, (x, y)):
+        return "정상 자리(검사 카메라 앞 테이프 안)의 상자"
+    isolation = cfg.get("isolation") or {}
+    for tray in isolation.get("trays", ()):
+        if all(abs(v - c) <= s / 2 + 10 for v, c, s in zip((x, y), tray["xy"], isolation["size"])):
+            return f"{'왼쪽' if tray['xy'][0] < 0 else '오른쪽'} 격리 트레이의 상자"
     if abs(y) > cfg["belt"]["width"] / 2 + 15:
         return f"벨트 {'뒤쪽(팔 쪽)' if y > 0 else '앞쪽(사람 쪽)'}으로 나간 상자"
     middle = float(cfg["belt"].get("center_x", 0.0))
@@ -99,7 +107,8 @@ def where_is(cfg: dict, pose: Box | None) -> str:
 
 
 class Person:
-    """TrackedCell의 person. 상자를 치워 달라고 하고, 치웠다고 할 때까지 기다린다."""
+    """TrackedCell의 person. 상자를 치워 달라고 하고, 치웠다고 할 때까지 기다린다.
+    also: 한 번에 함께 치울 상자. holding: 상자를 쥔 채 받아 주기를 기다리는 팔. opened: 그 팔이 그리퍼를 벌린 뒤인가."""
 
     def __init__(self, device, cfg: dict, keyboard: Keyboard, folder: Callable[[], Path],
                  say: Callable[[str], None] = print, boxes: Callable[[], list[Box]] = list) -> None:
@@ -107,20 +116,27 @@ class Person:
         self._folder, self._say, self._boxes = folder, say, boxes
         self.calls: list[dict] = []
 
-    def __call__(self, name: str, pose: Box | None, why: str) -> None:
-        self._make_safe()
-        self.calls.append({"box": name, "why": why})
-        picture = self._picture(pose)
+    def __call__(self, name: str, pose: Box | None, why: str, *, also: Sequence[Box | None] = (),
+                 holding: str | None = None, opened: bool = False) -> None:
+        self._make_safe(holding)
+        self.calls.append({"box": name, "why": why} | ({"count": 1 + len(also)} if also else {}))
+        poses = [p for p in (pose, *also) if p is not None]
+        picture = self._picture(poses)
         self._say("")
         self._say("=" * 60)
-        self._say("  상자를 하나 치워 주세요. 벨트와 팔은 멈춰 있습니다.")
-        self._say(f"  치울 상자: {where_is(self.cfg, pose)}")
+        if holding:
+            self._say("  팔이 쥔 상자를 받아 주세요. 벨트와 팔은 멈춰 있습니다.")
+            self._say(f"  상자를 쥔 팔: {ARM_WORDS[holding]}")
+        else:
+            self._say(f"  상자를 {f'{1 + len(also)}개' if also else '하나'} 치워 주세요. 벨트와 팔은 멈춰 있습니다.")
+            self._say(f"  치울 상자: {where_is(self.cfg, pose)}{f' {1 + len(also)}개 모두' if also else ''}")
         self._say(f"  까닭: {why}")
-        self._say(f"  그림: {picture} ({'빨간 테두리' if pose is not None else '노란 테두리는 자리를 아는 상자'})" if picture
+        self._say(f"  그림: {picture} ({'빨간 테두리' if poses else '노란 테두리는 자리를 아는 상자'})" if picture
                   else "  그림: 위 카메라 사진을 찍지 못했습니다.")
         self._say("  다른 상자는 건드리지 마세요.")
         self._say("=" * 60)
-        self.ask("치우고 손을 완전히 뺀 다음 Enter를 누르세요. 그만하려면 q를 넣고 Enter를 누르세요.")
+        done = "손으로 상자를 받친 다음 Enter를 누르세요. 바로 그리퍼가 벌어집니다." if holding and not opened else "치우고 손을 완전히 뺀 다음 Enter를 누르세요."
+        self.ask(f"{done} 그만하려면 q를 넣고 Enter를 누르세요.")
 
     def ask(self, text: str, accept: Callable[[str], bool] = lambda answer: True) -> str:
         """답을 한 줄 받는다. 받아들일 수 없는 답이면 다시 묻고, q면 안전하게 멈춘다."""
@@ -151,13 +167,14 @@ class Person:
         self.device.hold_while(waiting)
         return got[0]
 
-    def _make_safe(self) -> None:
-        """사람 손이 들어가기 전에 벨트, 턴테이블, 두 팔이 정말 멈췄는지 장치에 물어 확인한다."""
+    def _make_safe(self, holding: str | None = None) -> None:
+        """사람 손이 들어가기 전에 벨트, 턴테이블, 두 팔이 정말 멈췄는지 장치에 물어 확인한다.
+        상자를 쥐고 받아 주기를 기다리는 팔(holding)은 비키지 않고 그 자리에서 버틴다."""
         end = self.device.clock.now() + CLEAR_WAIT_S
         while True:
             status = self.device.motion_status()
             still = status.belt_cmd == 0 and status.belt_cur == 0 and status.tt_state == "IDLE"
-            clear = self.device.arms_clear()
+            clear = self.device.arms_clear(but=holding)
             if still and clear:
                 return
             if self.device.clock.now() > end:
@@ -165,12 +182,12 @@ class Person:
             pause = self.device.clock.now() + 0.1
             self.device.hold_while(lambda: self.device.clock.now() < pause)
 
-    def _picture(self, pose: Box | None) -> Path | None:
+    def _picture(self, poses: Sequence[Box]) -> Path | None:
         shot = self.device.shoot("top")
         if is_unusable_image(shot["rgb"]):
             return None
         path = self._folder() / "person" / f"{len(self.calls):02d}.png"
         path.parent.mkdir(parents=True, exist_ok=True)
-        marked = mark_boxes(shot["rgb"], perc.camera(self.cfg, "top"), self._boxes(), pose)
+        marked = mark_boxes(shot["rgb"], perc.camera(self.cfg, "top"), self._boxes(), poses)
         cv2.imwrite(str(path), cv2.cvtColor(marked, cv2.COLOR_RGB2BGR))
         return path

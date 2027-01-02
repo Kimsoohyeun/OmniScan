@@ -12,7 +12,7 @@ from sim_isaac import flow_line
 from sim_isaac.cad import specs
 from sim_isaac.mock_cell import MockCell
 from config import load_config
-from incline import flip_edge_y, side_guides, side_rails
+from incline import flip_edge_y, side_guides, side_rails, spot_z, table_z, tray_z
 from mock_render import fixtures
 from place_path import release_offset
 from so101 import GRIP_DEPTH
@@ -75,6 +75,14 @@ class RealSetupMatchesPrintedParts(unittest.TestCase):
         part = next(p for p in specs.PARTS if p.key == "tray")
         self.assertEqual([v + 8 for v in self.cfg["isolation"]["size"]], list(part.bounds[:2]))  # 벽 4mm
         self.assertEqual(self.cfg["turntable"]["center_xy"], [0, specs.TABLE_CENTER_Y])
+        self.assertEqual(table_z(self.cfg), specs.TABLE_Z)
+        isolation = self.cfg["isolation"]
+        self.assertEqual(tray_z(self.cfg), specs.TRAY_FLOOR)
+        self.assertEqual(isolation["wall_mm"], [(part.bounds[0] - isolation["size"][0]) / 2, part.bounds[2] - specs.TRAY_FLOOR])
+
+    def test_heights_are_the_belt_height_unless_configured(self):
+        cfg = load_config(LINE)
+        self.assertEqual({table_z(cfg), tray_z(cfg), spot_z(cfg)}, {cfg["plane_height"]})
 
     def test_cameras(self):
         inspect, table = self.cams["inspect"], self.cams["table"]
@@ -162,7 +170,7 @@ class PlateIsSeparateFromBeltWidth(unittest.TestCase):
             for kind in ("standard", "tiny"):
                 _, width, height = line.cfg["box_types"][kind]
                 for shift in (-3, 3):  # 손으로 놓는 트레이의 자리 오차
-                    point = np.array([tray["xy"][0], tray["xy"][1] + shift, line.z0 + height - 20 + GRIP_DEPTH])
+                    point = np.array([tray["xy"][0], tray["xy"][1] + shift, line.tray_z + height - 20 + GRIP_DEPTH])
                     for yaw in (math.pi / 2, -math.pi / 2):
                         self.assertIsNotNone(kin.solve_down(point, yaw, line.grip_offset(width)), (tray, kind, shift, yaw))
                         self.assertIsNotNone(release_offset(kin, line.grip_offset, point, yaw, width), (tray, kind, shift, yaw))
@@ -195,6 +203,18 @@ class SideFixtures(unittest.TestCase):
         cell.teleport("pile0", (0, 34, specs.BELT_Z + 60))
         cell.land("pile0")
         self.assertAlmostEqual(cell.box("pile0").bottom, specs.BELT_Z + specs.GUIDE_RISE + 1)
+
+    def test_parked_arms_do_not_hold_up_the_turntable_photos(self):
+        """상판이 높아져 화면에 팔 받침이 걸쳐도 기다리지 않는다. 팔이 가운데로 들어오면 기다린다."""
+        cell = MockCell(one_box(load_config(REAL)))
+        line = flow_line.LineFlow(cell.cfg, cell=cell)
+        hull = line.table_hull(40 + 15)
+        self.assertFalse(line.table_blocked(hull))
+        arm = cell.arms["arm2"]
+        point = [*cell.cfg["turntable"]["center_xy"], specs.TABLE_Z + 30]
+        arm.actual[:-1] = next(q for yaw in np.linspace(-math.pi, math.pi, 13)
+                               if (q := arm.kin.solve_down(point, yaw, line.grip_offset(40))) is not None)
+        self.assertTrue(line.table_blocked(hull))
 
 
 class HandPile(unittest.TestCase):
