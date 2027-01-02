@@ -249,7 +249,7 @@ class RunLineTest(unittest.TestCase):
             "벨트 오차가 큼": (edit("motion.yaml", lambda d: d["belt"]["forward"][50].update(offset_mm=-9.0)), "error_mm: 13"),
             "link.yaml 없음": (drop("link.yaml"), "cp real/link.example.yaml"),
             "비밀 파일 없음": (edit("link.yaml", lambda d: d.update(host="192.168.50.2")), "make-token"),
-            "등록 사진 없음": (photos, "등록 사진 파일이 없습니다"),
+            "등록 사진 없음": (photos, "real.register_photos"),
             "가림 파일 없음": (mask, "real.wrist_mask"),
             "모델 없음": (drop("model.pt"), "segment.weights"),
         }

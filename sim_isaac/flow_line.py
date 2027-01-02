@@ -49,6 +49,7 @@ import pickle
 import sys
 import time
 from dataclasses import replace
+from typing import NamedTuple
 from pathlib import Path
 
 _HERE = str(Path(__file__).resolve().parent)
@@ -101,10 +102,10 @@ from box_ledger import FOOTPRINT_MARGIN_MM  # noqa: E402
 from belt_split import END_MARGIN, BeltSplit  # noqa: E402
 from place_path import BELT_CLEAR  # noqa: E402
 from normal_spot import CLEAR, RELEASE_MORE, Held, SpotPlanner, gaps  # noqa: E402
-from box_model import FACES, ean13  # noqa: E402
+from box_model import FACES, barcode_scale, ean13  # noqa: E402
 from cell_logic import FACE_KO, LOOK, MAX_TILT, Box, Tray, _sep_axis_overlap, covered, face_frame, face_normal, face_toward, grasps, grip_depth, judge, moved, project, rollable_faces, view_pose  # noqa: E402
 from cell_port import Ask, Check, LineCellPort, Unconfirmed, Verdict  # noqa: E402
-from config import OUT as OUT_ROOT, load_config  # noqa: E402
+from config import OUT as OUT_ROOT, known_products, load_config, product_size  # noqa: E402
 from inspect_view import BLOCKED_AREA, inspect_blockage  # noqa: E402
 from PIL import Image  # noqa: E402
 from prescan import PrescanROI, run_prescan  # noqa: E402
@@ -340,6 +341,126 @@ def make_gifs() -> list[str]:
 
 class InspectionInvalidated(RuntimeError):
     """판정에 쓰던 상자 이름을 다시 확인해야 한다."""
+
+
+class WristRefPose(NamedTuple):
+    """스캔 지점에서 손목 카메라로 찍을 등록 자세 하나."""
+
+    product: int
+    box_key: str
+    barcode_face: str
+    size: tuple[float, float, float]
+    pose_index: int
+    roll: float
+    turn: float
+    height: float
+    gallery: bool
+    up_has_barcode: bool
+    far_has_barcode: bool
+
+    @property
+    def step_id(self) -> str:
+        return f"wrist:{self.product}:{self.box_key}:{self.pose_index}"
+
+    @property
+    def expected_dims(self) -> tuple[float, float, float]:
+        l, w, h = self.size
+        horiz = (l, w) if abs(math.cos(self.roll)) > 0.5 else (l, h)
+        a, b = sorted(horiz, reverse=True)
+        return (float(a), float(b), float(self.height))
+
+
+class InspectRefPose(NamedTuple):
+    """아래 검사 카메라로 찍을 등록 면 하나."""
+
+    product: int
+    box_key: str
+    barcode_face: str
+    face: str
+    size: tuple[float, float, float]
+    has_barcode: bool
+
+    @property
+    def step_id(self) -> str:
+        return f"inspect:{self.product}:{self.box_key}:{self.face}"
+
+
+def reference_photo_plan(cfg: dict, known: tuple[int, ...] | None = None) -> tuple[list[WristRefPose], list[InspectRefPose]]:
+    """등록 사진 촬영 순서(손목 카메라 자세 + 검사 카메라 면)를 만든다. 시뮬레이션과 실물이 같은 계획을 쓴다."""
+    products = tuple(known_products(cfg) if known is None else known)
+    wrist_poses: list[WristRefPose] = []
+    inspect_poses: list[InspectRefPose] = []
+    has_inspect = "inspect" in (cfg.get("cameras") or {})
+    for p in products:
+        size = tuple(float(v) for v in product_size(cfg, p))
+        has_s = size[1] != size[2]
+        raw = [
+            (f"ref{p}", "top", 0.0, 0.0, size[2], True, True, False),
+            (f"ref{p}s", "side", math.pi / 2, 0.0, size[1], True, True, False),
+            (f"ref{p}", "top", math.pi, 0.0, size[2], False, False, False),
+            (f"ref{p}", "top", math.pi / 2, 0.0, size[1], False, False, True),
+            (f"ref{p}", "top", -math.pi / 2, 0.0, size[1], False, False, False),
+            (f"ref{p}s", "side", 0.0, math.pi, size[2], False, False, True),
+        ]
+        idx = 0
+        for box_key, bar_face, roll, turn, height, gallery, up_bar, far_bar in raw:
+            if box_key.endswith("s") and not has_s:
+                continue
+            wrist_poses.append(WristRefPose(p, box_key, bar_face, size, idx, roll, turn, height, gallery, up_bar, far_bar))
+            idx += 1
+    if has_inspect:
+        for p in products:
+            size = tuple(float(v) for v in product_size(cfg, p))
+            has_s = size[1] != size[2]
+            has_e = len(set(size)) > 1 and barcode_scale(size[1], size[2]) is not None
+            items = [(f"ref{p}", "top", "top", True), (f"ref{p}", "top", "bottom", False), (f"ref{p}", "top", "front", False)]
+            if has_e:
+                items.append((f"ref{p}e", "front", "front", True))
+            if has_s:
+                items.append((f"ref{p}", "top", "side", False))
+                items.append((f"ref{p}s", "side", "side", True))
+            for box_key, bar_face, face, has_bar in items:
+                inspect_poses.append(InspectRefPose(p, box_key, bar_face, face, size, has_bar))
+    return wrist_poses, inspect_poses
+
+
+class _SimReferencePlacer:
+    """시뮬레이션 기본 등록 촬영: 상자를 순간 이동해 찍고 보관 자리로 돌린다."""
+
+    def __init__(self, line: "LineFlow") -> None:
+        self.line = line
+        self._r_down = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]])
+
+    def capture_wrist(self, pose: WristRefPose, shoot_fn) -> dict | None:
+        cell = self.line.cell
+        if pose.box_key not in cell.meta:
+            return None
+        sx, sy = self.line.scan_xy
+        cell.teleport(pose.box_key, (sx, sy, self.line.z0 + pose.height / 2 + 1), self.line.scan_yaw + pose.turn, pose.roll)
+        cell.wait(0.4)
+        shot = shoot_fn(pose.box_key)
+        bar_face = cell.meta[pose.box_key]["barcode"]
+        ref_items = [(view, flat, face == bar_face) for face, view, flat, _ in shot["flats"]]
+        cell.teleport(pose.box_key, cell.parking(cell.park_slot[pose.box_key]), math.radians(cell.parking_yaw))
+        return {"feature": shot["feature"], "ref_items": ref_items}
+
+    def capture_inspect(self, pose: InspectRefPose, shoot_fn) -> dict | None:
+        cell = self.line.cell
+        if pose.box_key not in cell.meta:
+            return None
+        cam = cell.camera_model("inspect")
+        face_at = cam["eye"] + np.array([0.0, 0.0, 140.0])  # 검사 카메라 위 140mm (초점 범위 가운데)
+        c, n, u, _ = face_frame(pose.face, pose.size)
+        v = np.cross(n, u)
+        rot = self._r_down @ np.column_stack([u, v, n]).T
+        cell.teleport_pose(pose.box_key, face_at - rot @ c, rot)
+        cell.tick()  # 1/60초 동안 약 1.4mm 내려오며 렌더 자세가 반영된다
+        shot = shoot_fn(pose.box_key, pose.face)
+        b = shot["box"]
+        if np.linalg.norm(b.center[:2] - cam["eye"][:2]) > 10:
+            raise RuntimeError(f"setup_db: {pose.box_key}이 검사 카메라 위로 옮겨지지 않았다 ({b.center})")
+        cell.teleport(pose.box_key, cell.parking(cell.park_slot[pose.box_key]), math.radians(cell.parking_yaw))
+        return shot
 
 
 class LineFlow(Stage1Planning, flow.Flow):
@@ -855,6 +976,7 @@ class LineFlow(Stage1Planning, flow.Flow):
     def wrist_read(self, name: str, which: str) -> tuple[str | None, np.ndarray | None, str]:
         """손목 카메라로 면 하나를 찍어 알고 있는 박스 자세로 펴고 바코드를 읽는다. 반환: (바코드, 편 영상, 면 이름)"""
         self._last_wrist_unusable = False
+        self._last_wrist_capture = None
         arm = self.cell.arms["arm2"]
         b = self.cell.box(name)
         face, pose = self.wrist_look(b, which)
@@ -880,6 +1002,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         c, n, u, size_uv = face_frame(face, b.size)
         flat = flatten_face(rgb, cam, b.rot @ c + b.center, b.rot @ u, b.rot @ np.cross(n, u), size_uv)
         code = decode([flat])
+        self._last_wrist_capture = (rgb, cam, b, face, flat)
         if self.seen_flats is not None and self.seen_flats[0] == name:
             self.seen_flats[1].append((face, view_kind(which), flat[FLAT_MARGIN:-FLAT_MARGIN, FLAT_MARGIN:-FLAT_MARGIN].copy(), code is not None))
             if hasattr(self, "_pose_seen_faces"):
@@ -1981,64 +2104,73 @@ class LineFlow(Stage1Planning, flow.Flow):
             entries.append((feature, product, size))
         return entries
 
-    def capture_reference_photos(self) -> tuple[int, list]:
-        sx, sy = self.scan_xy
+    def capture_reference_photos(self, placer=None) -> tuple[int, list]:
+        """등록 사진(손목 카메라 4~6자세 + 검사 카메라 3~6면)을 찍어 gallery와 ref_flats에 채운다.
+
+        placer는 상자를 놓는 일만 갈아 끼운다(None이면 시뮬레이션 teleport). 찍기·펴기·등록은 함께 쓴다.
+        """
+        active_placer = _SimReferencePlacer(self) if placer is None else placer
+        wrist_poses, inspect_poses = reference_photo_plan(self.cfg, self.known)
         shots, entries = 0, []
-        for p in self.known:
-            size = self.cell.meta[f"ref{p}"]["size"]
-            poses = [(f"ref{p}", 0.0, 0.0, size[2], True), (f"ref{p}s", math.pi / 2, 0.0, size[1], True),
-                     (f"ref{p}", math.pi, 0.0, size[2], False), (f"ref{p}", math.pi / 2, 0.0, size[1], False),
-                     (f"ref{p}", -math.pi / 2, 0.0, size[1], False), (f"ref{p}s", 0.0, math.pi, size[2], False)]
-            for name, roll, turn, height, gallery in poses:
-                if name not in self.cell.meta:
-                    continue
-                self.cell.teleport(name, (sx, sy, self.z0 + height / 2 + 1), self.scan_yaw + turn, roll)
-                self.cell.wait(0.4)
-                self.seen_flats = (name, [])
-                _, feature = self.scan(name)
-                if gallery and feature is not None:
-                    self.gallery.add(feature, p, size)
-                    entries.append((feature, p, size))
-                self.wrist_read(name, "far")
-                bar_face = self.cell.meta[name]["barcode"]
-                for face, view, flat, _ in self.seen_flats[1]:
-                    self.ref_flats.setdefault((p, view, flat.shape[:2], face == bar_face), []).append(flat)
-                    shots += 1
+
+        def shoot_wrist(box_name: str) -> dict:
+            self.seen_flats = (box_name, [])
+            try:
+                up_code, feature = self.scan(box_name)
+                up_cap = getattr(self, "_last_wrist_capture", None)
+                far_code, far_flat, _ = self.wrist_read(box_name, "far")
+                far_cap = getattr(self, "_last_wrist_capture", None)
+                flats = list(self.seen_flats[1])
+            finally:
                 self.seen_flats = None
-                self.cell.teleport(name, self.cell.parking(self.cell.park_slot[name]), math.radians(self.cell.parking_yaw))
-        self.cell.arms["arm2"].park()
-        if "inspect" in self.cfg["cameras"]:
+            return {
+                "feature": feature,
+                "flats": flats,
+                "up_code": up_code,
+                "far_code": far_code,
+                "up": up_cap,
+                "far": far_cap,
+                "far_flat": far_flat,
+            }
+
+        def shoot_inspect(box_name: str, face_name: str) -> dict:
             cam = self.cell.camera_model("inspect")
-            face_at = cam["eye"] + np.array([0.0, 0.0, 140.0])  # 검사 카메라 위 140mm (초점 범위 가운데)
-            r_down = np.array([[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]])  # u->+x, v->-y, n->-z(카메라 쪽)
-            for p in self.known:
-                size = self.cell.meta[f"ref{p}"]["size"]
-                ins_poses = [(f"ref{p}", "top"), (f"ref{p}", "bottom"), (f"ref{p}", "front")]
-                if f"ref{p}e" in self.cell.meta:
-                    ins_poses.append((f"ref{p}e", "front"))
-                if size[1] != size[2]:
-                    ins_poses.append((f"ref{p}", "side"))
-                    if f"ref{p}s" in self.cell.meta:
-                        ins_poses.append((f"ref{p}s", "side"))
-                for name, face in ins_poses:
-                    c, n, u, size_uv = face_frame(face, size)
-                    v = np.cross(n, u)
-                    rot = r_down @ np.column_stack([u, v, n]).T
-                    self.cell.teleport_pose(name, face_at - rot @ c, rot)
-                    self.cell.tick()  # 1/60초 동안 약 1.4mm 내려오며 렌더 자세가 반영된다
-                    shot, usable = self._shoot_usable("inspect", subframes=24)
-                    if not usable:
-                        raise RuntimeError(f"setup_db: 검사 카메라가 {name}의 등록 사진을 찍지 못했다")
-                    rgb = shot["rgb"]
-                    b = self.cell.box(name)
-                    if np.linalg.norm(b.center[:2] - cam["eye"][:2]) > 10:
-                        raise RuntimeError(f"setup_db: {name}이 검사 카메라 위로 옮겨지지 않았다 ({b.center})")
-                    flat = flatten_face(rgb, cam, b.rot @ c + b.center, b.rot @ u, b.rot @ v, size_uv)
-                    cropped = flat[FLAT_MARGIN:-FLAT_MARGIN, FLAT_MARGIN:-FLAT_MARGIN].copy()
-                    self.ref_flats.setdefault((p, "inspect", cropped.shape[:2], face == self.cell.meta[name]["barcode"]), []).append(cropped)
-                    entries.extend(self.add_inspect_appearance(p, cropped, size))
-                    shots += 1
-                    self.cell.teleport(name, self.cell.parking(self.cell.park_slot[name]), math.radians(self.cell.parking_yaw))
+            shot, usable = self._shoot_usable("inspect", subframes=24)
+            if not usable:
+                raise RuntimeError(f"setup_db: 검사 카메라가 {box_name}의 등록 사진을 찍지 못했다")
+            rgb = shot["rgb"]
+            b = self.cell.box(box_name)
+            c, n, u, size_uv = face_frame(face_name, b.size)
+            v = np.cross(n, u)
+            flat = flatten_face(rgb, cam, b.rot @ c + b.center, b.rot @ u, b.rot @ v, size_uv)
+            cropped = flat[FLAT_MARGIN:-FLAT_MARGIN, FLAT_MARGIN:-FLAT_MARGIN].copy()
+            return {"rgb": rgb, "cam": cam, "box": b, "face": face_name, "flat": flat, "cropped": cropped}
+
+        for pose in wrist_poses:
+            result = active_placer.capture_wrist(pose, shoot_wrist)
+            if result is None:
+                continue
+            if pose.gallery and result.get("feature") is not None:
+                self.gallery.add(result["feature"], pose.product, pose.size)
+                entries.append((result["feature"], pose.product, pose.size))
+            for view, flat, has_bar in result["ref_items"]:
+                self.ref_flats.setdefault((pose.product, view, flat.shape[:2], has_bar), []).append(flat)
+                shots += 1
+        self.cell.arms["arm2"].park()
+        if inspect_poses:
+            for pose in inspect_poses:
+                result = active_placer.capture_inspect(pose, shoot_inspect)
+                if result is None:
+                    continue
+                cropped = result["cropped"]
+                self.ref_flats.setdefault((pose.product, "inspect", cropped.shape[:2], pose.has_barcode), []).append(cropped)
+                if "gallery_entries" in result:
+                    for feat, prod, sz in result["gallery_entries"]:
+                        self.gallery.add(feat, prod, sz)
+                        entries.append((feat, prod, sz))
+                else:
+                    entries.extend(self.add_inspect_appearance(pose.product, cropped, pose.size))
+                shots += 1
         self.cell.wait(0.3)
         return shots, entries
 
