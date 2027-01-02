@@ -23,6 +23,7 @@ MOTORS = (*JOINTS, GRIPPER)
 BY_ID = Path("/dev/serial/by-id")
 JOG_LIMIT_DEG = 5
 PARK_SPEED_LIMIT = 0.2  # rad/s, 처음 움직일 때 쓰는 소프트웨어 상한
+START_OUTSIDE_DEG = 1.0  # 기준 자세를 이만큼까지 벗어난 채 시작해도 된다. 대기 자세가 관절 끝이라 접어 둔 팔은 조금씩 벗어난다
 START_SLACK_TICKS = 11  # 약 1°. 가만히 있어도 엔코더 값은 한두 눈금씩 바뀐다
 TEMPERATURE_EVERY = 60  # 틱. 온도는 천천히 변하므로 1초에 한 번만 읽어 통신을 줄인다
 
@@ -165,6 +166,7 @@ class RealArm(ArmMotion):
         self._tracking = Overrun(self.n, limits.tracking_s)
         self._overload = Overrun(len(MOTORS), limits.load_s)
         self.release_grip = False  # 그리퍼가 원인인 정지에서는 쥔 힘을 푼다
+        self.pace = 1.0  # 공정 속도의 배율. 1보다 작으면 같은 길을 더 잘게 나눠 천천히 간다
 
     def _send(self):
         self.pair.require_running()
@@ -174,6 +176,29 @@ class RealArm(ArmMotion):
         if self._actual is None:
             raise RuntimeError(f"{self.name}의 관절을 아직 읽지 않았습니다.")
         return self._actual.copy()
+
+    def move(self, q, speed=1.0):
+        super().move(q, speed * self.pace)
+
+    def follow(self, path, mm_per_s, length_mm, *, on_tick=None):
+        super().follow(path, mm_per_s * self.pace, length_mm, on_tick=on_tick)
+
+    def gripper(self, angle, seconds=0.5):
+        """흐름은 손을 0.15초에 다 벌리기도 한다. 한 틱 한도를 넘는 속도면 멈추지 않고 그만큼 천천히 벌린다."""
+        mapping = self.control.joint_map
+        scale = abs(np.ptp(mapping.follower[:, -1]) / np.ptp(mapping.model_deg[:, -1]))
+        units = scale * abs(math.degrees(angle - self.target[-1]))
+        shortest = 1.5 * units / (0.9 * self.control.max_step[-1]) / 60  # 가운데에서 평균의 1.5배로 가장 빠르다
+        super().gripper(angle, max(seconds, shortest) / self.pace)
+
+    def hold(self, q, grip=None):
+        """한 틱에 갈 거리를 배율만큼 줄이고 나머지는 다음 틱에 나눠 간다."""
+        start = self.target.copy()
+        goal = np.append(np.asarray(q, float), start[-1] if grip is None else grip)
+        steps = math.ceil(1 / self.pace - 1e-9)
+        for i in range(1, steps + 1):
+            now = start + (goal - start) * i / steps
+            super().hold(now[:-1], now[-1])
 
     def gripper_reading(self) -> GripperReading:
         """각도와 부하는 마지막 틱의 값이고 움직임 여부는 지금 읽는다."""
@@ -255,8 +280,13 @@ class RealArms:
                 if moved(before, raw_positions[arm.name]):
                     raise RuntimeError(
                         f"{arm.name} 시작 자세가 바뀌었습니다. 움직임을 멈춘 뒤 다시 시작하세요.")
-                arm.target[:] = arm.joints()
-                arm._sent = arm.joints()
+                inside = arm.control.joint_map.nearest(arm.joints())
+                off = np.degrees(np.abs(inside - arm.joints()))
+                if off.max() > START_OUTSIDE_DEG:
+                    raise RuntimeError(f"{arm.name} {MOTORS[int(off.argmax())]}이 map에서 잰 기준 자세를 {off.max():.1f}° 벗어났습니다. "
+                                       "팔을 손으로 안쪽으로 옮기고 다시 시작하세요.")
+                arm.target[:] = inside
+                arm._sent = inside.copy()
             self._active = True
             for arm in self.arms.values():
                 arm.drive.hold_position(raw_positions[arm.name])

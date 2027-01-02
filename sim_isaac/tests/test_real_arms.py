@@ -164,6 +164,26 @@ class RealArmsTest(unittest.TestCase):
         with self.pair.motion(shown):
             self.assertEqual(self.robot.goals, self.robot.raw)
 
+    def test_folded_arm_a_little_past_the_reference_pose_can_start(self):
+        """대기 자세는 관절 끝(-100도)이라, 접어 둔 팔을 읽으면 기준 자세를 조금 벗어난다."""
+        bounds = [[-120, -100, -120, -120, -120, 0], [120] * 5 + [100]]
+        self.arm.control.joint_map = JointMap("arm1", bounds, bounds)
+        self.robot.raw["shoulder_lift"] = 2048 - 1004
+        with self.pair.motion():
+            self.arm.park_slowly()
+            self.robot.raw["shoulder_lift"] = 2048 - 1003
+            self.pair.tick()
+        self.assert_torque_on()
+
+    def test_arm_far_past_the_reference_pose_does_not_start(self):
+        bounds = [[-120, -100, -120, -120, -120, 0], [120] * 5 + [100]]
+        self.arm.control.joint_map = JointMap("arm1", bounds, bounds)
+        self.robot.raw["shoulder_lift"] = 2048 - 1020
+        with self.assertRaisesRegex(RuntimeError, "손으로 안쪽으로"):
+            with self.pair.motion():
+                pass
+        self.assertFalse(self.robot.torque_enabled)
+
     def test_pose_changed_after_confirmation_does_not_start(self):
         shown = {name: robot.raw.copy() for name, robot in self.robots.items()}
         self.robot.raw["elbow_flex"] += 40
@@ -211,6 +231,15 @@ class RealArmsTest(unittest.TestCase):
                 self.assertEqual(len(reads), self.pair.clock.ticks)
                 np.testing.assert_allclose(np.diff(reads), 1 / 60)
         self.assert_torque_on()
+
+    def test_quick_opening_is_slowed_to_the_step_limit(self):
+        with self.pair.motion():
+            self.arm.gripper(np.deg2rad(5))
+            self.arm.gripper(np.deg2rad(95), 0.15)
+            self.arm.wait(0.1)
+            self.assertAlmostEqual(np.rad2deg(self.arm.joints()[-1]), 95)
+        steps = np.abs(np.diff([goals["gripper"] for _, goals in self.robot.writes])) / 10
+        self.assertLessEqual(steps.max(), 8)
 
     def test_blocked_gripper_can_hold_a_box(self):
         with self.pair.motion():

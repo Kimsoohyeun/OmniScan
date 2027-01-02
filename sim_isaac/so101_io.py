@@ -10,6 +10,7 @@ import numpy as np
 
 from so101 import GRIPPER, JOINTS
 
+READ_SLACK = 3.0  # 읽을 때만 허용하는 기준 자세 바깥(도, 그리퍼는 0~100 단위). 대기 자세가 관절 끝(-100도)이라 읽은 값이 조금씩 넘나든다
 FIELDS = tuple(f"{name}.pos" for name in (*JOINTS, GRIPPER))
 
 
@@ -40,13 +41,13 @@ class JointMap:
             raise ValueError("LeRobot 그리퍼 범위는 0~100입니다.")
 
     @staticmethod
-    def _convert(values, source, dest):
+    def _convert(values, source, dest, slack=0.0):
         values = vector(values)
         low, high = source.min(axis=0), source.max(axis=0)
         # 각도와 라디안 왕복 변환으로 생기는 끝점 반올림 오차만 허용한다.
-        if np.any(values < low - 1e-9) or np.any(values > high + 1e-9):
+        if np.any(values < low - slack - 1e-9) or np.any(values > high + slack + 1e-9):
             raise ValueError("보정할 때 측정한 관절 범위를 벗어났습니다.")
-        values = np.clip(values, low, high)
+        values = np.clip(values, low - slack, high + slack)
         return dest[0] + (values - source[0]) * (dest[1] - dest[0]) / (source[1] - source[0])
 
     def encode(self, radians):
@@ -54,7 +55,12 @@ class JointMap:
         return dict(zip(FIELDS, map(float, target)))
 
     def decode(self, observation):
-        return np.deg2rad(self._convert(positions(observation), self.follower, self.model_deg))
+        """읽은 위치를 모델 각도로 바꾼다. 보내는 목표(encode)는 기준 자세 안쪽만 된다."""
+        return np.deg2rad(self._convert(positions(observation), self.follower, self.model_deg, READ_SLACK))
+
+    def nearest(self, radians):
+        """보낼 수 있는 가장 가까운 각도(rad)."""
+        return np.clip(vector(radians), *np.deg2rad([self.model_deg.min(axis=0), self.model_deg.max(axis=0)]))
 
 
 class SO101Control:

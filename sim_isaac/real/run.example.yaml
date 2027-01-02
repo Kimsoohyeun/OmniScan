@@ -1,0 +1,26 @@
+# 실물 실행 설정. real/run.yaml로 복사해 고친다 (깃에 올라가지 않는다).
+#   cp real/run.example.yaml real/run.yaml
+# 상대 경로는 모두 sim_isaac 폴더 기준이다.
+
+# 작업 셀의 치수와 속도. real/arms.yaml의 workcell과 같은 파일이어야 한다.
+# 벨트를 잰 뒤 이 파일의 belt.speed를 잰 속도로 고친다.
+workcell: workcell_real_setup.yaml
+
+# local: 카메라, 벨트·턴테이블, 두 팔을 모두 이 컴퓨터에 꽂는다. 지금 셀의 구성이다 (2027-01-02). link는 쓰지 않는다.
+# jetson: 카메라와 벨트·턴테이블을 Jetson에 꽂고 랜선으로 잇는다. 실기기에서 확인하지 않았다.
+connection: local
+
+arms: real/arms.yaml
+link: real/link.yaml   # connection이 jetson일 때만 쓴다
+# 아래 두 파일은 jetson으로 이을 때도 이 컴퓨터에 있어야 한다. Jetson에 있는 파일을 그대로 복사한다.
+cameras: real/cameras.yaml
+motion: real/motion.yaml
+
+# 위 카메라 사진에서 상자를 찾는 모델
+segment:
+  weights: out/seg/model_v2.pt
+  device: auto   # auto는 그래픽카드가 있으면 쓴다. cuda, cpu로 정할 수도 있다
+  score: 0.6     # 이보다 확신이 낮은 상자는 버린다 (시뮬레이션에서 쓰던 값, 실물 확인 필요)
+
+# run --slow일 때의 팔 속도 배율. 0.3이면 평소의 30%
+slow: 0.3
