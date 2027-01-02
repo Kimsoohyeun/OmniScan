@@ -364,7 +364,7 @@ Isaac 렌더링 설정은 기존 `hfov`를 사용한다. 실측 내부 파라미
 
 ### 실물 기준 배치와 적층 시험 설정
 
-[실측 설정 템플릿](workcell_real_setup.yaml)을 복사해 측정한 벨트 치수·속도·경사, 팔 기준점·받침 높이, 카메라 보정값을 넣는다. 템플릿의 기본값은 Isaac 작업 셀이다. `--prepare-only`로 실행하면 생성된 `workcell.yaml`에서 장비와 좌표를 확인할 수 있다.
+[실측 설정 템플릿](workcell_real_setup.yaml)을 복사해 측정한 벨트 치수·속도·경사, 팔 기준점·받침 높이, 카메라 보정값을 넣는다. 템플릿의 기본값은 출력 부품의 설계 치수(`cad/specs.py`)이고 카메라 자리와 화각은 보정 전 값이다. `--prepare-only`로 실행하면 생성된 `workcell.yaml`에서 장비와 좌표를 확인할 수 있다.
 
 ```bash
 python sim_isaac/sim2real.py basic --case single --workcell sim_isaac/workcell_real_setup.yaml --prepare-only

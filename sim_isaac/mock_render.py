@@ -8,7 +8,7 @@ import cv2
 import numpy as np
 
 from box_model import FACES, box_mesh, make_atlas
-from incline import belt_center, desk_z, geometry
+from incline import belt_center, desk_z, flip_edge_y, geometry, side_guides, side_rails
 from so101 import rpy_matrix
 
 _IDENTITY = np.eye(3)
@@ -143,7 +143,10 @@ def fixtures(cfg):
               Solid((center, 0, z - thick / 2), (length, width, thick), (39, 40, 43))]
     if feed := cfg.get("feed_stage_mm"):
         solids.append(Solid((center - (length + feed) / 2, 0, z - 10), (feed, width, 20)))
-    if guide := belt.get("guide_mm"):
+    solids += [Solid(center, size, (150, 152, 155)) for center, size in side_rails(belt, z)]
+    if guides := side_guides(belt, z):
+        solids += [Solid(center, size, (110, 130, 150)) for center, size in guides]
+    elif guide := belt.get("guide_mm"):
         ledge, h = guide
         t = 4
         for side in (-1, 1):
@@ -154,7 +157,7 @@ def fixtures(cfg):
         beta = math.radians(plate.get("incline", 0))
         if beta:
             x, y = plate["center_xy"]
-            far, edge = y - plate["size"][1] / 2, -width / 2
+            far, edge = y - plate["size"][1] / 2, flip_edge_y(cfg)
             run = edge - far
             rot = rpy_matrix(-beta, 0, 0)
             mid = np.array([x, (edge + far) / 2, z + run * math.tan(beta) / 2])

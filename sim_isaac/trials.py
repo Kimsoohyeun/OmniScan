@@ -11,6 +11,7 @@
   - 바코드 면은 윗면, 바닥면, 긴 옆면 둘, 끝면 둘 중에서 고르고 (끝면은 드물게), 8%는 바코드를 가린다 (none)
   - 바코드가 있는 DB 상품의 20%는 겉면 파손(찢김, 눌림, 얼룩)이 있다. 70%는 바코드 면에, 30%는 다른 면에 둔다
   - 1층은 Arm 1 앞 더미 자리(벨트 시작 쪽)에 겹치지 않게 흩고, 1~2개를 그 위에 얹는다 (2층)
+  - --density hand는 실물 벨트(폭 85mm)에 사람이 쌓을 수 있는 더미다 (3~5개, 1~2단, 벨트 옆으로 7mm까지, workcell_real_setup.yaml)
   - --density low|mid|high를 주면 밀집도 3단계(낮음 3개 >30mm 떨어짐 / 중간 5개 1층 0~3mm 밀착 / 높음 1층 5개 밀착 + 2층 2개)로 만든다
 
 정답 (기대하는 마지막 처리)
@@ -45,11 +46,14 @@ OUT = HERE / "out" / "trials"
 KPI_OUT = HERE / "out" / "kpi"
 FACE_WEIGHTS = {"top": 0.3, "bottom": 0.16, "side": 0.2, "side2": 0.2, "front": 0.07, "back": 0.07}
 DAMAGES = ("torn", "crushed", "wet")
-DENSITY_SEED_OFFSET = {"low": 10000, "mid": 20000, "high": 30000}
+DENSITY_SEED_OFFSET = {"low": 10000, "mid": 20000, "high": 30000, "hand": 40000}
 DENSITY_COUNTS = {"low": (3, 0), "mid": (5, 0), "high": (5, 2)}  # (1층 박스 수, 2층 박스 수)
 LOW_MIN_GAP_MM = 30.0
 TIGHT_GAP_RANGE_MM = (0.0, 3.0)
-_ARM1_CACHE: dict[str, object] = {}
+HAND_COUNTS = (3, 4, 5)  # 사람이 실물 벨트에 손으로 쌓는 더미의 상자 수
+HAND_SIDE = 85 / 2 + 7.0  # 실물 벨트에 쌓을 때 상자 꼭짓점의 |y| 상한. 고무면 옆 강재 턱(폭 7.5mm) 위로 7mm까지 (mm)
+HAND_STACK_INSET = 5.0  # 2층 상자의 가운데가 받치는 상자 윗면 안쪽으로 이만큼 들어와야 손을 떼도 서 있다 (mm)
+_ARM1_CACHE: dict[tuple, object] = {}
 
 
 def corners(xy, size, yaw_deg) -> np.ndarray:
@@ -67,6 +71,13 @@ def overlap(p: np.ndarray, q: np.ndarray, margin: float = 0.0) -> bool:
             if a.max() + margin <= b.min() or b.max() + margin <= a.min():
                 return False
     return True
+
+
+def inside(poly: np.ndarray, points: np.ndarray) -> bool:
+    """점이 모두 볼록 다각형(반시계 방향) 안에 있는가."""
+    edge = np.roll(poly, -1, axis=0) - poly
+    rel = points[:, None] - poly[None]
+    return bool((edge[:, 0] * rel[..., 1] - edge[:, 1] * rel[..., 0] >= 0).all())
 
 
 def _point_seg_dist(pt: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
@@ -94,18 +105,18 @@ def poly_dist(p: np.ndarray, q: np.ndarray) -> float:
 
 def _get_arm1(cfg: dict):
     """Arm 1 역기구학 객체 (SO-101 URDF가 없으면 None)."""
-    if "arm1" not in _ARM1_CACHE:
-        try:
-            from so101 import So101, finger_spec
+    from so101 import So101, finger_spec
 
-            trim, _ = finger_spec(cfg)
-            _ARM1_CACHE["arm1"] = So101(cfg["arm1"]["axis_xy"], cfg["arm1"]["facing"],
-                                        cfg["plane_height"] + cfg["arm_riser"], finger_trim=trim)
-            _ARM1_CACHE["trim"] = trim
+    trim, _ = finger_spec(cfg)
+    base = (*cfg["arm1"]["axis_xy"], cfg["arm1"]["facing"], cfg["plane_height"] + cfg["arm_riser"], trim)
+    if base not in _ARM1_CACHE:
+        try:
+            _ARM1_CACHE[base] = So101(cfg["arm1"]["axis_xy"], cfg["arm1"]["facing"],
+                                      cfg["plane_height"] + cfg["arm_riser"], finger_trim=trim)
         except FileNotFoundError:
-            _ARM1_CACHE["arm1"] = None
-            _ARM1_CACHE["trim"] = 0.0
-    return _ARM1_CACHE["arm1"], float(_ARM1_CACHE["trim"])
+            _ARM1_CACHE[base] = None
+    arm = _ARM1_CACHE[base]
+    return arm, float(trim) if arm is not None else 0.0
 
 
 def _entry_to_box(i: int, entry: dict, cfg: dict):
@@ -212,6 +223,8 @@ def make_pile(seed: int, cfg: dict, density: str | None = None, *, fixed_product
         raise RuntimeError(f"seed {seed}: 더미를 만들지 못했다")
     if density not in DENSITY_SEED_OFFSET:
         raise ValueError(f"알 수 없는 밀집도: {density}")
+    if density == "hand":
+        return _make_pile_hand(seed, cfg, fixed_product_face=fixed_product_face)
     rng = np.random.default_rng(DENSITY_SEED_OFFSET[density] + seed)
     for _ in range(200):
         try:
@@ -352,6 +365,76 @@ def _make_pile_density(
     return entries
 
 
+def side_limit(cfg: dict) -> float:
+    """더미 상자의 꼭짓점이 놓일 수 있는 |y|. 강재 턱이 있는 벨트는 그 위로 side_ledge_mm까지 나와도 되고, 없으면 8mm 안쪽이다."""
+    belt = cfg["belt"]
+    return belt["width"] / 2 + (belt["side_ledge_mm"] if belt.get("side_rail_mm") else -8.0)
+
+
+def _make_pile_hand(seed: int, cfg: dict, *, fixed_product_face: bool = False) -> list[dict]:
+    """사람이 손으로 쌓는 더미: 3~5개, 1~2단, 2층은 한두 개.
+    상자 구성(상품, 바코드 면, 파손, 어느 상자가 2층인지)은 seed로만 정하고 벨트 폭은 놓는 자리에만 쓴다.
+    그래서 같은 seed를 폭이 다른 벨트 설정에 주면 같은 상자를 나란히 비교할 수 있다."""
+    for k in range(100):
+        key = [DENSITY_SEED_OFFSET["hand"] + seed, k]
+        rng = np.random.default_rng(key)
+        entries = _sample_entries(rng, int(rng.choice(HAND_COUNTS)), cfg, fixed_product_face=fixed_product_face)
+        pool = [i for i, e in enumerate(entries) if e["type"] != "long"]  # 긴 상자는 2층에 올리지 않는다
+        rng.shuffle(pool)
+        upper = set(pool[:int(rng.integers(0, 3)) if len(entries) > 3 else int(rng.integers(0, 2))])
+        # 실물 벨트에 다 올라가지 않는 구성은 벨트 폭과 상관없이 버린다
+        narrow = _hand_layout(key, entries, upper, cfg, HAND_SIDE)
+        if narrow is None:
+            continue
+        y_max = side_limit(cfg)
+        pile = narrow if y_max == HAND_SIDE else _hand_layout(key, entries, upper, cfg, y_max)
+        if pile is not None:
+            return pile
+    raise RuntimeError(f"seed {seed} (hand): 더미를 만들지 못했다")
+
+
+def _hand_layout(key: list[int], entries: list[dict], upper: set, cfg: dict, y_max: float) -> list[dict] | None:
+    """정한 상자들을 |y| <= y_max 안에 놓는다. 40번 다시 놓아도 자리가 없으면 None."""
+    spot = np.random.default_rng([*key, 1])
+
+    def fits(poly):
+        return np.abs(poly[:, 1]).max() <= y_max and poly[:, 0].min() >= -95 and poly[:, 0].max() <= 110
+
+    def layout() -> list[dict] | None:
+        layer0, layer1, out = [], [], [dict(e) for e in entries]
+        for i in sorted(set(range(len(out))) - upper, key=lambda i: (-cfg["box_types"][out[i]["type"]][0], i)):  # 긴 것부터
+            size = cfg["box_types"][out[i]["type"]]
+            for _ in range(500):
+                xy, yaw = np.round([spot.uniform(-80, 95), spot.uniform(-45, 45)], 1), round(float(spot.uniform(-90, 90)), 1)
+                poly = corners(xy, size, yaw)
+                if fits(poly) and not any(overlap(poly, q, 2.0) for q, _ in layer0):
+                    break
+            else:
+                return None
+            out[i].update(xy=xy.tolist(), yaw=yaw, layer=0, z=0)
+            layer0.append((poly, size[2]))
+        for i in sorted(upper):
+            size = cfg["box_types"][out[i]["type"]]
+            for _ in range(500):
+                on, _ = layer0[int(spot.integers(len(layer0)))]
+                xy, yaw = np.round(on.mean(axis=0) + spot.uniform(-15, 15, 2), 1), round(float(spot.uniform(-90, 90)), 1)
+                poly = corners(xy, size, yaw)
+                under = [(q, h) for q, h in layer0 if overlap(poly, q)]
+                top = max((h for _, h in under), default=0)
+                # 가장 높은 받침 위에 가운데가 있어야 기울지 않고 선다
+                inset = corners(xy, (2 * HAND_STACK_INSET,) * 2, 0)
+                steady = any(h == top and inside(q, inset) for q, h in under)
+                if fits(poly) and steady and not any(overlap(poly, q, 2.0) for q in layer1):
+                    break
+            else:
+                return None
+            out[i].update(xy=xy.tolist(), yaw=yaw, layer=1, z=top)
+            layer1.append(poly)
+        return out
+
+    return next((pile for _ in range(40) if (pile := layout()) is not None), None)
+
+
 def _make_pile(rng: np.random.Generator, seed: int, cfg: dict, *, fixed_product_face: bool = False) -> list[dict]:
     products = cfg["products"]
     known = [p for p, v in products.items() if v["db"]]
@@ -430,7 +513,7 @@ def trials_dir(perception: str = "gt", density: str | None = None, condition: st
 
 
 def write_config(seed: int, root: Path, density: str | None = None, *, fixed_product_face: bool = False) -> Path:
-    cfg = load_config("workcell_line.yaml")
+    cfg = load_config("workcell_real_setup.yaml" if density == "hand" else "workcell_line.yaml")
     pile = make_pile(seed, cfg, density=density, fixed_product_face=fixed_product_face)
     path = root / f"workcell_trial_{seed:02d}.yaml"
     body = dict(cfg, pile=pile)  # 기반 YAML이 바뀌어도 실행 조건을 재현할 수 있게 전부 보관
@@ -1080,7 +1163,7 @@ def main() -> None:
     ap.add_argument("--perception", choices=("gt", "mask", "model"), default="gt",
                     help="Stage 1 인지 방식 (gt: out/trials, mask: out/trials_mask, model: out/trials_model)")
     ap.add_argument("--weights", default="", help="분할 모델 가중치 경로 (model 모드)")
-    ap.add_argument("--density", choices=("low", "mid", "high"), default=None,
+    ap.add_argument("--density", choices=("low", "mid", "high", "hand"), default=None,
                     help="KPI 실험용 밀집도 (지정하지 않으면 기존 무작위 더미 사용)")
     ap.add_argument("--condition", choices=("none", "direct", "push"), default=None,
                     help="KPI 실험 조건: none(개입 없음), direct(바로 집기), push(밀고 집기)")
