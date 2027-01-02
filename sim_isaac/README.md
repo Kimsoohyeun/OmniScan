@@ -139,7 +139,7 @@ python sim_isaac/trials.py selftest-density     # 더미 생성 자체 시험
 | Arm 2 판단 | `stage2_logic.py` (볼 면의 순서, 든 채로 판정), `prescan.py` (고정 카메라로 먼저 읽기. 거울이 필요해 쓰지 않음), `handling.py` (취급 카드), `surface_check.py` (파손) |
 | 공통 규칙 | `cell_logic.py` (집기·판정 규칙), `config.py` (설정 읽기) |
 | 박스 찾기 | `perception.py`, `perception_data.py`, `seg_train.py`, `lift_rgbd.py` (측면 RGB-D로 이중 들림 확인) |
-| 신상품 학습 | `vision/` — `primary_labels.py` (자동 라벨), `head_train.py` (재학습), `unknown.py` (미등록 거르기), `deploy.py` (교체), `jetson_trt.py` (Jetson 변환, 실기기 미확인) |
+| 신상품 학습 | `vision/` — `primary_labels.py` (자동 라벨), `head_train.py` (재학습), `unknown.py` (미등록 거르기), `deploy.py` (교체), `jetson_trt.py` (Jetson 변환, 2027-01-02부터 쓰지 않음) |
 | 팔 | `so101.py` (역기구학), `arms.py` (Isaac에서 움직이기), `so101_io.py` (실물 연결, 위치 읽기만) |
 | 셀 연결 | `cell_port.py` (흐름이 셀에 바라는 약속), `arm_motion.py` (팔 목표 만들기), `isaac_cell.py` (Isaac), `mock_cell.py`·`mock_render.py` (모의 셀) |
 | 장면과 박스 | `workcell_scene.py`, `box_model.py`, `incline.py` (벨트 경사) |
