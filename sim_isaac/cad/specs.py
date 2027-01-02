@@ -17,7 +17,14 @@ CRADLE_DEPTH = (25, 38)
 CRADLE_INNER_WIDTH = 112
 CRADLE_WALL = 7
 CRADLE_RIM = 12
+CRADLE_BOLT_FLOOR = 5  # M4×25 볼트 머리 아래 남는 두께
+CRADLE_CBORE_D = 9.6  # M4 평와셔(Ø9)가 들어가는 카운터보어 지름
 SHIMS = (0.5, 1.0, 2.0, 3.0)
+M4_BOLT = 25  # 출력 부품 공통 M4 렌치볼트 머리 아래 길이
+M4_HEAD = (7.0, 4.0)  # 렌치볼트 머리 지름, 높이
+M4_NYLOCK = (7.0, 5.0)  # 나일론 너트 맞변, 두께
+M4_WASHER = (9.0, 0.8)  # 평와셔 지름, 두께
+BASE_BOARD_THICKNESS = 12  # 바닥판 12 mm 합판
 ARM_Z = BELT_Z + 50
 ARM_AXES_X = (-125, 125)
 ARM_AXES_Y = 150
@@ -52,7 +59,7 @@ ARM_STAND_PRINT_NOTES = "안쪽 칸 천장은 서포트 없이 브리지로 출�
 # 벽을 낮은 턱으로 줄였다. 25 mm 상자를 놓을 때 Arm 2 손끝은 바닥 위 약 4 mm까지 내려온다.
 TRAY_INNER = (100, 60)
 TRAY_WALL = 4
-TRAY_FLOOR = 3
+TRAY_FLOOR = 3  # 트레이 바닥판 두께. 책상 위에 놓으므로 바닥 윗면의 높이
 TRAY_LIP = 2
 TRAY_CENTERS = ((-289, 115), (275, 115), (295, 191))  # 셋째는 X275면 Arm 2 어깨가 끝까지 돌아 상자를 한 방향으로만 놓는다
 INSPECTION_CENTER = (280, 30)
@@ -69,13 +76,16 @@ MAST_HINGE_Z = 238
 MAST_FOOTPRINT = (50, 48)
 MAST_M4_X = (-18, 18)
 MAST_M4_Y = (-17, 17)
-MAST_FLANGE = 7
-MAST_PLATE_THICKNESS = 10
-MAST_PLATE_COUNTS = (2, 3, 4)
+MAST_FLANGE = 9
+MAST_EAR_SPAN = (5, 9)  # 힌지 귀 안쪽·바깥쪽 X(두 귀 사이 10 mm, 외폭 18 mm)
+MAST_RISER_HEIGHT = 30
+MAST_RISER_NUT_SLOT = (7.3, 5.4, 4.1)  # 옆면 나일론 너트 홈 폭(Y), 높이(Z), 볼트 중심에서 안쪽 끝까지 거리
+MAST_RISER_NUT_Z = (6.0, 18.6)  # 아래·위 너트 홈 바닥 Z
 TABLE_CAMERA_TILT = 57
 TABLE_CAMERA_TILTS = range(45, 66)
 TABLE_CAMERA_FOV = 76
 TRAY_HINGE = (-13, 7)
+TRAY_KNUCKLE_WIDTH = 8
 TRAY_BOARD_Y = 14
 TABLE_LENS_LOCAL = (TRAY_BOARD_Y, 8)  # 명목 렌즈 중심 Y, 기판·렌즈 포락체 정상 Z
 GUIDE_LENGTH = 110
@@ -114,25 +124,29 @@ TOP_SPACER_LENGTH = TABLE_BOTTOM - (BEARING_CENTERS[1] + BEARING_THICKNESS / 2)
 LOWER_SPACER_LENGTH = BEARING_CENTERS[0] - BEARING_THICKNESS / 2 - COUPLER_TOP
 FLAG_RADIUS = 48
 FLAG_THICKNESS = 2
-FLAG_MOUNT_Y = 53
-FLAG_MOUNT_DEPTH = 8
-FLAG_MOUNT_HEIGHT = 7.5
-FLAG_MOUNT_BOLT_Z = 4
-FLAG_PLATE_BOLT = 20  # 상판 고정 M3 접시머리 전체 길이. 머리는 센서 쪽, 너트는 상판 안쪽
-FLAG_SIDE_BOLT = 16  # 감지편 가로 M3 목 아래 길이. 머리는 축 쪽, 너트는 바깥쪽
-M3_FLAT_HEAD_D = 6.0  # DIN 7991 머리 지름
-M3_SINK = (6.2, 0.3)  # 접시머리 홈 지름과 원뿔 앞 곧은 구간. 머리가 0.4 mm 묻힌다.
-FLAG_HEIGHT = 12.5
-FLAG_TOP_EXTEND = 2.0
-FLAG_TRAVEL = 1.0
+FLAG_ROOT_THICKNESS = 4
+FLAG_HALF_WIDTH = 10
+FLAG_TIP_HALF_WIDTH = 8
+FLAG_BOTTOM_Z = 62.0  # 상판 바닥(Z75)보다 13 mm 아래
+FLAG_ROOT_Z = 69.5  # 이 위로는 두께 4 mm(반지름 46~50)로 보강
 SENSOR_Y = FLAG_RADIUS
-SENSOR_Z = 51
+SENSOR_Z = 50  # 명목 설치 높이(기판 밑면 Z55)
 SENSOR_BACK_Y = 13.5
-SENSOR_MOUNT_Z = 9
+SENSOR_MOUNT_X = (-14, 14)
+SENSOR_MOUNT_Z = 15  # 받침 바닥 기준(하우징 Z65)
+SENSOR_SLOT_TRAVEL = 2.0  # 세로 장공 ±2 mm 조절(폭 4.5, 전체 높이 8.5)
+SENSOR_NUT_POCKET_Y = 74.5  # 하우징 뒷면(Y80) 육각 홈 바닥(깊이 5.5 mm, 벽 두께 13 mm)
+SENSOR_NUT_POCKET_AF = 7.3
+# ONE022 기판·광센서 위치는 판매처 사진에서 환산(±0.5 mm, 실측 아님).
 SENSOR_PCB = (32, 14, 1.6)
+SENSOR_OPT_OFFSET = 3.9  # 센서 쪽 끝(+X)에서 광센서 홈 중심까지 거리(판매처 사진에서 환산, 실측 아님)
+SENSOR_PCB_CENTER_X = SENSOR_OPT_OFFSET - SENSOR_PCB[0] / 2  # 광센서 중심(x0) 기준 기판 중심 X
+SENSOR_PCB_Z = 5.0  # 받침 바닥 기준 기판 밑면 높이
 SENSOR_SLOT_WIDTH = 5
-# 디지털 모델의 슬롯 깊이와 센서 패키지 외곽은 조립 검증용 명목값이다.
-SENSOR_GATE = (8, 12, 9.5)
+# 광센서 몸통(ITR9608류 유통 자료값)과 홈 바닥 막대(3 mm 가정)는 조립 검증용 명목값이다.
+SENSOR_GATE = (7, 13, 10)
+SENSOR_GATE_FLOOR = 3.0
+SENSOR_TIE_X = (-20.8, -7.1)
 FLIP_LENGTH = 100
 FLIP_RUNOUT = 25
 FLIP_NOTCH = (-63, -7, 56)  # 형상 로컬 X 상한, Y 상한, 수직 릴리프 높이
@@ -220,22 +234,23 @@ PARTS = (
                "책상에 고정하기 전에 바닥에서 Ø14 소켓으로 조임. 바닥판 M5 육각구멍붙이 볼트 ×4. " + ARM_STAND_PRINT_NOTES),
     *(Part("06a", "clip", f"케이블_클립{d}", (d + 14, 12, d/2 + 3 + ((d/2 + 2)**2 - (d*0.315)**2)**0.5), qty=2, small=True,
            orientation=SIDE, value=d, notes="얇은 케이블타이로 평면 받침에 고정.") for d in (4, 5, 6, 8)),
-    Part("10", "assist", "보조카메라_브래킷", (45, 43, 40.36), supports=True,
-         notes="40° 하향. Ø2.6 mm M2/M2.5 여유 홀. 레일이나 2020 지주에 달아 높이 조정."),
+    Part("10", "assist", "보조카메라_브래킷", (45, 43, 41.89), supports=True,
+         notes="40° 하향. 38×40 mm 기판판, 32×32 기판 바깥 케이블타이 구멍 4개(Ø2.6 mm M2/M2.5 여유 홀 유지). 레일이나 2020 지주에 달아 높이 조정."),
     Part("11", "inspection", "검사카메라_하우징", (81, 81, 65), fill=20, supports=True,
          notes="70×70×3 mm 아크릴 별도. 좌우 Z15~30, Y±9 USB 관통 홈. OV5640은 폼테이프와 케이블타이로 고정해 렌즈 Z30 조절."),
     Part("12", "astra", "AstraS_직각어댑터", (176, 66, 50), supports=True,
          notes="M6×12 이하 볼트 사용, 나사 깊이 7.2 mm 주의. 클립 내폭 168 mm. 밴드 2개와 기둥 별도."),
     Part("12a", "mast", "턴테이블카메라_기둥", (*MAST_FOOTPRINT, MAST_HINGE_Z + 9), supports=True,
          notes="출력물 높이 247 mm. Z 조형 높이 250 mm 이상인 장비 사용. 세워 출력할 수 없으면 눕혀 출력하고 알려 주세요. "
-               "M4 힌지 1개, 밑면 높이판 2~4장을 M4 4곳으로 체결(기본 3장)."),
-    Part("12a", "mast_plate", "턴테이블카메라_높이판", (*MAST_FOOTPRINT, MAST_PLATE_THICKNESS),
-         qty=4, notes="M4 관통 홀 4개(36×34 mm). 2/3/4장으로 20/30/40 mm를 맞춤."),
+               f"M4×{M4_BOLT} 힌지 1개(나일론 너트·와셔 1장), 밑면 높이받침과 M4×{M4_BOLT} 4곳으로 체결."),
+    Part("12a", "mast_riser", "턴테이블카메라_높이받침", (*MAST_FOOTPRINT, MAST_RISER_HEIGHT),
+         notes=f"높이 {MAST_RISER_HEIGHT} mm 한 덩어리. ±X 옆면 나일론 너트 홈(폭 {MAST_RISER_NUT_SLOT[0]:g}×높이 {MAST_RISER_NUT_SLOT[1]:g} mm 브리지, 서포트 없음)으로 "
+               f"바닥판과 기둥을 각각 M4×{M4_BOLT} 4개씩 체결."),
     Part("12a", "camera_tray", "턴테이블카메라_힌지받침", (68, 43, 14), supports=True,
-         notes="OV5640을 폼테이프·케이블타이로 고정. 수평에서 아래로 57° 조정."),
-    *(Part("13", "platter", f"턴테이블_상판_{color}", (120, 120, 20), orientation=INVERTED,
+         notes=f"OV5640을 폼테이프·케이블타이로 고정. 수평에서 아래로 57° 조정. 너클 폭 {TRAY_KNUCKLE_WIDTH} mm, M4×{M4_BOLT} 힌지."),
+    *(Part("13", "platter", f"턴테이블_상판_{color}", (120, 120, 33), orientation=INVERTED,
            supports=True, color=f"무광{color}", notes=f"{finish} M8×50 mm 강재 육각볼트와 M8 너트 사용(명목 물림 5.5 mm). "
-                                "작은 육각 홈에만 필요한 서포트 적용.")
+                                "홈 센서 감지편 날(Z62까지) 일체형. 뒤집어 출력하며 작은 육각 홈에만 필요한 서포트 적용.")
       for color, finish in (
           ("검정", "무광 검정으로 출력."),
           ("민트", "무광 민트(RGB 약 120, 215, 190)로 출력. "
@@ -243,7 +258,8 @@ PARTS = (
                    "흰색·회색·아이보리 등 무채색으로 대체 불가."),
       )),
     Part("14", "housing", "모터_베어링_하우징", (122, 132, 72), fill=50, supports=True,
-         notes="출력축과 베어링 중심 일치. 아래 개구부로 모터 직선 삽입, 위 M4 너트 자리×2, 앞쪽 전선 배출 홈. +Y 판은 센서와 ULN2003 결속용."),
+         notes=f"출력축과 베어링 중심 일치. 아래 개구부로 모터 직선 삽입(M4×{M4_BOLT}×2), 위 M4 나일론 너트 자리×2, 앞쪽 전선 배출 홈. "
+               f"+Y 판은 센서 브래킷(M4×{M4_BOLT}·뒷면 육각 나일론 너트 홈×2)과 ULN2003 결속용. 바닥판 M4×{M4_BOLT}×4."),
     *(Part("14", "ring", f"608ZZ_링{bore:.2f}", (30, 30, 9), qty=2, small=True,
            orientation=FLAT, value=bore, supports=True,
            notes="동일 규격 두 개 선택. Ø22.8 파일럿을 Ø23 하우징에 삽입. 바닥면 출력으로 베어링 압입 내벽에 서포트 없음(바깥 플랜지 아래만 서포트).") for bore in BEARING_RING_IDS),
@@ -256,13 +272,9 @@ PARTS = (
       for name, length in (("베어링_내륜스페이서10", BEARING_SPACER_LENGTH),
                            ("상판_내륜스페이서6", TOP_SPACER_LENGTH),
                            ("하부_내륜스페이서2", LOWER_SPACER_LENGTH))),
-    Part("15", "sensor", "ONE022_센서브래킷", (38, 27, 16), material="PLA",
-         notes="PCB를 위로 향하게 삽입. 5 mm 홈 중심 반경 48 mm, 접선은 X축."),
-    Part("15", "flag_mount", "감지편_체결블록", (22, FLAG_MOUNT_DEPTH, FLAG_MOUNT_HEIGHT), material="PLA", small=True,
-         notes="회전판 아랫면에 M3×20 접시머리 볼트 두 개로 고정. 바닥 쪽 접시머리 홈 Ø6.2(90°)은 서포트 없이 출력. "
-               "−Y 면에서 가로 M3×16 볼트로 감지편 고정."),
-    Part("15", "flag", "홈센서_감지편", (20, 4, FLAG_HEIGHT + FLAG_TOP_EXTEND), material="PLA", orientation=INVERTED,
-         small=True, notes="M3 가로 볼트와 와셔로 높이 ±1 mm 조절. 5 mm 홈 가운데로 지나가게 조절."),
+    Part("15", "sensor", "ONE022_센서브래킷", (49, 25.25, 21.5), material="PLA",
+         notes=f"ONE022 기판(판매처 사진에서 환산, 실측 아님)을 위로 향하게 놓고 케이블타이 2개로 고정. 납땜 자리 파냄. "
+               f"5 mm 홈 중심 반경 {FLAG_RADIUS} mm, 뒷벽 M4×{M4_BOLT} 세로 장공(±{SENSOR_SLOT_TRAVEL:g} mm 조절)."),
     Part("16", "flip", "뒤집기_경사받침", (190, 125, FLIP_FAR_Z), fill=20, supports=True,
          notes="25 mm 평탄부를 벨트 쪽에 설치. 하류 크래들 쪽 릴리프를 맞춤. M4 나사발 또는 심으로 높이 조절. "
                "리브 창은 45° 지붕, 리브 사이 천장은 최대 43.75 mm 브리지로 서포트 없이 출력. "
@@ -278,7 +290,8 @@ PARTS = (
     *(Part("20", "cradle", f"벨트_{side}_크래들",
            (CRADLE_INNER_WIDTH + 2 * CRADLE_WALL, depth, lift + CRADLE_RIM), value=lift, fill=20,
            notes="안쪽 폭 112 mm. 턱마다 약 6 mm 폼 스트립을 나사·날개가 없는 위치에 붙여 유격 제거. "
-                 "받침 위 심으로 벨트 윗면을 75 mm에 맞춤. M4 고정홀 2개.")
+                 f"받침 위 심으로 벨트 윗면을 75 mm에 맞춤. 바닥 {CRADLE_BOLT_FLOOR} mm·Ø{CRADLE_CBORE_D:g} 카운터보어, "
+                 f"M4×{M4_BOLT} 고정홀 2개.")
       for side, depth, lift in zip(("높은쪽", "낮은쪽"), CRADLE_DEPTH, CRADLE_LIFT)),
     *(Part("20", "shim", f"벨트_심{height:.1f}", (100, 23, height), qty=2,
            value=height, layer_height=0.25, notes="각 끝단에서 조합해 사용. 파일의 총 두께 유지.")

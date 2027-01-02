@@ -6,18 +6,22 @@ from build123d import Axis
 
 from .geometry import Hole, Model, axial_cylinder, box, cylinder, prism
 from .specs import (ACRYLIC_RECESS, ACRYLIC_Z, ASSIST_ANGLE, ASSIST_SHIFT, ASTRA_M6_Y,
-                    LENS_Z, MAST_FLANGE, MAST_FOOTPRINT, MAST_HINGE_Z, MAST_M4_X, MAST_M4_Y,
-                    MAST_PLATE_THICKNESS, MAST_TOP_Z, OV5640, TRAY_BOARD_Y, TRAY_HINGE)
+                    LENS_Z, MAST_EAR_SPAN, MAST_FLANGE, MAST_FOOTPRINT, MAST_HINGE_Z, MAST_M4_X,
+                    MAST_M4_Y, MAST_RISER_HEIGHT, MAST_RISER_NUT_SLOT, MAST_RISER_NUT_Z,
+                    MAST_TOP_Z, OV5640, TRAY_BOARD_Y, TRAY_HINGE, TRAY_KNUCKLE_WIDTH)
 
 
 def assist(_):
     angle = ASSIST_ANGLE
     # 기판 법선이 수평에서 40° 아래를 보도록 기판을 +X축 회전한다.
-    plate = Model(box(38, 36, 4))
+    plate = Model(box(38, 40, 4))
     plate.bore(18, (0, 0, 0), "z", 4)
     for x in (-14, 14):
         for y in (-14, 14):
             plate.bore(2.6, (x, y, 0), "z", 4)
+    for x in (-12.5, 12.5):
+        for y in (-17.3, 17.3):
+            plate.shape -= box(4.0, 2.0, 4.2, x, y, -0.1)
     shift = ASSIST_SHIFT
     frame = plate.shape.rotate(Axis.X, -angle).translate(shift)
     base = Model(box(45, 43, 5))
@@ -93,16 +97,20 @@ def astra(_):
 
 
 def mast(_):
+    inner, outer = MAST_EAR_SPAN
+    ear_thickness = outer - inner
+    ear_center = (inner + outer) / 2
     shape = box(*MAST_FOOTPRINT, MAST_FLANGE) + box(22, 20, MAST_TOP_Z - 6, z=6)
-    for x in (-9, 9):
-        shape += axial_cylinder(18, 4, x-2, 0, MAST_HINGE_Z, "x")
-        shape += box(4, 18, MAST_HINGE_Z - MAST_TOP_Z + 1, x=x, z=MAST_TOP_Z - 1)
+    for x in (-ear_center, ear_center):
+        shape += axial_cylinder(18, ear_thickness, x - ear_thickness / 2, 0, MAST_HINGE_Z, "x")
+        shape += box(ear_thickness, 18, MAST_HINGE_Z - MAST_TOP_Z + 1, x=x, z=MAST_TOP_Z - 1)
     for x in (-9, 5):
         shape += prism([(x, -22, 6), (x, -9, 50), (x, -9, 6)], 4, (1, 0, 0))
     model = Model(shape)
     _bore_mast_base(model, MAST_FLANGE)
-    for x in (-11, 7):
-        model.bore("M4", (x, 0, MAST_HINGE_Z), "x", 4)
+    for x in (-outer, inner):
+        model.bore("M4", (x, 0, MAST_HINGE_Z), "x", ear_thickness)
+    model.wall("바닥 플랜지", (0, -17, 0), (0, -17, MAST_FLANGE))
     model.wall("기둥 중앙", (-11, 0, 100), (11, 0, 100))
     return model
 
@@ -113,21 +121,39 @@ def _bore_mast_base(model, thickness):
             model.bore("M4", (x, y, 0), "z", thickness)
 
 
-def mast_plate(_):
-    model = Model(box(*MAST_FOOTPRINT, MAST_PLATE_THICKNESS))
-    _bore_mast_base(model, MAST_PLATE_THICKNESS)
-    model.wall("높이판 중앙", (0, 0, 0), (0, 0, MAST_PLATE_THICKNESS))
+def mast_riser(_):
+    width, depth = MAST_FOOTPRINT
+    slot_w, slot_h, inner_reach = MAST_RISER_NUT_SLOT
+    model = Model(box(width, depth, MAST_RISER_HEIGHT))
+    _bore_mast_base(model, MAST_RISER_HEIGHT)
+    outer_x = width / 2 + 0.1
+    for x in MAST_M4_X:
+        sign = 1 if x > 0 else -1
+        inner_x = x - sign * inner_reach
+        sx0, sx1 = min(inner_x, sign * outer_x), max(inner_x, sign * outer_x)
+        for y in MAST_M4_Y:
+            for z0 in MAST_RISER_NUT_Z:
+                model.shape -= box(sx1 - sx0, slot_w, slot_h,
+                                   x=(sx0 + sx1) / 2, y=y, z=z0)
+    model.wall("높이받침 중앙", (0, 0, 0), (0, 0, MAST_RISER_HEIGHT))
+    model.wall("아래 너트 홈 바닥", (MAST_M4_X[1], MAST_M4_Y[1] + 3.0, 0),
+               (MAST_M4_X[1], MAST_M4_Y[1] + 3.0, MAST_RISER_NUT_Z[0]))
+    model.wall("위 너트 홈 윗벽", (MAST_M4_X[1], MAST_M4_Y[1] + 3.0, MAST_RISER_NUT_Z[1] + slot_h),
+               (MAST_M4_X[1], MAST_M4_Y[1] + 3.0, MAST_RISER_HEIGHT))
+    model.wall("너트 홈 바깥 Y벽", (MAST_M4_X[1], MAST_M4_Y[1] + slot_w / 2, MAST_RISER_NUT_Z[0] + slot_h / 2),
+               (MAST_M4_X[1], depth / 2, MAST_RISER_NUT_Z[0] + slot_h / 2))
     return model
 
 
 def camera_tray(_):
     hinge_y, hinge_z = TRAY_HINGE
+    knuckle = TRAY_KNUCKLE_WIDTH
     shape = box(68, 19, 3, y=TRAY_BOARD_Y - 0.5) + box(68, 2, 5, y=5)
     # 아래쪽 목으로 연결해 기판과 케이블타이가 놓이는 면을 비운다.
-    shape += box(12, 18, 3, y=-4)
-    shape += axial_cylinder(14, 12, -6, hinge_y, hinge_z, "x")
+    shape += box(knuckle, 18, 3, y=-4)
+    shape += axial_cylinder(14, knuckle, -knuckle / 2, hinge_y, hinge_z, "x")
     model = Model(shape)
-    model.bore("M4", (-6, hinge_y, hinge_z), "x", 12)
+    model.bore("M4", (-knuckle / 2, hinge_y, hinge_z), "x", knuckle)
     for x in (-26, 26):
         for y in (7.5, 21):
             model.shape -= box(4.4, 2.4, 3.2, x, y, -0.1)

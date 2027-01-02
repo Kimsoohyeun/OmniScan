@@ -6,7 +6,7 @@ from math import hypot, sqrt
 from build123d import Axis
 
 from . import arms, cameras, conveyor, specs, turntable
-from .geometry import axial_cylinder, box, cone, cylinder, double_d, hex_prism, prism, slot
+from .geometry import axial_cylinder, box, cylinder, double_d, hex_prism, prism, slot
 
 
 def verify_assembly(*, arm_stands=None):
@@ -50,14 +50,41 @@ def verify_assembly(*, arm_stands=None):
     clearance("28BYJ-48 아래 삽입 1 mm 여유 포락체와 하우징", housing, motor_margin_path)
     wire_exit = box(15, 27, 5, y=-specs.MOTOR_OFFSET - 17.5 - 27 / 2, z=0)
     clearance("28BYJ-48 전선 배출 홈과 하우징", housing, wire_exit)
+    def minimum(name, actual, expected):
+        results.append({"check": name, "actual_mm": actual, "minimum_mm": expected,
+                        "passed": actual >= expected - 0.0001})
+
     for x in (-specs.MOTOR_EAR_PITCH / 2, specs.MOTOR_EAR_PITCH / 2):
         tool = cylinder(12, specs.MOTOR_FACE, x=x, y=-specs.MOTOR_OFFSET, z=0)
         clearance(f"28BYJ-48 M4 볼트 공구 경로와 하우징 (x={x:+.1f})", housing, tool)
-        bolt = cylinder(4, 10, x=x, y=-specs.MOTOR_OFFSET, z=specs.MOTOR_FACE - 1)
-        clearance(f"28BYJ-48 M4 고정 볼트와 하우징 (x={x:+.1f})", housing, bolt)
-        nut = (hex_prism(7, 3.2, specs.MOTOR_FACE + 4.5) - cylinder(4, 3.4, z=specs.MOTOR_FACE + 4.4))
+        # 와셔 없음(z0=MOTOR_FACE-1, 끝 Z47)이 위쪽 간섭에 가장 보수적이다.
+        bolt_z0 = specs.MOTOR_FACE - 1
+        bolt = cylinder(4, specs.M4_BOLT, x=x, y=-specs.MOTOR_OFFSET, z=bolt_z0)
+        head = cylinder(specs.M4_HEAD[0], specs.M4_HEAD[1], x=x, y=-specs.MOTOR_OFFSET, z=bolt_z0 - specs.M4_HEAD[1])
+        clearance(f"28BYJ-48 M4×{specs.M4_BOLT} 고정 볼트와 하우징 (x={x:+.1f})", housing, bolt)
+        clearance(f"28BYJ-48 M4 볼트 머리와 하우징 (x={x:+.1f})", housing, head)
+        clearance(f"28BYJ-48 M4×{specs.M4_BOLT} 고정 볼트와 아래 링 (x={x:+.1f})", lower_ring, bolt)
+        clearance(f"28BYJ-48 M4×{specs.M4_BOLT} 고정 볼트와 위 링 (x={x:+.1f})", upper_ring, bolt)
+        clearance(f"28BYJ-48 M4×{specs.M4_BOLT} 고정 볼트와 회전 상판 (x={x:+.1f})", platter, bolt)
+        nut = (hex_prism(*specs.M4_NYLOCK, specs.MOTOR_FACE + 4.5)
+               - cylinder(4, specs.M4_NYLOCK[1] + 0.2, z=specs.MOTOR_FACE + 4.4))
         nut = nut.translate((x, -specs.MOTOR_OFFSET, 0))
-        clearance(f"28BYJ-48 M4 너트와 하우징 (x={x:+.1f})", housing, nut)
+        clearance(f"28BYJ-48 M4 나일론 너트와 하우징 (x={x:+.1f})", housing, nut)
+        clearance(f"28BYJ-48 M4 나일론 너트와 아래 링 (x={x:+.1f})", lower_ring, nut)
+        clearance(f"28BYJ-48 M4 나일론 너트와 위 링 (x={x:+.1f})", upper_ring, nut)
+        clearance(f"28BYJ-48 M4 나일론 너트와 회전 상판 (x={x:+.1f})", platter, nut)
+        # 와셔 1장 포함 기준으로 나일론 너트 밖 나사산 확인.
+        minimum(f"28BYJ-48 M4×{specs.M4_BOLT} 나일론 너트 밖 나사산 (x={x:+.1f})",
+                (bolt_z0 - specs.M4_WASHER[1] + specs.M4_BOLT) - (specs.MOTOR_FACE + 4.5 + specs.M4_NYLOCK[1]), 0.3)
+    for x in (-54, 54):
+        for y in (-44, 61):
+            base_bolt = cylinder(4, specs.M4_BOLT, x=x, y=y, z=5 + specs.M4_WASHER[1] - specs.M4_BOLT)
+            base_head = cylinder(specs.M4_HEAD[0], specs.M4_HEAD[1], x=x, y=y, z=5 + specs.M4_WASHER[1])
+            base_washer = cylinder(specs.M4_WASHER[0], specs.M4_WASHER[1], x=x, y=y, z=5)
+            clearance(f"하우징 바닥 M4×{specs.M4_BOLT} 볼트 ({x}, {y})", housing, base_bolt)
+            clearance(f"하우징 바닥 M4 머리와 와셔 ({x}, {y})", housing, base_head + base_washer)
+    minimum(f"하우징 바닥 M4×{specs.M4_BOLT} 나일론 너트 밖 나사산",
+            specs.M4_BOLT - (5 + specs.BASE_BOARD_THICKNESS + 2 * specs.M4_WASHER[1] + specs.M4_NYLOCK[1]), 0.3)
     clearance("회전 상판과 하우징", platter, housing)
     clearance("위 링의 파일럿과 하우징", upper_ring, housing)
     clearance("아래 링의 파일럿과 하우징", lower_ring, housing)
@@ -65,6 +92,13 @@ def verify_assembly(*, arm_stands=None):
         coupler = turntable.coupler(flat).shape.translate((0, 0, specs.COUPLER_BOTTOM))
         clearance(f"D컷 {flat:.1f} 커플러와 모터 출력축", coupler, shaft)
         clearance(f"D컷 {flat:.1f} 커플러와 하우징", coupler, housing)
+        for x in (-specs.MOTOR_EAR_PITCH / 2, specs.MOTOR_EAR_PITCH / 2):
+            bolt = cylinder(4, specs.M4_BOLT, x=x, y=-specs.MOTOR_OFFSET, z=specs.MOTOR_FACE - 1)
+            nut = (hex_prism(*specs.M4_NYLOCK, specs.MOTOR_FACE + 4.5)
+                   - cylinder(4, specs.M4_NYLOCK[1] + 0.2, z=specs.MOTOR_FACE + 4.4))
+            nut = nut.translate((x, -specs.MOTOR_OFFSET, 0))
+            clearance(f"D컷 {flat:.1f} 커플러와 모터 M4×{specs.M4_BOLT} (x={x:+.1f})", coupler, bolt)
+            clearance(f"D컷 {flat:.1f} 커플러와 모터 M4 나일론 너트 (x={x:+.1f})", coupler, nut)
     height("D컷 축 끝 간극", specs.COUPLER_BOTTOM + specs.MOTOR_D_DEPTH - (specs.MOTOR_FACE + 10), 1)
     height("턴테이블 상판", platter.bounding_box().max.Z, specs.TABLE_Z)
     height("하우징과 상판 사이 틈 확보", min(specs.TABLE_HOUSING_LIMIT, housing.bounding_box().max.Z),
@@ -81,7 +115,18 @@ def verify_assembly(*, arm_stands=None):
                         "passed": bool(stand.is_inside((x, y, specs.ARM_Z - 0.01)) and
                                        not stand.is_inside((x, y, specs.ARM_Z + 0.01)))})
     results.extend(verify_arm_mounts(*arm_stands))
-    height("뒤집기 받침 끝", conveyor.flip(0).shape.bounding_box().max.Z, specs.FLIP_FAR_Z)
+    flip_shape = conveyor.flip(0).shape
+    height("뒤집기 받침 끝", flip_shape.bounding_box().max.Z, specs.FLIP_FAR_Z)
+    for x in (-82, 82):
+        for y in ((specs.FLIP_MOVED_M4[1], 93) if x < 0 else (-13, 93)):
+            # 와셔 없음(끝 Z13.0)이 위쪽 간섭에 가장 보수적이다.
+            flip_bolt = cylinder(4, specs.M4_BOLT, x=x, y=y, z=-specs.BASE_BOARD_THICKNESS)
+            flip_nut = (hex_prism(*specs.M4_NYLOCK, 2).translate((x, y, 0))
+                        - cylinder(4, specs.M4_NYLOCK[1] + 0.2, x, y, 1.9))
+            clearance(f"뒤집기 받침과 M4×{specs.M4_BOLT} 볼트 ({x}, {y})", flip_shape, flip_bolt)
+            clearance(f"뒤집기 받침과 M4 나일론 너트 ({x}, {y})", flip_shape, flip_nut)
+    minimum(f"뒤집기 받침 M4×{specs.M4_BOLT} 나일론 너트 밖 나사산",
+            (-specs.BASE_BOARD_THICKNESS - specs.M4_WASHER[1] + specs.M4_BOLT) - (2 + specs.M4_NYLOCK[1]), 0.3)
     acrylic = box(70, 70, 3, z=specs.ACRYLIC_Z-3)
     inspect_housing = cameras.inspection(0).shape
     clearance("아크릴 판과 검사 카메라 하우징", acrylic, inspect_housing)
@@ -90,9 +135,6 @@ def verify_assembly(*, arm_stands=None):
     for x in (-36, 36):
         usb_pass = box(9.2, 17.8, 14.8, x=x, z=15.1)
         clearance(f"검사 카메라 좌우 USB 관통 홈 (x={x:+d})", usb_pass, inspect_housing)
-    def minimum(name, actual, expected):
-        results.append({"check": name, "actual_mm": actual, "minimum_mm": expected,
-                        "passed": actual >= expected - 0.0001})
 
     _check_cameras(clearance, minimum)
     _check_bearings(clearance, height, minimum, housing, platter, lower_ring, upper_ring)
@@ -188,28 +230,98 @@ def _check_cameras(clearance, minimum):
             adapter.bounding_box().max.Y - astra_body.bounding_box().max.Y, 3)
 
     mast = cameras.mast(0).shape
+    riser = cameras.mast_riser(0).shape
     tray = cameras.camera_tray(0).shape
     board = box(*specs.OV5640, y=specs.TRAY_BOARD_Y, z=3)
     minimum("기둥 상단부터 힌지 축까지", specs.MAST_HINGE_Z - specs.MAST_TOP_Z, 11)
+    _, ear_outer = specs.MAST_EAR_SPAN
+    hinge_bolt = axial_cylinder(4, specs.M4_BOLT, -ear_outer, 0, specs.MAST_HINGE_Z, "x")
+    hinge_head = axial_cylinder(specs.M4_HEAD[0], specs.M4_HEAD[1], -ear_outer - specs.M4_HEAD[1],
+                                0, specs.MAST_HINGE_Z, "x")
+    hinge_washer = (axial_cylinder(specs.M4_WASHER[0], specs.M4_WASHER[1], ear_outer, 0, specs.MAST_HINGE_Z, "x")
+                    - axial_cylinder(4, specs.M4_WASHER[1] + 0.2, ear_outer - 0.1, 0, specs.MAST_HINGE_Z, "x"))
+    hinge_nylock = (hex_prism(*specs.M4_NYLOCK).rotate(Axis.Y, 90)
+                    .translate((ear_outer + specs.M4_WASHER[1], 0, specs.MAST_HINGE_Z))
+                    - axial_cylinder(4, specs.M4_NYLOCK[1] + 0.2,
+                                     ear_outer + specs.M4_WASHER[1] - 0.1, 0, specs.MAST_HINGE_Z, "x"))
     for tilt in specs.TABLE_CAMERA_TILTS:
         mounted_tray, mounted_board = (cameras.on_table_hinge(shape, tilt) for shape in (tray, board))
         clearance(f"기둥과 힌지 받침 (하향 {tilt}°)", mast, mounted_tray)
         clearance(f"기둥과 OV5640 (하향 {tilt}°)", mast, mounted_board)
         clearance(f"힌지 받침과 OV5640 (하향 {tilt}°)", mounted_tray, mounted_board)
-    pin = axial_cylinder(4, 22, -11, 0, specs.MAST_HINGE_Z, "x")
-    clearance("기둥 포크와 M4 힌지 핀", mast, pin)
-    clearance("힌지 너클과 M4 힌지 핀", cameras.on_table_hinge(tray, specs.TABLE_CAMERA_TILT), pin)
+    clearance(f"기둥 포크와 M4×{specs.M4_BOLT} 힌지 볼트", mast, hinge_bolt)
+    clearance("기둥 포크와 힌지 M4 머리·와셔·나일론 너트", mast, hinge_head + hinge_washer + hinge_nylock)
+    nominal_tray = cameras.on_table_hinge(tray, specs.TABLE_CAMERA_TILT)
+    nominal_board = cameras.on_table_hinge(board, specs.TABLE_CAMERA_TILT)
+    clearance(f"힌지 너클과 M4×{specs.M4_BOLT} 힌지 볼트", nominal_tray, hinge_bolt)
+    clearance("힌지 받침과 힌지 M4 머리·와셔·나일론 너트", nominal_tray, hinge_head + hinge_washer + hinge_nylock)
+    clearance("OV5640과 힌지 M4 볼트·너트", nominal_board, hinge_bolt + hinge_head + hinge_washer + hinge_nylock)
+    minimum(f"기둥 힌지 M4×{specs.M4_BOLT} 나일론 너트 밖 나사산",
+            specs.M4_BOLT - (2 * ear_outer + specs.M4_WASHER[1] + specs.M4_NYLOCK[1]), 0.3)
+
+    # 높이받침(30 mm)과 기둥 바닥 플랜지(9 mm)의 위·아래 M4×25 체결 검사.
+    mast_on_riser = mast.translate((0, 0, specs.MAST_RISER_HEIGHT))
+    clearance("높이받침과 카메라 기둥", riser, mast_on_riser)
+    slot_w, slot_h, _ = specs.MAST_RISER_NUT_SLOT
+    low_slot_z, high_slot_z = specs.MAST_RISER_NUT_Z
+    low_start = -(specs.BASE_BOARD_THICKNESS + specs.M4_WASHER[1])
+    low_end = low_start + specs.M4_BOLT
+    high_top = specs.MAST_RISER_HEIGHT + specs.MAST_FLANGE + specs.M4_WASHER[1]
+    high_end = high_top - specs.M4_BOLT
+    low_end_no_washer = -specs.BASE_BOARD_THICKNESS + specs.M4_BOLT
+    high_end_no_washer = specs.MAST_RISER_HEIGHT + specs.MAST_FLANGE - specs.M4_BOLT
+    minimum(f"높이받침 위·아래 M4×{specs.M4_BOLT} 끝 간격 (와셔 1장)", high_end - low_end, 0.5)
+    minimum(f"높이받침 위·아래 M4×{specs.M4_BOLT} 끝 간격 (와셔 없음)", high_end_no_washer - low_end_no_washer, 0.5)
+    minimum(f"높이받침 아래 M4×{specs.M4_BOLT} 나일론 너트 밖 나사산", low_end - (low_slot_z + specs.M4_NYLOCK[1]), 0.3)
+    minimum(f"높이받침 위 M4×{specs.M4_BOLT} 나일론 너트 밖 나사산",
+            (high_slot_z + slot_h - specs.M4_NYLOCK[1]) - high_end, 0.3)
+    for x in specs.MAST_M4_X:
+        sign = 1 if x > 0 else -1
+        for y in specs.MAST_M4_Y:
+            low_bolt = cylinder(4, specs.M4_BOLT, x=x, y=y, z=low_start)
+            high_bolt = cylinder(4, specs.M4_BOLT, x=x, y=y, z=high_end)
+            high_washer = cylinder(specs.M4_WASHER[0], specs.M4_WASHER[1], x=x, y=y,
+                                   z=specs.MAST_RISER_HEIGHT + specs.MAST_FLANGE)
+            high_head = cylinder(specs.M4_HEAD[0], specs.M4_HEAD[1], x=x, y=y, z=high_top)
+            # 옆면(±X) 삽입 방향에 맞춰 맞변을 Y축에 놓는다(rotation 30°).
+            low_nut = (hex_prism(*specs.M4_NYLOCK, low_slot_z).rotate(Axis.Z, 30).translate((x, y, 0))
+                       - cylinder(4, specs.M4_NYLOCK[1] + 0.2, x, y, low_slot_z - 0.1))
+            high_nut_z = high_slot_z + slot_h - specs.M4_NYLOCK[1]
+            high_nut = (hex_prism(*specs.M4_NYLOCK, high_nut_z).rotate(Axis.Z, 30).translate((x, y, 0))
+                        - cylinder(4, specs.M4_NYLOCK[1] + 0.2, x, y, high_nut_z - 0.1))
+            clearance(f"높이받침 아래 M4×{specs.M4_BOLT} ({x}, {y})", riser, low_bolt)
+            clearance(f"높이받침 아래 M4 나일론 너트 ({x}, {y})", riser, low_nut)
+            clearance(f"높이받침 위 M4×{specs.M4_BOLT} ({x}, {y})", riser, high_bolt)
+            clearance(f"높이받침 위 M4 나일론 너트 ({x}, {y})", riser, high_nut)
+            clearance(f"기둥 플랜지 위 M4×{specs.M4_BOLT} ({x}, {y})", mast_on_riser,
+                      high_bolt + high_washer + high_head)
+            clearance(f"높이받침 위·아래 M4×{specs.M4_BOLT} 비접촉 ({x}, {y})", low_bolt, high_bolt)
+            # 나일론 너트를 ±X 바깥면에서 안쪽으로 밀어 넣는 경로.
+            outer_x = sign * (specs.MAST_FOOTPRINT[0] / 2)
+            for tag, z0 in (("아래", low_slot_z), ("위", high_nut_z)):
+                slide = box(abs(outer_x - x), specs.M4_NYLOCK[0], specs.M4_NYLOCK[1],
+                            x=(x + outer_x) / 2, y=y, z=z0)
+                clearance(f"높이받침 {tag} M4 나일론 너트 옆면 삽입 경로 ({x}, {y})", riser, slide)
 
     def on_assist(shape):
         return shape.rotate(Axis.X, -specs.ASSIST_ANGLE).translate(specs.ASSIST_SHIFT)
 
     assist = cameras.assist(0).shape
-    clearance("보조 카메라 PCB와 브래킷", on_assist(box(32, 32, 6, z=4)), assist)
+    assist_pcb = on_assist(box(32, 32, 6, z=4))
+    clearance("보조 카메라 PCB와 브래킷", assist_pcb, assist)
     for x in (-14, 14):
         for y in (-14, 14):
             # PCB 바깥면에 닿는 Ø6 와셔·너트의 작업 여유.
             access = cylinder(6, 4, x=x, y=y, z=10)
             clearance(f"보조 카메라 M2.5 체결 여유 ({x}, {y})", on_assist(access), assist)
+    for x in (-12.5, 12.5):
+        # 32×32 기판 바깥 케이블타이 구멍(4×2 mm)을 통과하는 타이(폭 3.6, 두께 1.3) 경로.
+        tie = (box(3.6, 35.9, 1.3, x=x, z=-1.3)
+               + box(3.6, 35.9, 1.3, x=x, z=10.0)
+               + box(3.6, 1.3, 12.6, x=x, y=-17.3, z=-1.3)
+               + box(3.6, 1.3, 12.6, x=x, y=17.3, z=-1.3))
+        clearance(f"보조 카메라 케이블타이 경로와 브래킷 (x={x:+.1f})", on_assist(tie), assist)
+        clearance(f"보조 카메라 케이블타이 경로와 PCB (x={x:+.1f})", on_assist(tie), assist_pcb)
 
 
 def _check_bearings(clearance, height, minimum, housing, platter, lower_ring, upper_ring):
@@ -240,7 +352,8 @@ def _check_bearings(clearance, height, minimum, housing, platter, lower_ring, up
     for (label, shape), (other_label, other_shape) in combinations(stack, 2):
         clearance(f"{label}와 {other_label}", shape, other_shape)
 
-    stack_bounds = [shape.bounding_box() for _, shape in stack] + [platter.bounding_box()]
+    platter_hub = platter & cylinder(27, 40, z=specs.TABLE_BOTTOM - 20)
+    stack_bounds = [shape.bounding_box() for _, shape in stack] + [platter_hub.bounding_box()]
     for (label, _), lower, upper in zip(stack, stack_bounds, stack_bounds[1:]):
         height(f"{label} 위쪽 축방향 틈", upper.min.Z - lower.max.Z, 0)
     height("커플러 상단부터 상판까지 누적 높이",
@@ -262,73 +375,60 @@ def _check_bearings(clearance, height, minimum, housing, platter, lower_ring, up
         clearance(f"M8 강재 육각볼트와 {label}", bolt, shape)
 
 
-def flag_fasteners():
-    """감지편 고정 볼트·머리·너트의 (이름, 솔리드, 회전 포락체 안팎 반지름, 바닥·윗면 Z). 턴테이블 중심 좌표."""
-    parts = []
-    block_z = specs.TABLE_BOTTOM - specs.FLAG_MOUNT_HEIGHT
-    y = specs.FLAG_MOUNT_Y
-    # 상판 고정 M3 접시머리. 머리는 90° 원뿔 홈에 앉는다.
-    head_d = specs.M3_FLAT_HEAD_D
-    sink, straight = specs.M3_SINK
-    face = block_z + straight + (sink - head_d) / 2
-    nut_z = specs.TABLE_BOTTOM + 6
-    for x in (-7, 7):
-        reach = hypot(x, y)
-        head = cone(head_d, 3, (head_d - 3) / 2, x, y, face)
-        shank = cylinder(3, specs.FLAG_PLATE_BOLT, x, y, face)
-        nut = hex_prism(5.5, 2.4, nut_z).translate((x, y, 0)) - cylinder(3, 2.6, x, y, nut_z - 0.1)
-        corner = 5.5 / sqrt(3)
-        parts += [(f"상판 고정 M3 접시머리 x={x}", head, reach - head_d / 2, reach + head_d / 2,
-                   face, face + (head_d - 3) / 2),
-                  (f"상판 고정 M3×{specs.FLAG_PLATE_BOLT} 볼트 x={x}", shank, reach - 1.5, reach + 1.5,
-                   face, face + specs.FLAG_PLATE_BOLT),
-                  (f"상판 고정 M3 너트 x={x}", nut, reach - corner, reach + corner, nut_z, nut_z + 2.4)]
-    # 감지편을 끝까지 조인 가로 M3 볼트. 너트는 체결블록 바깥 면에 닿는다.
-    z = block_z + specs.FLAG_MOUNT_BOLT_Z
-    seat = y - specs.FLAG_MOUNT_DEPTH / 2 - 4
-    outside = y + specs.FLAG_MOUNT_DEPTH / 2
-    end = seat + specs.FLAG_SIDE_BOLT
-    corner = 5.5 / sqrt(3)
-    nut = (hex_prism(5.5, 2.4).rotate(Axis.X, -90).translate((0, outside, z))
-           - axial_cylinder(3, 2.6, 0, outside - 0.1, z, "y"))
-    parts += [("감지편 가로 M3 머리", axial_cylinder(5.5, 3, 0, seat - 3, z, "y"),
-               seat - 3, hypot(seat, 2.75), z - 2.75, z + 2.75),
-              (f"감지편 가로 M3×{specs.FLAG_SIDE_BOLT} 볼트", axial_cylinder(3, specs.FLAG_SIDE_BOLT, 0, seat, z, "y"),
-               seat, hypot(end, 1.5), z - 1.5, z + 1.5),
-              ("감지편 가로 M3 너트", nut, outside, hypot(outside + 2.4, corner), z - corner, z + corner)]
-    return parts
+def _home_sensor_parts(sensor_z):
+    """ONE022 기판·광센서·납땜·커넥터·케이블타이 명목 모형(턴테이블 중심 좌표)."""
+    sensor_y = specs.SENSOR_Y
+    pcb_len, pcb_w, pcb_t = specs.SENSOR_PCB
+    pcb_cx = specs.SENSOR_PCB_CENTER_X
+    pcb_right = pcb_cx + pcb_len / 2
+    pcb_left = pcb_cx - pcb_len / 2
+    opt_x = pcb_right - specs.SENSOR_OPT_OFFSET
+    pcb_bottom = sensor_z + specs.SENSOR_PCB_Z
+    pcb_top = pcb_bottom + pcb_t
+    pcb = box(pcb_len, pcb_w, pcb_t, x=pcb_cx, y=sensor_y, z=pcb_bottom)
+    gate_w, gate_d, gate_h = specs.SENSOR_GATE
+    gate_floor = specs.SENSOR_GATE_FLOOR
+    slot_open = box(gate_w, specs.SENSOR_SLOT_WIDTH, gate_h - gate_floor,
+                    x=opt_x, y=sensor_y, z=pcb_top + gate_floor)
+    gate = (box(gate_w, gate_d, gate_h, x=opt_x, y=sensor_y, z=pcb_top)
+            - box(gate_w + 0.2, specs.SENSOR_SLOT_WIDTH, gate_h - gate_floor + 0.1,
+                  x=opt_x, y=sensor_y, z=pcb_top + gate_floor))
+    # 납땜 돌기(기판 밑 1.8 mm): 광센서 다리(끝에서 2.6·5.1 mm, 폭 ±5.4)와 헤더 핀(끝에서 30.4 mm).
+    solder = (box(4.2, 12.2, 1.8, x=pcb_right - 3.85, y=sensor_y, z=pcb_bottom - 1.8)
+              + box(2.0, 10.6, 1.8, x=pcb_right - 30.4, y=sensor_y, z=pcb_bottom - 1.8))
+    # 기판 위 SMD 부품(높이 1.8 mm, 광센서 몸통 바깥 구간).
+    smd_len = max(1.0, (opt_x - gate_w / 2 - 0.1) - pcb_left)
+    smd = box(smd_len, pcb_w - 1.0, 1.8, x=pcb_left + smd_len / 2, y=sensor_y, z=pcb_top)
+    # 핀 헤더와 커넥터(기판 −X 끝에서 16 mm, 10×3 단면 기판 위).
+    connector = box(16, 10, 3, x=pcb_left - 8, y=sensor_y, z=pcb_top)
+    # 케이블타이 2개(기판 위 부품 1.8 + 타이 1.3 mm, 받침 밑 1.3 mm, 구멍 y ±(7.25~9.45) 관통).
+    tie_top = pcb_top + 1.8 + 1.3
+    tie_bottom = sensor_z - 1.3
+    ties = None
+    for tx in specs.SENSOR_TIE_X:
+        loop = (box(3.6, 17.5, 1.3, x=tx, y=sensor_y, z=tie_bottom)
+                + box(3.6, 17.5, 1.3, x=tx, y=sensor_y, z=pcb_top + 1.8)
+                + box(3.6, 1.3, tie_top - tie_bottom, x=tx, y=sensor_y - 8.1, z=tie_bottom)
+                + box(3.6, 1.3, tie_top - tie_bottom, x=tx, y=sensor_y + 8.1, z=tie_bottom))
+        ties = loop if ties is None else ties + loop
+    return {
+        "pcb": pcb, "gate": gate, "slot": slot_open, "solder": solder,
+        "smd": smd, "connector": connector, "ties": ties,
+        "opt_x": opt_x, "pcb_top": pcb_top, "slot_floor": pcb_top + gate_floor,
+    }
 
 
 def _check_home_sensor(clearance, height, minimum, housing, platter):
-    sensor_y, sensor_z = specs.SENSOR_Y, specs.SENSOR_Z
-    bracket = turntable.sensor(0).shape.translate((0, sensor_y, sensor_z))
-    pcb = box(*specs.SENSOR_PCB, y=sensor_y, z=sensor_z + 4)
-    gate_width, gate_depth, gate_height = specs.SENSOR_GATE
-    gate_base = pcb.bounding_box().max.Z
-    slot = box(gate_width, specs.SENSOR_SLOT_WIDTH, gate_height, y=sensor_y, z=gate_base)
-    gate = box(gate_width, gate_depth, gate_height, y=sensor_y, z=gate_base) - slot
-
-    block_z = specs.TABLE_BOTTOM - specs.FLAG_MOUNT_HEIGHT
-    block = turntable.flag_mount(0).shape.translate((0, specs.FLAG_MOUNT_Y, block_z))
-    flag_y = specs.FLAG_MOUNT_Y - specs.FLAG_MOUNT_DEPTH / 2
-    flag_z = specs.TABLE_BOTTOM - specs.FLAG_HEIGHT
-    flag = turntable.flag(0).shape.translate((0, flag_y, flag_z))
-    fixed = [("하우징", housing), ("센서 브래킷", bracket), ("ONE022 PCB", pcb), ("ONE022 센서 다리", gate)]
-    for (label, shape), (other_label, other_shape) in combinations(fixed, 2):
-        clearance(f"{label}와 {other_label}", shape, other_shape)
-    for label, shape in (("회전 상판", platter), ("감지편 체결블록", block), ("감지편", flag)):
-        for other_label, other_shape in fixed:
-            clearance(f"{label}와 {other_label}", shape, other_shape)
-    clearance("감지편과 체결블록", flag, block)
-    clearance("감지편과 회전 상판", flag, platter)
-    clearance("감지편 체결블록과 회전 상판", block, platter)
-    flag_bolt = axial_cylinder(3, specs.FLAG_SIDE_BOLT, 0, flag_y - 4, block_z + specs.FLAG_MOUNT_BOLT_Z, "y")
-    clearance("감지편과 조절 M3 볼트", flag, flag_bolt)
-    clearance("감지편 체결블록과 조절 M3 볼트", block, flag_bolt)
-    for x in (-15, 15):
-        bracket_bolt = axial_cylinder(3, 22.5, x, sensor_y + 9.5, sensor_z + specs.SENSOR_MOUNT_Z, "y")
-        clearance(f"센서 브래킷과 M3 볼트 x={x}", bracket, bracket_bolt)
-        clearance(f"하우징 센서 장착면과 M3 볼트 x={x}", housing, bracket_bolt)
+    sensor_y = specs.SENSOR_Y
+    mount_z = specs.SENSOR_Z + specs.SENSOR_MOUNT_Z
+    bracket_front_y = sensor_y + 9.5
+    bolt_start_y = bracket_front_y - specs.M4_WASHER[1]
+    head_d, head_h = specs.M4_HEAD
+    washer_d, washer_t = specs.M4_WASHER
+    pocket_y = specs.SENSOR_NUT_POCKET_Y
+    mast_y, _, _ = specs.table_camera_position(specs.MAST_RISER_HEIGHT)
+    mast_in_table = cameras.mast(0).shape.translate((0, mast_y - specs.TABLE_CENTER_Y, specs.MAST_RISER_HEIGHT))
+    riser_in_table = cameras.mast_riser(0).shape.translate((0, mast_y - specs.TABLE_CENTER_Y, 0))
 
     def bore_sweep(inner, outer, base, top):
         return cylinder(2 * outer, top - base, z=base) - cylinder(
@@ -336,54 +436,100 @@ def _check_home_sensor(clearance, height, minimum, housing, platter):
 
     inner = specs.FLAG_RADIUS - specs.FLAG_THICKNESS / 2
     outer = specs.FLAG_RADIUS + specs.FLAG_THICKNESS / 2
-    # 판과 함께 도는 감지편의 날, 두꺼운 체결부, 체결블록의 회전 포락체.
-    blade_sweep = bore_sweep(inner, outer, flag_z, flag_z + 5)
-    shank_sweep = bore_sweep(flag_y - 4, hypot(flag_y, 10), flag_z + 5,
-                             specs.TABLE_BOTTOM + specs.FLAG_TOP_EXTEND)
-    block_sweep = bore_sweep(flag_y, hypot(flag_y + specs.FLAG_MOUNT_DEPTH, 11),
-                             block_z, specs.TABLE_BOTTOM)
-    for label, swept in (("감지편 날", blade_sweep), ("감지편 체결부", shank_sweep),
-                         ("감지편 블록", block_sweep)):
-        for other_label, other_shape in fixed:
-            clearance(f"{label} 한 바퀴와 {other_label}", swept, other_shape)
-    for name, shape, near, far, low, high in flag_fasteners():
-        for other_label, other_shape in (("회전 상판", platter), ("감지편 체결블록", block), ("감지편", flag)):
-            clearance(f"{name}와 {other_label}", shape, other_shape)
-        for other_label, other_shape in fixed:
-            clearance(f"{name} 한 바퀴와 {other_label}", bore_sweep(near, far, low, high), other_shape)
-        if "접시머리" in name:
-            minimum(f"{name}가 블록 바닥 안으로 묻힌 깊이", low - block_z, 0.2)
-        elif "가로" in name and "볼트" in name:
-            minimum(f"{name}의 너트 밖 나사산", specs.FLAG_SIDE_BOLT - 4 - specs.FLAG_MOUNT_DEPTH - 2.4, 1)
-    for offset in (-specs.FLAG_TRAVEL, specs.FLAG_TRAVEL):
-        shifted = flag.translate((0, 0, offset))
-        tag = f"감지편 ({offset:+.1f} mm)"
-        clearance(f"{tag}과 회전 상판", shifted, platter)
-        clearance(f"{tag}과 조절 M3 볼트", shifted, flag_bolt)
-        for other_label, other_shape in fixed:
-            clearance(f"{tag}과 {other_label}", shifted, other_shape)
-        shifted_blade = bore_sweep(inner, outer, flag_z + offset, flag_z + 5 + offset)
-        shifted_shank = bore_sweep(flag_y - 4, hypot(flag_y, 10), flag_z + 5 + offset,
-                                   specs.TABLE_BOTTOM + specs.FLAG_TOP_EXTEND + offset)
-        for label, swept in ((f"{tag} 날", shifted_blade), (f"{tag} 체결부", shifted_shank)):
-            for other_label, other_shape in fixed:
-                clearance(f"{label} 한 바퀴와 {other_label}", swept, other_shape)
-        shifted_inserted = slot & shifted
-        minimum(f"{tag} 광학 슬롯 삽입 깊이",
-                shifted_inserted.bounding_box().size.Z if shifted_inserted else 0, 1)
-        minimum(f"{tag} 광학 슬롯 바닥 여유", flag_z + offset - gate_base, 1)
+    root_inner = specs.FLAG_RADIUS - specs.FLAG_ROOT_THICKNESS / 2
+    root_outer = specs.FLAG_RADIUS + specs.FLAG_ROOT_THICKNESS / 2
+    blade_sweep = bore_sweep(inner, outer, specs.FLAG_BOTTOM_Z, specs.FLAG_ROOT_Z)
+    root_sweep = bore_sweep(root_inner, root_outer, specs.FLAG_ROOT_Z, specs.TABLE_BOTTOM)
+    full_blade_sweep = blade_sweep + root_sweep
+    clearance("감지편 날·뿌리 한 바퀴와 하우징", full_blade_sweep, housing)
 
-    height("ONE022 슬롯과 감지편의 중심 반경", (inner + outer) / 2, sensor_y)
-    minimum("감지편 좌우 중 작은 슬롯 여유",
-            min(sqrt(inner**2 - (gate_width / 2)**2) - slot.bounding_box().min.Y,
-                slot.bounding_box().max.Y - outer), 1.2)
-    inserted_blade = slot & flag
-    minimum("광학 슬롯 내부 감지편 삽입 깊이",
-            inserted_blade.bounding_box().size.Z if inserted_blade else 0, 1)
-    minimum("광학 슬롯 바닥과 감지편 끝 사이 여유", flag_z - gate_base, 1)
-    minimum("상판 바닥과 ONE022·브래킷 상단 간격",
-            platter.bounding_box().min.Z - max(bracket.bounding_box().max.Z,
-                                               gate.bounding_box().max.Z), 2)
+    # 센서 받침 고정 M4×25 볼트(앞에서 삽입), 뒷면 나일론 너트, 3 mm 육각렌치 경로, 기둥 비접촉.
+    front_hardware = None
+    bolts_all = None
+    wrenches = []
+    for x in specs.SENSOR_MOUNT_X:
+        shank = axial_cylinder(4, specs.M4_BOLT, x, bolt_start_y, mount_z, "y")
+        shank_nowasher = axial_cylinder(4, specs.M4_BOLT, x, bracket_front_y, mount_z, "y")
+        washer = (axial_cylinder(washer_d, washer_t, x, bolt_start_y, mount_z, "y")
+                  - axial_cylinder(4, washer_t + 0.2, x, bolt_start_y - 0.1, mount_z, "y"))
+        head = axial_cylinder(head_d, head_h, x, bolt_start_y - head_h, mount_z, "y")
+        nylock = (hex_prism(*specs.M4_NYLOCK).rotate(Axis.X, -90).translate((x, pocket_y, mount_z))
+                  - axial_cylinder(4, specs.M4_NYLOCK[1] + 0.2, x, pocket_y - 0.1, mount_z, "y"))
+        nut_insert = hex_prism(specs.M4_NYLOCK[0], 20, 0).rotate(Axis.X, -90).translate((x, pocket_y, mount_z))
+        # 3 mm 육각렌치 짧은 팔(20 mm, 외접 지름 3.46 mm → Ø3.6 포락체).
+        hex_key = axial_cylinder(3.6, 20, x, bolt_start_y - head_h - 20, mount_z, "y")
+        wrenches.append((x, hex_key))
+        clearance(f"하우징과 센서 M4×{specs.M4_BOLT} 볼트 (x={x:+d})", housing, shank)
+        clearance(f"하우징 뒷면 육각 홈과 센서 M4 나일론 너트 (x={x:+d})", housing, nylock)
+        clearance(f"하우징 뒷면 센서 나일론 너트 삽입 경로 (x={x:+d})", housing, nut_insert)
+        clearance(f"하우징과 센서 M4 3 mm 육각렌치 경로 (x={x:+d})", housing, hex_key)
+        clearance(f"감지편 날·뿌리 한 바퀴와 센서 M4 머리·와셔 (x={x:+d})", full_blade_sweep, head + washer)
+        clearance(f"회전 상판과 센서 M4 볼트·너트 (x={x:+d})", platter, shank + head + washer + nylock)
+        clearance(f"센서 M4×{specs.M4_BOLT} 볼트 끝(와셔 없음)과 카메라 기둥 (x={x:+d})", shank_nowasher, mast_in_table)
+        clearance(f"센서 M4×{specs.M4_BOLT} 볼트 끝(와셔 없음)과 카메라 높이받침 (x={x:+d})", shank_nowasher, riser_in_table)
+        hw = head + washer
+        front_hardware = hw if front_hardware is None else front_hardware + hw
+        one = shank + hw + nylock
+        bolts_all = one if bolts_all is None else bolts_all + one
+    minimum(f"센서 받침 M4×{specs.M4_BOLT} 나일론 너트 밖 나사산",
+            (bolt_start_y + specs.M4_BOLT) - (pocket_y + specs.M4_NYLOCK[1]), 0.3)
+
+    # 하우징 바닥 볼트 (-54, 61) 위쪽 렌치 통로(Ø12).
+    floor_wrench = cylinder(12, 75, x=-54, y=61, z=5)
+    clearance("하우징 바닥 볼트 (-54, 61) 위 렌치 통로와 하우징", floor_wrench, housing)
+
+    base_bracket = turntable.sensor(0).shape
+    gate_w = specs.SENSOR_GATE[0]
+    for dz in (-specs.SENSOR_SLOT_TRAVEL, 0.0, specs.SENSOR_SLOT_TRAVEL):
+        z_now = specs.SENSOR_Z + dz
+        tag = f"받침 높이 {dz:+.0f} mm"
+        bracket = base_bracket.translate((0, sensor_y, z_now))
+        parts = _home_sensor_parts(z_now)
+        fixed = [
+            ("하우징", housing), ("센서 받침", bracket), ("ONE022 기판", parts["pcb"]),
+            ("ONE022 센서 다리", parts["gate"]), ("납땜 돌기", parts["solder"]),
+            ("기판 위 SMD", parts["smd"]), ("헤더·커넥터", parts["connector"]), ("케이블타이", parts["ties"]),
+        ]
+        for (label, shape), (other_label, other_shape) in combinations(fixed, 2):
+            clearance(f"{tag} {label}와 {other_label}", shape, other_shape)
+        for label, shape in fixed[1:]:
+            clearance(f"{tag} 회전 상판과 {label}", platter, shape)
+            clearance(f"{tag} 감지편 날·뿌리 한 바퀴와 {label}", full_blade_sweep, shape)
+        clearance(f"{tag} 센서 받침과 M4×{specs.M4_BOLT} 볼트·머리·와셔", bracket, bolts_all)
+        for label in ("pcb", "gate", "smd", "connector", "ties"):
+            clearance(f"{tag} 센서 M4 머리·와셔와 {label}", front_hardware, parts[label])
+        for x, hex_key in wrenches:
+            for label, shape in fixed[1:]:
+                clearance(f"{tag} 센서 3 mm 육각렌치 (x={x:+d})와 {label}", hex_key, shape)
+        clearance(f"{tag} 바닥 볼트 (-54, 61) 렌치 통로와 헤더·커넥터", floor_wrench, parts["connector"])
+        clearance(f"{tag} 바닥 볼트 (-54, 61) 렌치 통로와 센서 받침", floor_wrench, bracket)
+
+        inserted = parts["slot"] & platter
+        depth = inserted.bounding_box().size.Z if inserted else 0.0
+        min_depth = 2.6 if dz < 0 else 4.6
+        minimum(f"{tag} 광학 슬롯 내부 감지편 삽입 깊이", depth, min_depth)
+        min_floor_gap = 0.4 if dz > 0 else 1.0
+        minimum(f"{tag} 광학 슬롯 바닥 막대와 감지편 끝 여유",
+                specs.FLAG_BOTTOM_Z - parts["slot_floor"], min_floor_gap)
+        minimum(f"{tag} 상판 바닥과 센서 받침·광센서 상단 간격",
+                specs.TABLE_BOTTOM - max(bracket.bounding_box().max.Z, parts["gate"].bounding_box().max.Z), 1.5)
+
+        if dz == 0.0:
+            # 받침에 기판을 단 채 위에서 내려 끼우고 뺄 수 있는지 수직 포락체로 확인한다.
+            for label, shape in fixed[1:]:
+                bb = shape.bounding_box()
+                sweep_up = box(bb.size.X, bb.size.Y, specs.TABLE_BOTTOM - bb.min.Z,
+                               x=(bb.min.X + bb.max.X) / 2, y=(bb.min.Y + bb.max.Y) / 2, z=bb.min.Z)
+                clearance(f"센서 조립체 위쪽 삽입·분리 경로({label})와 하우징", sweep_up, housing)
+            opt_x = parts["opt_x"]
+            x_far = max(abs(opt_x - gate_w / 2), abs(opt_x + gate_w / 2))
+            x_near = 0.0 if (opt_x - gate_w / 2) <= 0 <= (opt_x + gate_w / 2) else min(
+                abs(opt_x - gate_w / 2), abs(opt_x + gate_w / 2))
+            slot_bb = parts["slot"].bounding_box()
+            side_gap = min(sqrt(max(0.0, inner**2 - x_far**2)) - slot_bb.min.Y,
+                           slot_bb.max.Y - sqrt(max(0.0, outer**2 - x_near**2)))
+            height("ONE022 슬롯과 감지편의 중심 반경", (inner + outer) / 2, sensor_y)
+            minimum("감지편 좌우 중 작은 슬롯 여유", side_gap, 1.2)
 
 
 def guide_mount_components():
@@ -459,6 +605,19 @@ def _check_cradles(clearance, height, minimum):
         clearance(f"{lift} mm 크래들과 측면 나사 머리", cradle, head)
         minimum(f"{lift} mm 크래들 나사 바깥쪽 여유",
                 specs.CRADLE_INNER_WIDTH / 2 - edge - head_reach, 1)
+        floor = specs.CRADLE_BOLT_FLOOR
+        for bx in (-40, 40):
+            bolt = cylinder(4, specs.M4_BOLT, x=bx, y=0, z=floor + specs.M4_WASHER[1] - specs.M4_BOLT)
+            washer = cylinder(specs.M4_WASHER[0], specs.M4_WASHER[1], x=bx, y=0, z=floor)
+            head = cylinder(specs.M4_HEAD[0], specs.M4_HEAD[1], x=bx, y=0, z=floor + specs.M4_WASHER[1])
+            clearance(f"{lift} mm 크래들과 M4×{specs.M4_BOLT} 볼트·와셔·머리 (x={bx:+d})",
+                      cradle, bolt + washer + head)
+            clearance(f"{lift} mm 크래들 M4×{specs.M4_BOLT} 머리와 벨트 프레임 (x={bx:+d})", frame, head)
+        minimum(f"{lift} mm 크래들 M4×{specs.M4_BOLT} 머리 위 프레임 여유",
+                lift - (floor + specs.M4_WASHER[1] + specs.M4_HEAD[1]), 1.0)
+    minimum(f"크래들 M4×{specs.M4_BOLT} 나일론 너트 밖 나사산",
+            specs.M4_BOLT - (specs.CRADLE_BOLT_FLOOR + specs.BASE_BOARD_THICKNESS
+                             + 2 * specs.M4_WASHER[1] + specs.M4_NYLOCK[1]), 0.3)
     # 낮은 쪽 날개가 끝에서 34 mm부터 나온다는 보수적 가정으로 38 mm 받침과 겹쳐 본다.
     depth, lift = specs.CRADLE_DEPTH[1], specs.CRADLE_LIFT[1]
     start = 34
@@ -469,13 +628,13 @@ def _check_cradles(clearance, height, minimum):
             specs.CRADLE_INNER_WIDTH / 2 - edge - specs.FRAME_FLANGE_REACH, 1)
 
 
-def layout_parts(upstream_lift, *, arm1=None, arm2=None, flip=None, plate_count=3):
+def layout_parts(upstream_lift, *, arm1=None, arm2=None, flip=None):
     """설치품을 책상 원점에 놓는다. 교체품과 게이지는 설치품에 포함하지 않는다."""
     half = specs.FRAME_LENGTH / 2
     arm1 = arms.arm(True).shape if arm1 is None else arm1
     arm2 = arms.arm(False).shape if arm2 is None else arm2
     flip = conveyor.flip(0).shape if flip is None else flip
-    stack_height = plate_count * specs.MAST_PLATE_THICKNESS
+    stack_height = specs.MAST_RISER_HEIGHT
     mast_y, _, _ = specs.table_camera_position(stack_height)
     table_y = specs.TABLE_CENTER_Y
     guide, tape, rail, flange, _ = guide_mount_components()
@@ -490,12 +649,8 @@ def layout_parts(upstream_lift, *, arm1=None, arm2=None, flip=None, plate_count=
         "턴테이블 하우징": turntable.housing(0).shape.translate((0, table_y, 0)),
         "턴테이블 상판": turntable.platter(0).shape.translate((0, table_y, specs.TABLE_BOTTOM)),
         "홈 센서 브래킷": turntable.sensor(0).shape.translate((0, table_y + specs.SENSOR_Y, specs.SENSOR_Z)),
-        "홈 센서 PCB": box(*specs.SENSOR_PCB, y=table_y + specs.SENSOR_Y, z=specs.SENSOR_Z + 4),
-        "감지편 체결블록": turntable.flag_mount(0).shape.translate(
-            (0, table_y + specs.FLAG_MOUNT_Y, specs.TABLE_BOTTOM - specs.FLAG_MOUNT_HEIGHT)),
-        "홈 센서 감지편": turntable.flag(0).shape.translate(
-            (0, table_y + specs.FLAG_MOUNT_Y - specs.FLAG_MOUNT_DEPTH / 2,
-             specs.TABLE_BOTTOM - specs.FLAG_HEIGHT)),
+        "홈 센서 PCB": box(*specs.SENSOR_PCB, x=specs.SENSOR_PCB_CENTER_X,
+                            y=table_y + specs.SENSOR_Y, z=specs.SENSOR_Z + specs.SENSOR_PCB_Z),
         "카메라 기둥": cameras.mast(0).shape.translate((0, mast_y, stack_height)),
         "보조 카메라 브래킷": cameras.assist(0).shape.translate((-125, -330, 335)),
         "Astra S 어댑터": cameras.astra(0).shape.translate((0, 60, 650)),
@@ -516,9 +671,7 @@ def layout_parts(upstream_lift, *, arm1=None, arm2=None, flip=None, plate_count=
     for name, shape in (("카메라 힌지 받침", cameras.camera_tray(0).shape),
                         ("OV5640", box(*specs.OV5640, y=specs.TRAY_BOARD_Y, z=3))):
         parts[name] = cameras.on_table_hinge(shape, specs.TABLE_CAMERA_TILT).translate((0, mast_y, stack_height))
-    plate = cameras.mast_plate(0).shape
-    for index in range(plate_count):
-        parts[f"기둥 높이판 {index + 1}"] = plate.translate((0, mast_y, index * specs.MAST_PLATE_THICKNESS))
+    parts["기둥 높이받침"] = cameras.mast_riser(0).shape.translate((0, mast_y, 0))
     parts["카메라 하향 배선"] = cylinder(8, specs.MAST_HINGE_Z - 4, y=mast_y + 17,
                                        z=stack_height + specs.MAST_FLANGE)
 
@@ -554,7 +707,7 @@ _LAYOUT_CONTACTS = {
 
 
 def verify_layout(*, arm1=None, arm2=None, flip=None):
-    """크래들 양방향과 높이판 2/3/4장의 모든 설치품 쌍 및 받침 위치 오차."""
+    """크래들 양방향의 모든 설치품 쌍 및 받침 위치 오차."""
     results = []
 
     def check(label, first, second, parts):
@@ -562,9 +715,9 @@ def verify_layout(*, arm1=None, arm2=None, flip=None):
         results.append({"check": f"{label} {first} × {second}",
                         "intersection_mm3": volume, "passed": volume < 0.02})
 
-    for upstream, count in product(specs.CRADLE_LIFT, specs.MAST_PLATE_COUNTS):
-        parts = layout_parts(upstream, arm1=arm1, arm2=arm2, flip=flip, plate_count=count)
-        label = f"배치 상류 {upstream} mm 높이판 {count}장"
+    for upstream in specs.CRADLE_LIFT:
+        parts = layout_parts(upstream, arm1=arm1, arm2=arm2, flip=flip)
+        label = f"배치 상류 {upstream} mm"
         for first, second in combinations(parts, 2):
             if frozenset((first, second)) not in _LAYOUT_CONTACTS:
                 check(label, first, second, parts)

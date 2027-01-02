@@ -103,7 +103,7 @@ class RealSetupMatchesPrintedParts(unittest.TestCase):
         self.assertEqual(tuple(inspect["eye"][:2]), specs.INSPECTION_CENTER)
         self.assertEqual(inspect["eye"][2] + specs.BELT_Z, specs.LENS_Z)
         self.assertEqual(inspect["plate_z"] + specs.BELT_Z, specs.ACRYLIC_Z)
-        mast_y, lens_y, lens_z = specs.table_camera_position(3 * specs.MAST_PLATE_THICKNESS)
+        mast_y, lens_y, lens_z = specs.table_camera_position(specs.MAST_RISER_HEIGHT)
         np.testing.assert_allclose(table["eye"], [0, lens_y, lens_z - specs.BELT_Z], atol=0.01)
         np.testing.assert_allclose(table["target"], [0, specs.TABLE_CENTER_Y, specs.TABLE_Z - specs.BELT_Z])
         self.assertAlmostEqual(table["mount_xy"][1], mast_y, places=2)

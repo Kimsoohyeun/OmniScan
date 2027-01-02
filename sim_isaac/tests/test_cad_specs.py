@@ -63,15 +63,14 @@ class CadSpecsTests(unittest.TestCase):
 
     def test_table_camera_focus_and_sampling(self):
         self.assertLessEqual(next(part for part in specs.PARTS if part.key == "mast").bounds[2], 250)
-        for count in specs.MAST_PLATE_COUNTS:
-            _, lens_y, lens_z = specs.table_camera_position(count * specs.MAST_PLATE_THICKNESS)
-            back, height = lens_y - 170, lens_z - 95
-            self.assertAlmostEqual(height / back, tan(radians(57)))
-            nearest_corner = hypot(back - hypot(40, 20), height - 40)
-            self.assertGreaterEqual(nearest_corner, 150)
-            self.assertGreaterEqual(2592 * 0.33 / (2 * hypot(back, height) * tan(radians(38))), 2.3)
-            belt_plane_projection = back - (back + hypot(40, 20)) * (height + 20) / (height - 40)
-            self.assertGreater(belt_plane_projection, -120)
+        _, lens_y, lens_z = specs.table_camera_position(specs.MAST_RISER_HEIGHT)
+        back, height = lens_y - 170, lens_z - 95
+        self.assertAlmostEqual(height / back, tan(radians(57)))
+        nearest_corner = hypot(back - hypot(40, 20), height - 40)
+        self.assertGreaterEqual(nearest_corner, 150)
+        self.assertGreaterEqual(2592 * 0.33 / (2 * hypot(back, height) * tan(radians(38))), 2.3)
+        belt_plane_projection = back - (back + hypot(40, 20)) * (height + 20) / (height - 40)
+        self.assertGreater(belt_plane_projection, -120)
 
     def test_inner_race_spacer_order(self):
         spacers = [part for part in specs.PARTS if part.key == "spacer"]
@@ -85,10 +84,11 @@ class CadSpecsTests(unittest.TestCase):
 
     def test_order_metadata_and_zip(self):
         files = [name for part in specs.PARTS for name in part.files]
-        self.assertEqual((len(specs.PARTS), sum(part.qty for part in specs.PARTS)), (41, 67))
-        self.assertEqual((len(ORDERED), sum(part.qty for part in ORDERED)), (39, 65))
+        self.assertEqual((len(specs.PARTS), sum(part.qty for part in specs.PARTS)), (39, 62))
+        self.assertEqual((len(ORDERED), sum(part.qty for part in ORDERED)), (37, 60))
         self.assertEqual([part.key for part in specs.PARTS if not part.ordered], ["arm1", "arm2"])
         self.assertFalse({"02", "19"} & {part.number for part in specs.PARTS})
+        self.assertFalse({"flag", "flag_mount"} & {part.key for part in specs.PARTS})
         self.assertEqual(len(files), len(set(files)))
         for part in specs.PARTS:
             self.assertGreater(part.qty, 0)
@@ -97,14 +97,17 @@ class CadSpecsTests(unittest.TestCase):
                 self.assertTrue(name.startswith(f"{part.number}_"))
                 self.assertIn(f"_{part.qty}ea_{part.orientation}.", name)
         table = order_table(ORDERED, "세트 발주 보류")
-        self.assertIn("발주 39종, 총 65개 (STL 39개, STEP 39개).", table)
+        self.assertIn("발주 37종, 총 60개 (STL 37개, STEP 37개).", table)
         self.assertIn("STL은 출력 방향으로 놓여 있다. 회전하지 않고 그대로 출력한다.", table)
         self.assertIn("04번 28° 패드 6개", table)
         self.assertIn("16번 탈착 립 3종", table)
         self.assertNotIn("짧은손가락_패드28도", table)
         self.assertNotIn("뒤집기_탈착립", table)
-        plate = next(part for part in specs.PARTS if part.key == "mast_plate")
-        self.assertEqual((plate.bounds, plate.qty, plate.material, plate.fill), ((50, 48, 10), 4, "PETG", 35))
+        riser = next(part for part in specs.PARTS if part.key == "mast_riser")
+        self.assertEqual((riser.name, riser.bounds, riser.qty, riser.material, riser.fill, riser.supports),
+                         ("턴테이블카메라_높이받침", (50, 48, 30), 1, "PETG", 35, False))
+        sensor = next(part for part in specs.PARTS if part.key == "sensor")
+        self.assertEqual((sensor.bounds, sensor.orientation), ((49, 25.25, 21.5), specs.FLAT))
         for row, part in zip(table.splitlines()[8:8 + len(ORDERED)], ORDERED, strict=True):
             self.assertIn("| 0.25 mm |" if part.key == "shim" else "| 0.2 mm |", row)
             self.assertEqual("브림 권장" in row, part.small)
@@ -126,7 +129,7 @@ class CadSpecsTests(unittest.TestCase):
                               [("턴테이블_상판_검정", 1), ("턴테이블_상판_민트", 1)])
         for part in platters:
             self.assertEqual((part.key, part.bounds, part.material, part.orientation),
-                             ("platter", (120, 120, 20), "PETG", specs.INVERTED))
+                             ("platter", (120, 120, 33), "PETG", specs.INVERTED))
             self.assertTrue(part.supports)
             self.assertIn("M8×50", part.notes)
         self.assertIn("무광 검정으로 출력", table)
@@ -152,7 +155,7 @@ class CadSpecsTests(unittest.TestCase):
             self.assertEqual(names[:2], [README_FILENAME, ORDER_FILENAME])
             self.assertEqual(len(names), 2 + 2 * len(ORDERED))
             self.assertFalse([name for name in names if "팔_받침" in name])
-            self.assertIn("전체: 파일 39개, 출력 65개", note)
+            self.assertIn("전체: 파일 37개, 출력 60개", note)
             self.assertIn("TPU 95A 패드 4개", note)
             self.assertIn("무광 검정 1개, 무광 민트 1개", note)
             for part in ORDERED:
@@ -181,7 +184,7 @@ class CadSpecsTests(unittest.TestCase):
             "폴더 채움": lambda name, data: (name.replace("서로다른3색_채움35", "서로다른3색_채움10"), data),
             "표 수량": lambda name, data: (name, data.replace("| 3 | 바닥면 |".encode(), "| 1 | 바닥면 |".encode())
                                          if name == ORDER_FILENAME else data),
-            "안내문 수량": lambda name, data: (name, data.replace("출력 65개".encode(), "출력 39개".encode())),
+            "안내문 수량": lambda name, data: (name, data.replace("출력 60개".encode(), "출력 37개".encode())),
             "안내문 재료": lambda name, data: (name, data.replace("재료 TPU 95A".encode(), "재료 PLA".encode())),
             "빠진 파일": lambda name, data: (None if name.endswith(tray) else name, data),
         }.items():
@@ -215,24 +218,36 @@ class CadGeometryTests(unittest.TestCase):
             "기둥과 힌지 받침 (하향 45°)", "기둥과 힌지 받침 (하향 65°)",
             "힌지 받침과 OV5640 (하향 45°)", "힌지 받침과 OV5640 (하향 65°)",
             "보조 카메라 PCB와 브래킷",
+            "보조 카메라 케이블타이 경로와 브래킷 (x=-12.5)",
+            "보조 카메라 케이블타이 경로와 PCB (x=+12.5)",
             "커플러 상단부터 상판까지 누적 높이",
-            "감지편 날 한 바퀴와 ONE022 센서 다리",
+            "D컷 3.0 커플러와 모터 M4 나일론 너트 (x=-17.5)",
+            "28BYJ-48 M4 나일론 너트와 아래 링 (x=+17.5)",
+            "받침 높이 +0 mm 감지편 날·뿌리 한 바퀴와 ONE022 센서 다리",
+            "받침 높이 -2 mm 광학 슬롯 내부 감지편 삽입 깊이",
+            "받침 높이 +2 mm 광학 슬롯 바닥 막대와 감지편 끝 여유",
             "감지편 좌우 중 작은 슬롯 여유",
+            "하우징 뒷면 센서 나일론 너트 삽입 경로 (x=+14)",
+            "하우징과 센서 M4 3 mm 육각렌치 경로 (x=-14)",
+            "센서 M4×25 볼트 끝(와셔 없음)과 카메라 기둥 (x=+14)",
+            "센서 조립체 위쪽 삽입·분리 경로(ONE022 기판)와 하우징",
+            "받침 높이 +0 mm 바닥 볼트 (-54, 61) 렌치 통로와 헤더·커넥터",
             "가이드 정상부와 벨트 높이 차", "가이드 아랫면과 날개 윗면",
             "가이드와 옆벽·상단 강재 턱", "가이드와 아래 날개·굽힘부",
             "25 mm 상자 깊이 14 mm 집기 손끝 여유",
             "가이드와 뒤집기 받침 (길이 방향 5 mm 간격)",
             "17 mm 크래들과 측면 나사 머리", "40 mm 크래들과 측면 나사 머리",
             "낮은 쪽 크래들과 아래 날개",
-            "상판 고정 M3 접시머리 x=7 한 바퀴와 ONE022 센서 다리",
-            "감지편 가로 M3×16 볼트 한 바퀴와 하우징", "감지편 가로 M3 너트 한 바퀴와 하우징",
+            "높이받침 위·아래 M4×25 끝 간격 (와셔 1장)", "높이받침 위·아래 M4×25 끝 간격 (와셔 없음)",
+            "높이받침 아래 M4 나일론 너트 옆면 삽입 경로 (18, 17)",
+            "뒤집기 받침과 M4×25 볼트 (-82, 5)",
+            "뒤집기 받침과 M4 나일론 너트 (-82, 5)",
         }.issubset(names))
         self.assertEqual([check for check in checks if not check["passed"]], [])
         for upstream in specs.CRADLE_LIFT:
-            for count in specs.MAST_PLATE_COUNTS:
-                self.assertIn(f"배치 상류 {upstream} mm 높이판 {count}장 벨트 × 기둥 높이판 {count}", names)
+            self.assertIn(f"배치 상류 {upstream} mm 벨트 × 기둥 높이받침", names)
 
-    def test_longer_flag_bolt_hits_housing(self):
+    def test_old_centered_pcb_hits_blade(self):
         from sim_isaac.cad import assembly, turntable
 
         housing = turntable.housing(0).shape
@@ -245,12 +260,17 @@ class CadGeometryTests(unittest.TestCase):
                 if assembly._overlap_volume(first, second) >= 0.02:
                     found.append(name)
 
-            assembly._check_home_sensor(clearance, lambda *_: None, lambda *_: None, housing, platter)
+            def minimum(name, actual, expected):
+                if actual < expected - 0.0001:
+                    found.append(name)
+
+            assembly._check_home_sensor(clearance, lambda *_: None, minimum, housing, platter)
             return found
 
         self.assertEqual(failures(), [])
-        with patch.object(specs, "FLAG_SIDE_BOLT", 20):
-            self.assertEqual(failures(), ["감지편 가로 M3×20 볼트 한 바퀴와 하우징"])
+        with patch.object(specs, "SENSOR_PCB_CENTER_X", 0.0):
+            broken = failures()
+            self.assertIn("받침 높이 +0 mm 감지편 날·뿌리 한 바퀴와 ONE022 센서 다리", broken)
 
     def test_flip_stand_is_light_and_prints_with_little_support(self):
         import numpy as np

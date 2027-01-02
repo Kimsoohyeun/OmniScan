@@ -286,14 +286,12 @@ def _build_scene(so101_dir):
     z = 330
     put("볼트", "gray", cylinder(8, 50, z=z + 45) + hex_prism(13, 5.3, z + 95))
     put("상판", "print", plat.translate((0, 0, z)))
-    put("감지편 블록", "print", turntable.flag_mount(0).shape.translate((0, -53, z - 24)))
-    put("감지편", "print", turntable.flag(0).shape.rotate(Axis.Z, 180).translate((0, -74, z - 34)))
     put("위 스페이서", "print", turntable.spacer(specs.TOP_SPACER_LENGTH).shape.translate((0, 0, z - 22)))
     put("위 베어링", "gray", bearing(z - 42))
     put("위 링", "print", ring.translate((0, 0, z - 64)))
     put("중간 스페이서", "print", turntable.spacer(specs.BEARING_SPACER_LENGTH).shape.translate((0, 0, z - 92)))
     put("하우징", "print", turntable.housing(0).shape.rotate(Axis.Z, 180).translate((0, 0, z - 190)))
-    put("센서 브래킷", "print", turntable.sensor(0).shape.rotate(Axis.Z, 180).translate((0, -125, z - 190 + 51)))
+    put("센서 브래킷", "print", turntable.sensor(0).shape.rotate(Axis.Z, 180).translate((0, -125, z - 190 + specs.SENSOR_Z)))
     put("아래 링", "print", ring.rotate(Axis.X, 180).translate((0, 0, z - 200)))
     put("아래 베어링", "gray", bearing(z - 226))
     put("아래 스페이서", "print", turntable.spacer(specs.LOWER_SPACER_LENGTH).shape.translate((0, 0, z - 238)))
@@ -392,7 +390,7 @@ def render_map(output: Path, so101_dir=None):
     draw.text((44, 24), "실물 스캔 셀: 3D 출력 부품과 합판·기성품 위치", font=_font(54), fill=ink)
     ly = 108
     legend = [
-        (col_map["print"], "주황색 = 3D 출력 부품 (39종 65개, 발주 번호 표시)"),
+        (col_map["print"], "주황색 = 3D 출력 부품 (37종 60개, 발주 번호 표시)"),
         (col_map["wood"], "나무색 = 12 mm 합판 직접 제작 (바닥판 · 팔 받침 2개)"),
         (col_map["gray"], "회색 = 보유·구매품 (벨트, 팔, 카메라, 모터 등)"),
     ]
@@ -410,7 +408,7 @@ def render_map(output: Path, so101_dir=None):
         ("합판", "검은 팔 받침", "12 mm 합판 제작 · 발주 제외", (183, 120, 100), (1325, 530), "wood"),
         ("16", "뒤집기 경사받침", "1개 · 45° 창으로 경량화 (256 g)", (78, -172, 68), (680, 1525), "print"),
         ("13", "턴테이블 상판", "2개 · 무광 검정·민트 교체", (-8, 185, 95), (295, 455), "print"),
-        ("12a", "턴테이블 카메라 기둥", "기둥 1 · 높이판 4 · 힌지받침 1", (12, 314, 210), (1110, 385), "print"),
+        ("12a", "턴테이블 카메라 기둥", "기둥 1 · 높이받침 1 · 힌지받침 1", (12, 314, 210), (1110, 385), "print"),
         ("11", "검사 카메라 하우징", "1개", (300, -10, 30), (1415, 1245), "print"),
         ("17", "격리 트레이", "3개 · 높이 5 mm 낮은 턱", (325, 191, 4), (1440, 885), "print"),
         ("20", "벨트 크래들", "2개 · 보정 심 8개 별도", (-218, -62, 12), (115, 1300), "print"),
@@ -438,7 +436,7 @@ def render_map(output: Path, so101_dir=None):
         ex_label(badge, name, sub, pt, (x, int(q[1]) + dy), kind)
 
     ex_right("", "M8×50 볼트", "", (4, 0, z + 60), "gray", dy=-18, x=2415)
-    ex_right("13", "상판", "검정·민트", (48, -20, z + 20), "print", dy=-112, x=2435)
+    ex_right("13", "상판", "검정·민트 · 감지편 일체", (48, -20, z + 20), "print", dy=-112, x=2415)
     ex_right("14", "베어링 링", "3종 × 2개", (15, 0, z - 59), "print", dy=-16, x=2380)
     ex_right("14", "내륜 스페이서", "3종 × 2개", (6, 0, z - 86), "print", dy=22, x=2355)
     ex_right("14", "모터·베어링 하우징", "1개", (58, -20, z - 186), "print", dy=56, x=2275)
@@ -446,9 +444,7 @@ def render_map(output: Path, so101_dir=None):
     ex_right("", "28BYJ-48 모터", "", (14, 0, z - 292), "gray", dy=76, x=2385)
 
     ex_label("", "608ZZ 베어링", "", (-9, -3, z - 37), (1890, int(esc((0, 0, z - 37))[1]) - 62), "gray")
-    ex_label("15", "감지편 · 블록", "각 1개 · 접시머리 홈", (-6, -76, z - 27),
-             (1885, int(esc((0, -76, z - 27))[1]) + 56), "print")
-    ex_label("15", "홈 센서 브래킷", "1개", (-10, -138, z - 133),
+    ex_label("15", "홈 센서 브래킷", "1개 · M4·타이 고정", (-10, -138, z - 133),
              (1885, int(esc((0, -138, z - 190))[1]) + 92), "print")
 
     footer = ("그림에 없는 출력품: 01 치수 확인 게이지 4개, 06a 케이블 클립 8개(팔 받침 뒤), "
