@@ -96,9 +96,11 @@ def cradle(lift):
     for x in (-half_opening - wall / 2, half_opening + wall / 2):
         shape += box(wall, depth, specs.CRADLE_RIM + 0.1, x=x, z=lift-0.1)
     model = Model(shape)
+    floor = specs.CRADLE_BOLT_FLOOR
     for x in (-40, 40):
-        model.bore("M4", (x, 0, 0), "z", lift - 4)
-        model.shape -= cylinder(8.5, 4.1, x, 0, lift - 4)
+        model.bore("M4", (x, 0, 0), "z", floor)
+        model.shape -= cylinder(specs.CRADLE_CBORE_D, lift - floor + 0.1, x, 0, floor)
+    model.wall("크래들 볼트 자리 바닥", (40, 3.5, 0), (40, 3.5, floor))
     model.wall("크래들 이탈방지 턱", (half_opening, 0, lift+6),
                (half_opening + wall, 0, lift+6))
     return model

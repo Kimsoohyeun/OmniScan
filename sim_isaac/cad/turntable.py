@@ -2,15 +2,16 @@
 
 from build123d import Axis
 
-from .geometry import Hole, Model, box, cone, cylinder, double_d, hex_prism, prism, slot
+from .geometry import Hole, Model, box, cylinder, double_d, hex_prism, prism, slot
 from .specs import (BEARING_BORE, BEARING_CENTERS, BEARING_RING_FLANGE,
                     BEARING_RING_PILOT, BEARING_THICKNESS, CLEARANCE, COUPLER_HEIGHT,
-                    COUPLER_NUT_FLOOR,
-                    FLAG_HEIGHT, FLAG_MOUNT_BOLT_Z, FLAG_MOUNT_DEPTH, FLAG_MOUNT_HEIGHT,
-                    FLAG_MOUNT_Y, FLAG_RADIUS, FLAG_THICKNESS, FLAG_TOP_EXTEND, FLAG_TRAVEL,
-                    M3_SINK, M8_HEAD_SEAT_Z, MOTOR_D_DEPTH, MOTOR_EAR_PITCH, MOTOR_FACE, MOTOR_OFFSET,
-                    SENSOR_BACK_Y, SENSOR_MOUNT_Z, SENSOR_Y, SENSOR_Z, SPACER_ID, SPACER_OD,
-                    TABLE_BOTTOM, TABLE_HEIGHT)
+                    COUPLER_NUT_FLOOR, FLAG_BOTTOM_Z, FLAG_HALF_WIDTH, FLAG_RADIUS,
+                    FLAG_ROOT_THICKNESS, FLAG_ROOT_Z, FLAG_THICKNESS, FLAG_TIP_HALF_WIDTH,
+                    M8_HEAD_SEAT_Z, MOTOR_D_DEPTH, MOTOR_EAR_PITCH, MOTOR_FACE,
+                    MOTOR_OFFSET, SENSOR_BACK_Y, SENSOR_MOUNT_X, SENSOR_MOUNT_Z,
+                    SENSOR_NUT_POCKET_AF, SENSOR_NUT_POCKET_Y, SENSOR_PCB_Z,
+                    SENSOR_SLOT_TRAVEL, SENSOR_TIE_X, SENSOR_Y, SENSOR_Z, SPACER_ID,
+                    SPACER_OD, TABLE_BOTTOM, TABLE_HEIGHT)
 
 
 def platter(_):
@@ -19,16 +20,37 @@ def platter(_):
     shape = rim + cylinder(120, 4.1, z=15.9) + cylinder(27, 20)
     for angle in range(0, 360, 45):
         shape += box(48, 3, 16.5, x=35).rotate(Axis.Z, angle)
-    shape += box(24, 9, 6, y=FLAG_MOUNT_Y)
-    shape -= box(21, 7, 6.1, y=45.4, z=-0.1)
+    # +Y 리브를 가로지르는 일체형 감지편 날(Z62~69.5 두께 2, Z69.5~천장 두께 4). 뒤집어 출력 시 서포트 없음.
+    blade_bottom = FLAG_BOTTOM_Z - TABLE_BOTTOM
+    root_bottom = FLAG_ROOT_Z - TABLE_BOTTOM
+    bevel = FLAG_HALF_WIDTH - FLAG_TIP_HALF_WIDTH
+    inner = FLAG_RADIUS - FLAG_THICKNESS / 2
+    outer = FLAG_RADIUS + FLAG_THICKNESS / 2
+    root_inner = FLAG_RADIUS - FLAG_ROOT_THICKNESS / 2
+    root_outer = FLAG_RADIUS + FLAG_ROOT_THICKNESS / 2
+    blade_arc = (cylinder(2 * outer, root_bottom - blade_bottom + 0.1, z=blade_bottom)
+                 - cylinder(2 * inner, root_bottom - blade_bottom + 0.3, z=blade_bottom - 0.1))
+    blade_clip = prism([(-FLAG_TIP_HALF_WIDTH, 40, blade_bottom),
+                        (FLAG_TIP_HALF_WIDTH, 40, blade_bottom),
+                        (FLAG_HALF_WIDTH, 40, blade_bottom + bevel),
+                        (FLAG_HALF_WIDTH, 40, root_bottom + 0.1),
+                        (-FLAG_HALF_WIDTH, 40, root_bottom + 0.1),
+                        (-FLAG_HALF_WIDTH, 40, blade_bottom + bevel)], 15, (0, 1, 0))
+    root_height = 16.5 - root_bottom
+    root_arc = (cylinder(2 * root_outer, root_height, z=root_bottom)
+                - cylinder(2 * root_inner, root_height + 0.2, z=root_bottom - 0.1))
+    root_clip = box(2 * FLAG_HALF_WIDTH, 15, root_height + 0.2, y=47.5, z=root_bottom - 0.1)
+    shape += (blade_arc & blade_clip) + (root_arc & root_clip)
     head_seat = M8_HEAD_SEAT_Z - TABLE_BOTTOM
     shape -= hex_prism(13.2, TABLE_HEIGHT - head_seat + 0.1, head_seat)
     model = Model(shape)
     model.bore(8.5, (0, 0, 0), "z", head_seat)
-    for x in (-7, 7):
-        model.bore("M3", (x, FLAG_MOUNT_Y, 0), "z", 6)
     model.wall("회전판 둘레", (0, -radius, 8), (0, -radius + 3, 8))
     model.wall("상판", (16, -12, 15.9), (16, -12, 20))
+    model.wall("감지편 날", (0, inner, (blade_bottom + root_bottom) / 2),
+               (0, outer, (blade_bottom + root_bottom) / 2), minimum=FLAG_THICKNESS)
+    model.wall("감지편 뿌리", (0, root_inner, root_bottom / 2),
+               (0, root_outer, root_bottom / 2), minimum=FLAG_ROOT_THICKNESS)
     return model
 
 
@@ -56,8 +78,9 @@ def housing(_):
     shape += cylinder(34, upper_mount - lower_mount, z=lower_mount)
     for x in (-43, 43):
         shape += box(12, 26, 7, x=x, y=-4, z=51)
-    shape += box(44, 18, 46.5, y=52.5, z=4)
-    shape += box(17, 32, 46, y=38, z=4.5)
+    # 받침이 −2 mm 내려가도 케이블타이가 지나갈 2 mm를 남기도록 가운데 기둥 윗면을 Z46으로 낮춘다.
+    shape += box(44, 18, 42, y=52.5, z=4)
+    shape += box(17, 32, 41.5, y=38, z=4.5)
     # 후방에서 센서 높이를 잡는다. 회전면과 3 mm 이상 이격한다.
     sensor_face = SENSOR_Y + SENSOR_BACK_Y
     shape += box(44, 80 - sensor_face, 22, y=(80 + sensor_face) / 2, z=50)
@@ -71,8 +94,12 @@ def housing(_):
     for x in (-54, 54):
         for y in (-44, 61):
             model.bore("M4", (x, y, 0), "z", 5)
-    for x in (-15, 15):
-        model.bore("M3", (x, sensor_face, SENSOR_Z + SENSOR_MOUNT_Z), "y", 80 - sensor_face)
+    mount_z = SENSOR_Z + SENSOR_MOUNT_Z
+    for x in SENSOR_MOUNT_X:
+        model.bore("M4", (x, sensor_face, mount_z), "y", SENSOR_NUT_POCKET_Y - sensor_face)
+        # 뒷면 육각 홈은 꼭짓점이 위(+Z)로 가게 회전한다.
+        pocket = hex_prism(SENSOR_NUT_POCKET_AF, 80.1 - SENSOR_NUT_POCKET_Y).rotate(Axis.X, -90)
+        model.shape -= pocket.translate((x, SENSOR_NUT_POCKET_Y, mount_z))
     for x in (-29, 29):
         for y in (49, 65):
             model.shape -= box(4.2, 6, 5.2, x=x, y=y, z=-0.1)
@@ -80,6 +107,8 @@ def housing(_):
     model.wall("M4 너트 자리 벽",
                (MOTOR_EAR_PITCH / 2, -MOTOR_OFFSET + 4.25, MOTOR_FACE + 6.2),
                (MOTOR_EAR_PITCH / 2, -MOTOR_OFFSET + 6.5, MOTOR_FACE + 6.2))
+    model.wall("센서 볼트 벽", (14, sensor_face, 70), (14, SENSOR_NUT_POCKET_Y, 70))
+    model.wall("센서 육각 홈 윗벽", (14, 77, 69.5), (14, 77, 72))
     model.wall("베어링 소켓", (0, -17, 57), (0, -BEARING_BORE/2, 57))
     return model
 
@@ -112,55 +141,29 @@ def spacer(length):
 
 
 def sensor(_):
-    model = Model(box(38, 27, 4) + box(38, 4, 16, y=11.5))
-    for y in (-8.5, 8.5):
-        model.shape += box(36, 2.5, 6, y=y)
-    model.shape -= slot(3.4, 9, -8, 0, -0.1, 4.2)
-    model.holes.append(Hole(3.4, (-8, 0, 0), (-8, 0, 4), "x"))
-    for x in (-15, 15):
-        model.bore("M3", (x, 9.5, SENSOR_MOUNT_Z), "y", 4)
-    model.wall("센서 PCB 받침", (8, 0, 0), (8, 0, 4))
-    return model
-
-
-def flag_mount(_):
-    model = Model(box(22, FLAG_MOUNT_DEPTH, FLAG_MOUNT_HEIGHT))
-    sink, straight = M3_SINK
-    cone_height = (sink - CLEARANCE["M3"]) / 2
-    for x in (-7, 7):
-        model.bore("M3", (x, 0, 0), "z", FLAG_MOUNT_HEIGHT)
-        # 회전할 때 머리가 센서 다리에 닿지 않도록 바닥 쪽에 90° 접시머리를 묻는다.
-        model.shape -= cylinder(sink, straight + 0.05, x, 0, -0.05)
-        model.shape -= cone(sink, CLEARANCE["M3"], cone_height, x, 0, straight)
-        model.holes[-1] = Hole(CLEARANCE["M3"], (x, 0, straight + cone_height), (x, 0, FLAG_MOUNT_HEIGHT))
-        model.wall(f"접시머리 홈 가장자리 x={x}", (x, sink / 2, straight / 2),
-                   (x, FLAG_MOUNT_DEPTH / 2, straight / 2), minimum=0.9)
-    model.bore("M3", (0, -FLAG_MOUNT_DEPTH / 2, FLAG_MOUNT_BOLT_Z), "y", FLAG_MOUNT_DEPTH)
-    model.wall("감지편 체결 블록", (2.5, 0, 0), (2.5, 0, FLAG_MOUNT_HEIGHT))
-    return model
-
-
-def flag(_):
-    # 회전 중에도 센서 홈에서 방사 방향 2 mm 폭을 유지한다.
-    outer = FLAG_RADIUS + FLAG_THICKNESS / 2
-    inner = FLAG_RADIUS - FLAG_THICKNESS / 2
-    total_height = FLAG_HEIGHT + FLAG_TOP_EXTEND
-    arc = cylinder(2 * outer, 6, y=-outer) - cylinder(2 * inner, 6.2, y=-outer, z=-0.1)
-    blade = prism([(-8, -4, 0), (8, -4, 0), (10, -4, 2),
-                   (10, -4, 6), (-10, -4, 6), (-10, -4, 2)], 4, (0, 1, 0))
-    shape = box(20, 4, total_height - 5, y=-2, z=5) + (arc & blade)
-    # 상판 보스(Y=48.9)와 겹치지 않도록 위로 올라가는 상단 뒷면을 0.3 mm 도피시킨다.
-    step_z = FLAG_HEIGHT - FLAG_TRAVEL - 0.1
-    shape -= prism([(-10.1, -0.3, step_z), (-10.1, 0.01, step_z - 0.3),
-                    (-10.1, 0.01, total_height + 0.1), (-10.1, -0.3, total_height + 0.1)],
-                   20.2, (1, 0, 0))
+    # 원점 = 광센서 홈 중심(턴테이블 x0, y48), z0 = 받침 바닥. 서포트 없이 바닥면 출력.
+    shape = box(49, 25.25, SENSOR_PCB_Z, x=-4.5, y=0.875) + box(40, 4, 21.5, y=11.5)
+    # 기판(x -28.1~3.9, y ±7)을 잡아 주는 옆 턱(z 6.2)과 끝막이(x 4.3~6.3, z 6.2).
+    for sign in (-1, 1):
+        shape += box(35.3, 2.0, 6.2, x=-11.35, y=sign * 8.25)
+    shape += box(2.0, 18.5, 6.2, x=5.3)
+    # 납땜 돌기 자리(평평한 받침 x -25~-3만 남기고 2.5 mm 파냄).
+    shape -= box(4.1, 14.5, 2.6, x=-27.05, z=2.5)
+    shape -= box(7.3, 14.5, 2.6, x=0.65, z=2.5)
+    # 케이블타이 관통 구멍(턱을 끊고 바닥판까지 관통).
+    for tx in SENSOR_TIE_X:
+        for sign in (-1, 1):
+            shape -= box(4.0, 2.2, 6.6, x=tx, y=sign * 8.35, z=-0.1)
     model = Model(shape)
-    bolt_z = FLAG_HEIGHT - FLAG_MOUNT_HEIGHT + FLAG_MOUNT_BOLT_Z
-    slot_length = 3.4 + 2 * FLAG_TRAVEL
-    cut = slot(3.4, slot_length, 0, 0, -0.1, 4.2)
-    model.shape -= cut.rotate(Axis.Z, 90).rotate(Axis.X, 90).translate((0, 0, bolt_z))
-    model.holes.append(Hole(3.4, (0, -4, bolt_z), (0, 0, bolt_z), "z"))
-    model.wall("감지편", (0, -FLAG_THICKNESS, 3), (0, 0, 3), minimum=FLAG_THICKNESS)
-    model.wall("장공 아래 벽", (0, -3, 5), (0, -3, bolt_z - slot_length / 2))
-    model.wall("장공 위 벽", (0, -3, bolt_z + slot_length / 2), (0, -3, total_height))
+    slot_height = CLEARANCE["M4"] + 2 * SENSOR_SLOT_TRAVEL
+    for x in SENSOR_MOUNT_X:
+        cut = (slot(CLEARANCE["M4"], slot_height, 0, 0, -0.1, 4.2)
+               .rotate(Axis.Z, 90).rotate(Axis.X, -90).translate((x, 9.5, SENSOR_MOUNT_Z)))
+        model.shape -= cut
+        model.holes.append(Hole(CLEARANCE["M4"], (x, 9.5, SENSOR_MOUNT_Z), (x, 13.5, SENSOR_MOUNT_Z), "z"))
+    model.wall("센서 PCB 평탄 받침", (-14, 0, 0), (-14, 0, SENSOR_PCB_Z))
+    model.wall("납땜 자리 바닥", (0, 0, 0), (0, 0, 2.5))
+    model.wall("받침 뒷벽", (0, 9.5, SENSOR_MOUNT_Z), (0, 13.5, SENSOR_MOUNT_Z))
+    model.wall("장공 위 뒷벽", (14, 11.5, SENSOR_MOUNT_Z + slot_height / 2), (14, 11.5, 21.5))
+    model.wall("타이 구멍 앞벽", (-7.1, -11.75, 2.5), (-7.1, -9.45, 2.5))
     return model
