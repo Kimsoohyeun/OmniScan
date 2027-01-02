@@ -94,11 +94,13 @@ from lift_rgbd import check_lift, side_boxes  # noqa: E402
 from incline import belt_center, flip_edge_y, input_area, resting_z  # noqa: E402
 from stage1_feedback import landed_on_belt, lifted_body  # noqa: E402
 from stage1_plan import BELT_MOVE_MARGIN, DEFAULT_PUSH_LOOKAHEAD, FORK_HEIGHT, Stage1Planning, Tracks, stall_action, x_span, LINE_GAP, LINE_GAP_TIGHT, LINE_GAP_OK, YAW_OK, SLOT_MIN_X, PILE_MAX_TILT  # noqa: E402
+from arm_stands import LEGACY_WIDTH, stand_blocks  # noqa: E402
+from stand_motion import StandMotion  # noqa: E402
 from arm_motion import PARK_GRIPPER_DEG, Unreachable, park_q  # noqa: E402
 from box_ledger import FOOTPRINT_MARGIN_MM  # noqa: E402
 from belt_split import END_MARGIN, BeltSplit  # noqa: E402
 from place_path import BELT_CLEAR  # noqa: E402
-from normal_spot import RELEASE_MORE, Held, SpotPlanner  # noqa: E402
+from normal_spot import CLEAR, RELEASE_MORE, Held, SpotPlanner, gaps  # noqa: E402
 from box_model import FACES, ean13  # noqa: E402
 from cell_logic import FACE_KO, LOOK, MAX_TILT, Box, Tray, _sep_axis_overlap, covered, face_frame, face_normal, face_toward, grasps, grip_depth, judge, moved, project, rollable_faces, view_pose  # noqa: E402
 from cell_port import Ask, Check, LineCellPort, Unconfirmed, Verdict  # noqa: E402
@@ -401,6 +403,9 @@ class LineFlow(Stage1Planning, flow.Flow):
             self.stats |= {"inspect_checks": 0, "inspect_blocked": 0, "inspect_cleared": 0, "inspect_check_s": 0.0}
         self.belt_start = cfg["belt"]["center_x"] - cfg["belt"]["length"] / 2
         self.kinematics = {n: a.kin for n, a in self.cell.arms.items()}
+        self.stands = stand_blocks(cfg, "arm1") + stand_blocks(cfg, "arm2")
+        self.stand_motions = {n: StandMotion(cfg, n, kin, self.stands) for n, kin in self.kinematics.items()} if self.stands else {}
+        self.stand_keep_out = [b.keep_out(CLEAR) for b in self.stands]
         self.slot_xs = self.slot_band()
         self.table_cam = "table"
         self.views: dict = {}
@@ -410,7 +415,10 @@ class LineFlow(Stage1Planning, flow.Flow):
         if not self.basic:
             self.wrist = cfg["cameras"]["wrist"]
             self.wrist_color_mode = normalize_camera_mode(self.wrist.get("color_mode", "color")) or "color"
-            self.body, self.own, self.riser = self.arm2_body()
+            self.body, self.own = self.arm2_body()
+            if cfg.get("arm_stands") is None:
+                legacy = stand_blocks(cfg, "arm2", self.kinematics["arm2"].base)[0]
+                self.riser = legacy.keep_out(4)
             self.roll_limit(40.0, 40.0)
         self.cell.movies = []
         self.cell.jobs = []
@@ -738,8 +746,8 @@ class LineFlow(Stage1Planning, flow.Flow):
             movie.grab()
 
     # -- Arm 2 손목 카메라 --
-    def arm2_body(self) -> tuple[dict, dict, tuple]:
-        """손목 카메라 자세를 찾을 때 닿으면 안 되는 것들: (손과 카메라의 점들, 같은 팔의 몸통 상자들, 베이스 받침). 손가락은 닫은 상태로 본다."""
+    def arm2_body(self) -> tuple[dict, dict]:
+        """손목 카메라 자세를 찾을 때 볼 손·카메라 점들과 같은 팔의 몸통 상자들. 손가락은 닫은 상태로 본다."""
         def points(center, size, n=4):
             g = np.linspace(-0.5, 0.5, n)
             return np.array([[x, y, z] for x in g for y in g for z in g]) * np.asarray(size, float) + np.asarray(center, float)
@@ -751,10 +759,11 @@ class LineFlow(Stage1Planning, flow.Flow):
                 "lower_arm_link": np.vstack([points(c, sz, 6) for _, c, sz, _ in self.col_boxes["lower_arm_link"]])}
         own = {n: [(np.array(c, float), np.array(sz, float) / 2 + 4) for _, c, sz, _ in self.col_boxes[n]]
                for n in ("base_link", "shoulder_link", "upper_arm_link")}
-        base = self.cell.arms["arm2"].kin.base
-        x, y = (base[:3, :3] @ np.array([21.0, 0, 0]) + base[:3, 3])[:2]  # workcell_scene의 받침과 같은 자리
-        top = self.z0 + self.cfg["arm_riser"]
-        return body, own, (np.array([x, y, top / 2]), np.eye(3), np.array([60.0, 49.0, top / 2 + 4]))
+        return body, own
+
+    def wrist_keep_out(self) -> list:
+        stands = self.stand_keep_out if self.cfg.get("arm_stands") is not None else [self.riser]
+        return [*stands, *self.arm1_boxes(self.cfg["arm1"]["park_pan"])]
 
     def arm1_boxes(self, pan: float) -> list:
         """어깨를 pan도로 돌리고 접은 Arm 1의 링크 상자들 (가운데, 회전, 10mm 넓힌 반쪽 크기). Arm 2 카메라 자세가 피해야 한다.
@@ -819,7 +828,7 @@ class LineFlow(Stage1Planning, flow.Flow):
             keep = [(o.center, o.rot, np.asarray(o.size) / 2 + VIEW_CLEAR) for o in self.belt_boxes()]
             if not any(o.id == b.id for o in self.belt_boxes()):
                 keep.append((b.center, b.rot, np.asarray(b.size) / 2 + VIEW_CLEAR))
-            keep += [self.riser, *self.arm1_boxes(self.cfg["arm1"]["park_pan"])]
+            keep += self.wrist_keep_out()
             kin = self.cell.arms["arm2"].kin
             fine = which in ("up", "far")
             self.views[key] = view_pose(kin, self.wrist, center, normal, corners, self.body, keep, self.z0 + 5,
@@ -1565,11 +1574,46 @@ class LineFlow(Stage1Planning, flow.Flow):
         return max([keep_above, self.z0, *tops]) + CLEAR_ABOVE + (self.held_dims(exclude)[1] if exclude else self.grip_h)
 
     def show_keep_out(self, name: str) -> list:
-        """턴테이블, Arm 2 베이스 받침, 스캔 지점 앞쪽에 줄 선 박스들 (원기둥)."""
+        """턴테이블과 스캔 앞 박스의 원기둥. 받침 미설정 시 기존 Arm 2 원기둥도 둔다."""
         tt = np.array(self.cfg["turntable"]["center_xy"], float)
         line = [(np.array([x, 0.0]), 60.0, self.z0 + 50) for x in np.arange(SLOT_MIN_X, self.scan_xy[0] - 60, 40.0)]
-        riser2 = (self.riser[0][:2], 70.0, self.z0 + self.cfg["arm_riser"] + 10)
-        return [(tt, self.cfg["turntable"]["diameter"] / 2 + 10, self.table_z + 10), riser2, *line]
+        riser = [] if self.cfg.get("arm_stands") is not None else [
+            (self.riser[0][:2], 70.0, self.z0 + self.cfg["arm_riser"] + 10)]
+        return [(tt, self.cfg["turntable"]["diameter"] / 2 + 10, self.table_z + 10), *riser, *line]
+
+    def inspect_stand_check(self, arm, hub_q, size, box_in_grip, tcp):
+        """검사 시작 자세에서 기울였다가 돌아올 때 손목·카메라·상자가 두 받침을 피하는지 본다."""
+        if self.cfg.get("arm_stands") is None:
+            return None
+        half = np.asarray(size, float) / 2
+
+        def clear(q, box):
+            if gaps([(box[:3, 3], box[:3, :3], half)], self.stands).min(initial=np.inf) < CLEAR:
+                return False
+            rolled_q = hub_q.copy()
+            rolled_q[-1] = q[-1]
+            for a, b in ((hub_q, rolled_q), (rolled_q, q)):
+                count = max(1, math.ceil(np.max(np.abs(b - a)) / math.radians(5)))
+                for t in np.linspace(0, 1, count + 1):
+                    pose = a + (b - a) * t
+                    links = arm.kin.links(pose)
+                    points = np.vstack([pts @ links[n][:3, :3].T + links[n][:3, 3] for n, pts in self.body.items()])
+                    if any(np.all(np.abs(points - c) < h, axis=1).any() for c, _, h in self.stand_keep_out):
+                        return False
+                    held = arm.kin.grip(pose, tcp) @ box_in_grip
+                    if gaps([(held[:3, 3], held[:3, :3], half)], self.stands).min(initial=np.inf) < CLEAR:
+                        return False
+            return True
+
+        return clear
+
+    def table_stand_gap(self, height: float) -> float:
+        """회전 중 상자가 닿을 높이에서 턴테이블 중심과 두 받침 사이의 최소 거리."""
+        xy = self.cfg["turntable"]["center_xy"]
+        if self.cfg.get("arm_stands") is None:
+            return abs(xy[0] - self.riser[0][0]) - LEGACY_WIDTH / 2
+        return min((b.distance_xy(xy) for b in self.stands
+                    if b.z[1] > self.table_z and b.z[0] < self.table_z + height), default=math.inf)
 
     def on_inspect_flat(self, name: str, face: str, flat: np.ndarray) -> None:
         if self.seen_flats is not None and self.seen_flats[0] == name:
@@ -2564,7 +2608,7 @@ class LineFlow(Stage1Planning, flow.Flow):
     def stage3(self, name: str, verdict: dict, slot_feature: np.ndarray, flats: list | None = None) -> None:
         dims = self.cell.box(name).dims
         radius = math.hypot(*dims[:2]) / 2
-        gap = abs(self.cfg["turntable"]["center_xy"][0] - self.riser[0][0]) - 56  # 턴테이블 가운데에서 베이스 받침 옆면까지
+        gap = self.table_stand_gap(dims[2])
         reason = (
             "검사 카메라 가려짐으로 보류. " if verdict.get("reason") == "inspect_blocked"
             else ("촬영 영상 비어 있음으로 보류. " if verdict.get("reason") == "unusable_photo" else "")
@@ -2952,6 +2996,8 @@ class LineFlow(Stage1Planning, flow.Flow):
         at = np.array([*split.contact, self.z0 + FORK_HEIGHT])
         above = at + [0, 0, 70]
         q_above = solve(above)
+        if self.stand_motions and not self.stand_push_path_free(arm, solve, at, at, self.fork_jaw(0.0)):
+            return None
         if q_above is None:
             return None
         try:
@@ -3865,7 +3911,7 @@ class LineFlow(Stage1Planning, flow.Flow):
                     need_inspect = pre_verdict["result"] == "normal" and has_ins_refs
         if need_inspect and self.one_grip:
             b_pre = self.cell.box(name)
-            gap = abs(self.cfg["turntable"]["center_xy"][0] - self.riser[0][0]) - 56
+            gap = self.table_stand_gap(b_pre.dims[2])
 
             class _OneGripOps:
                 def show_at_inspect(inner, n, **kw):
@@ -4067,7 +4113,7 @@ class LineFlow(Stage1Planning, flow.Flow):
         floor_z = max(self.z0 + 55.0, max_top + 12.0)  # 지나가는 더미(2층 포함)와 팔이 부딪히지 않게
         z_levels = [self.z0 + 25.0, self.z0 + 40.0] + ([max_top] if max_top > self.z0 + 45.0 else [])
         corners = np.array([[sx, y, z] for y in np.linspace(-half_w, half_w, 9) for z in z_levels])
-        keep = [self.riser, *self.arm1_boxes(self.cfg["arm1"]["park_pan"])]
+        keep = self.wrist_keep_out()
         pose = view_pose(
             self.cell.arms["arm2"].kin, self.wrist, (sx, sy, self.z0 + 30.0), (0, 0, 1), corners,
             self.body, keep, floor_z, dists=(150.0, 170.0, 190.0, 210.0, 230.0, 250.0),

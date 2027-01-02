@@ -228,6 +228,18 @@ class So101:
         """링크 이름 -> 작업 셀에서 본 자세 (4, 4)."""
         return {name: self.base @ t for name, t in self._links(q).items()}
 
+    def link_path(self, qs: np.ndarray) -> dict[str, np.ndarray]:
+        """관절 경로 표본 여러 개의 작업 셀 좌표 순기구학."""
+        poses = {"base_link": self.base}
+        motion = np.broadcast_to(np.eye(4), (len(qs), 4, 4)).copy()
+        for link, angles in zip(self.chain, qs.T):
+            joint = self.joints[link]
+            c, s = np.cos(angles), np.sin(angles)
+            motion[:, 0, 0] = motion[:, 1, 1] = c
+            motion[:, 1, 0], motion[:, 0, 1] = s, -s
+            poses[link] = poses[joint.parent] @ joint.origin @ motion
+        return poses
+
     def grip(self, q, tcp) -> np.ndarray:
         """그리퍼 위 한 점의 자세 (4, 4). tcp는 gripper_link에서 본 점이거나, 숫자면 그 폭의 물건을 잡는 점이다.
 

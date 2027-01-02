@@ -23,6 +23,7 @@ EDGE_SCREW_Z = (30.0, 58.0, 86.0)
 BRACKET = (25.0, 20.0, 2.0)  # ㄱ자 꺾쇠 다리 길이, 폭, 두께 (다리 길이의 상한으로 검사)
 BRACKET_HOLE = 13.0  # 꺾인 모서리에서 구멍까지
 BRACKET_BOLT = 25.0  # M4×25
+M4_HEAD_H = 4.8  # 렌치볼트 머리 높이의 여유를 포함한 값
 ARM_BOLT = {"white": 35.0, "black": 40.0}
 WASHER_T, LOCK_NUT_H = 1.0, 5.0
 SOCKET_D = specs.ARM_SOCKET_D
@@ -187,3 +188,31 @@ def screw_counts():
     edge = sum(4 * len(EDGE_SCREW_Z) for _ in STANDS)
     face = sum(len(b.wall_screws) + len(b.top_screws) for s in STANDS for b in s.battens)
     return edge, face
+
+
+def collision_envelope(stand: Stand) -> tuple[Block, ...]:
+    """팔이 피할 외곽 상자. 나사 머리는 묻고, 안쪽 각재와 체결부는 몸통 안에 있다."""
+    blocks = [Block("몸통", stand.box_x, stand.box_y, (0.0, WALL_HEIGHT)), stand.top]
+    leg, width, thick = BRACKET
+    for i, (side, along) in enumerate(stand.brackets, 1):
+        axis = 0 if side in ("왼쪽", "오른쪽") else 1
+        sign = -1 if side in ("왼쪽", "앞") else 1
+        edge = (stand.box_x, stand.box_y)[axis][sign > 0]
+        along_bounds = (along - width / 2, along + width / 2)
+        for part, reach, height in (("바닥", leg, thick + M4_HEAD_H), ("벽", thick + M4_HEAD_H, leg)):
+            across = tuple(sorted((edge, edge + sign * reach)))
+            x, y = (across, along_bounds) if axis == 0 else (along_bounds, across)
+            blocks.append(Block(f"꺾쇠{i} {part}", x, y, (0.0, height)))
+    if stand.key == "white":
+        # 흰 팔의 귀 위에는 와셔와 렌치볼트 머리가 있다. 검은 팔은 접시머리가 바닥판에 묻힌다.
+        # 내민 윗판 아래에는 턴테이블 쪽 두 볼트의 끝과 너트가 노출된다.
+        washer_r = specs.ARM_WASHER_D / 2
+        bolt_seat = specs.ARM_Z + specs.ARM1_EAR_THICKNESS + WASHER_T
+        for i, (x, y) in enumerate(stand.holes, 1):
+            bx, by = (x - washer_r, x + washer_r), (y - washer_r, y + washer_r)
+            blocks.append(Block(f"귀 위 볼트{i}", bx, by, (specs.ARM_Z, bolt_seat + M4_HEAD_H)))
+            if x + washer_r > stand.box_x[1]:
+                bottom = min(bolt_seat - ARM_BOLT[stand.key], WALL_HEIGHT - WASHER_T - LOCK_NUT_H)
+                blocks.append(Block(f"윗판 아래 볼트{i}", bx, by, (bottom, WALL_HEIGHT)))
+    return tuple(Block(b.name, tuple(x + stand.origin[0] for x in b.x),
+                       tuple(y + stand.origin[1] for y in b.y), b.z) for b in blocks)

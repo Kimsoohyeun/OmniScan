@@ -195,8 +195,15 @@ class Stage1Planning:
         return None
 
     def grasp_geometry(self, b, boxes, depth, max_tilt=MAX_TILT):
-        return grasps(b, boxes, self.tray, depth, GRIP_DEPTH, max_tilt, self.grasp_clear,
-                      **self._grasp_settings())
+        settings = self._grasp_settings()
+        guide = settings["guide"]
+        if guide is not None:
+            belt = self.cfg["belt"]
+            length = belt.get("length")
+            off_x = length is not None and abs(b.center[0] - belt.get("center_x", 0.0)) > length / 2 + 10
+            if off_x or abs(b.center[1]) > guide[0] + 10:
+                settings["guide"] = None
+        return grasps(b, boxes, self.tray, depth, GRIP_DEPTH, max_tilt, self.grasp_clear, **settings)
 
     def _grasp_settings(self):
         settings = self.cfg.get("stage1", {})
@@ -224,6 +231,9 @@ class Stage1Planning:
         kin = self.kinematics[arm]
         candidates = (self.grasp_geometry(b, boxes, depth, max_tilt) if arm == "arm1"
                       else grasps(b, boxes, self.tray, depth, GRIP_DEPTH, max_tilt, self.grasp_clear))
+        if getattr(self, "stand_motions", {}):
+            arm_port = self.cell.arms[arm]
+            return [g for g, _ in self.pick_openings(arm_port, b, candidates)]
         out = []
         for g in candidates:
             width = g.end_width or b.dims[1]
@@ -487,6 +497,8 @@ class Stage1Planning:
                     after = reachable_placements(layout)
                     if after is None or after <= before:
                         return None
+            if getattr(self, "stand_motions", {}) and not self.stand_push_free(p):
+                return None
             hit_ready = [r for r in ready if not self.push_finger_free(p, [r]) or not self.push_root_free(p, [r])]
             if correcting and (not self.push_finger_free(p, boxes) or not self.push_root_free(p, boxes)):
                 return None
@@ -513,6 +525,8 @@ class Stage1Planning:
             search = GraspGeometryCache(self.tray, GRIP_DEPTH, self.grasp_clear, **self._grasp_settings())
 
             def free(b, layout):
+                if getattr(self, "stand_motions", {}):
+                    return bool(self.arm1_grasps(b, layout))
                 return any(self.plate_free(g, b, layout) for d in self._grasp_depths(b)
                            for g in search.grasps(b, layout, d))
 

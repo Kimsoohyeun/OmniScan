@@ -11,7 +11,7 @@ from build123d import Axis, Compound, Face, Plane, extrude
 
 from . import arms, assembly, specs
 from .geometry import axial_cylinder, box, cylinder
-from .plywood import (ARM_BOLT, ARM_HOLE_D, BOARD, BELT_ON_BOARD, BRACKET, BRACKET_BOLT, BRACKET_HOLE, LOCK_NUT_H,
+from .plywood import (ARM_BOLT, ARM_HOLE_D, BOARD, BELT_ON_BOARD, BRACKET, BRACKET_BOLT, BRACKET_HOLE, LOCK_NUT_H, M4_HEAD_H,
                       SOCKET_D, STANDS, THICKNESS, WALL_HEIGHT, WASHER_T)
 
 EAR_SEAT = {"white": specs.ARM1_EAR_THICKNESS + WASHER_T, "black": 16.6}  # 받침 윗면에서 볼트 길이를 재는 자리까지
@@ -28,7 +28,7 @@ def _bracket(stand, side, along):
     sign = 1 if side in ("오른쪽", "뒤") else -1
     inner = THICKNESS - BRACKET_BOLT + t  # 음수: 안쪽 면을 지나 튀어나온 길이
     metal = (box(leg, width, t, leg / 2) + box(t, width, leg, t / 2)
-             + cylinder(9, 4.8, BRACKET_HOLE, 0, t) + axial_cylinder(9, 4.8, t, 0, BRACKET_HOLE, "x"))
+             + cylinder(9, M4_HEAD_H, BRACKET_HOLE, 0, t) + axial_cylinder(9, M4_HEAD_H, t, 0, BRACKET_HOLE, "x"))
     nut = axial_cylinder(8.1, -inner, -THICKNESS + inner, 0, BRACKET_HOLE, "x")
     angle = {"오른쪽": 0, "뒤": 90, "왼쪽": 180, "앞": 270}[side]
     edge = (stand.box_x if side in ("왼쪽", "오른쪽") else stand.box_y)[sign > 0]

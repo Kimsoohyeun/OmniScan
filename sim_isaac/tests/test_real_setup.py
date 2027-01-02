@@ -9,7 +9,8 @@ from unittest.mock import patch
 import numpy as np
 
 from sim_isaac import flow_line
-from sim_isaac.cad import specs
+from sim_isaac.cad import plywood, specs
+from arm_stands import stand_blocks
 from sim_isaac.mock_cell import MockCell
 from config import load_config
 from incline import flip_edge_y, side_guides, side_rails, spot_z, table_z, tray_z
@@ -45,6 +46,19 @@ class RealSetupMatchesPrintedParts(unittest.TestCase):
         self.assertEqual(self.cfg["plane_height"] - drop, specs.FRAME_RAIL_Z)
         self.assertLessEqual(belt["side_ledge_mm"], rail)
         self.assertEqual(HAND_SIDE, belt["width"] / 2 + belt["side_ledge_mm"])
+
+    def test_plywood_stands(self):
+        cell = MockCell(one_box(self.cfg))
+        for arm, stand in zip(("arm1", "arm2"), plywood.STANDS, strict=True):
+            with self.subTest(arm=arm):
+                actual = stand_blocks(self.cfg, arm)
+                expected = plywood.collision_envelope(stand)
+                self.assertEqual([block.name for block in actual], [block.name for block in expected])
+                self.assertEqual(max(block.z[1] for block in actual if block.name == "윗판"), specs.ARM_Z)
+                for block, cad in zip(actual, expected, strict=True):
+                    np.testing.assert_allclose((block.x, block.y, block.z), (cad.x, cad.y, cad.z), atol=0.0001, rtol=0)
+                    self.assertTrue(any(np.allclose(s.center, block.center) and np.allclose(s.size, block.size)
+                                        for s in cell._fixed), block.name)
 
     def test_side_guides(self):
         belt = self.cfg["belt"]
@@ -115,6 +129,12 @@ class PlateIsSeparateFromBeltWidth(unittest.TestCase):
         for name in (REAL, LINE):
             cfg = one_box(load_config(name), (250, 0))
             self.lines[name] = flow_line.LineFlow(cfg, cell=MockCell(cfg))
+
+    def test_turntable_uses_the_inboard_overhang(self):
+        line = self.lines[REAL]
+        self.assertEqual(line.table_stand_gap(40), 53)
+        self.assertEqual(line.table_stand_gap(10), 67)
+        self.assertEqual(self.lines[LINE].table_stand_gap(40), 69)
 
     def test_default_edge_is_the_belt_edge(self):
         cfg = load_config(LINE)

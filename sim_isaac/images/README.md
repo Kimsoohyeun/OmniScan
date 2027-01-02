@@ -71,4 +71,5 @@
 | [real_size_cell_top.png](real_size_cell_top.png) | 실물 설계 치수로 맞춘 셀을 위에서 본 장면. 폭 85mm 벨트, 옆 가이드, 평평한 부분이 있는 뒤집기 받침, 트레이 세 개 (시뮬레이션, 턴테이블과 트레이 높이는 실물과 다름) | Isaac Sim 6.2, `workcell_real_setup.yaml`, 손으로 쌓는 방식의 더미 seed 1 | 이 변경 | 2026-12-24 | 772 KB |
 | [real_size_cell_steps.jpg](real_size_cell_steps.jpg) | 폭 85mm 벨트에서 상자를 처리하는 네 장면: 위 상자 집기, 받침에서 굴리기, 턴테이블 촬영, 검사 카메라에 아랫면 보이기 (시뮬레이션) | Isaac Sim 6.2, `workcell_real_setup.yaml`, 손으로 쌓는 방식의 더미 seed 1 | 이 변경 | 2026-12-24 | 278 KB |
 | [printed_parts_map.png](printed_parts_map.png) | 실물 스캔 셀에서 3D 출력 부품(39종 65개, 발주 번호 표시)과 12 mm 합판 직접 제작(바닥판·두 팔 받침), 보유·구매품의 위치 및 턴테이블 분해도 | `cad/printed_map.py` | 이 변경 | 2026-12-26 | 670 KB |
+| [stand_grasp_map.png](stand_grasp_map.png) | 흰 팔 합판 받침을 5 mm 넘게 피하면서 벨트 위 상자를 집을 수 있는 비율. 받침 쪽 가장자리에서만 줄어든다 (시뮬레이션 계산) | 격자 계산 13,608가지, `workcell_real_setup.yaml` | 이 변경 | 2026-12-27 | 134 KB |
 | [real_run_person_prompt.png](real_run_person_prompt.png) | 사람이 치울 상자를 빨간 테두리와 화살표로 알려 주는 화면 (실제 사진이 아니라 가짜 장치와 모의 셀로 만든 화면) | `real/person.py` | 이 변경 | 2026-12-24 | 26 KB |

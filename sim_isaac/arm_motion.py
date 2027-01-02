@@ -26,6 +26,14 @@ def smooth(u: float) -> float:
     return u * u * (3 - 2 * u)
 
 
+def line_points(start, end):
+    """직선을 따라갈 때 역기구학을 푸는 점과 이동 거리."""
+    start, end = np.asarray(start, float), np.asarray(end, float)
+    length = float(np.linalg.norm(end - start))
+    n = max(1, math.ceil(length / LINE_STEP))
+    return [start + (end - start) * i / n for i in range(1, n + 1)], length
+
+
 class ArmMotion(ABC):
     """tick은 제어 주기 한 번(1/60초)을 진행시키는 함수다."""
 
@@ -74,12 +82,9 @@ class ArmMotion(ABC):
 
     def line(self, solve, start, end, mm_per_s: float = 80.0, *, on_tick=None) -> None:
         """start에서 end까지 직선으로 간다. solve(점) -> 관절각. 도중에 못 가는 점이 있으면 움직이지 않고 오류를 낸다."""
-        start, end = np.asarray(start, float), np.asarray(end, float)
-        length = float(np.linalg.norm(end - start))
-        n = max(1, math.ceil(length / LINE_STEP))
+        points, length = line_points(start, end)
         path = []
-        for i in range(1, n + 1):
-            point = start + (end - start) * i / n
+        for point in points:
             q = solve(point)
             if q is None:
                 raise Unreachable(f"{self.name}이 {np.round(point).tolist()}에 닿지 않는다")

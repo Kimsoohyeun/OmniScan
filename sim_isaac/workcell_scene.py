@@ -46,6 +46,7 @@ from PIL import Image
 from pxr import Gf, PhysxSchema, Sdf, UsdGeom, UsdLux, UsdPhysics, UsdShade
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+from arm_stands import stand_blocks
 from arms import add_arm, ensure_usd
 from config import HERE, OUT, box_size, load_config, product_size
 from incline import belt_center, desk_z, flip_edge_y, geometry, side_guides, side_rails, table_z, tray_walls, tray_z
@@ -398,9 +399,10 @@ def build_workcell(cfg: dict) -> tuple[Scene, dict[str, tuple[str, list]], list[
     links = {}
     for name, usd in arm_usd.items():
         arm = So101(cfg[name]["axis_xy"], cfg[name]["facing"], z0 + cfg["arm_riser"], finger_trim=trim)
-        back = arm.base[:3, :3] @ np.array([21.0, 0, 0]) + arm.base[:3, 3]  # 바닥판의 가운데
-        height = z0 + cfg["arm_riser"]
-        s.block(f"/World/Riser/{name}", (back[0], back[1], height / 2), (112, 90, height), gray)
+        path = f"/World/Riser/{name}"
+        blocks = stand_blocks(cfg, name, arm.base)
+        for i, block in enumerate(blocks):
+            s.block(path if cfg.get("arm_stands") is None else f"{path}/Block{i}", block.center, block.size, gray)
         links[name] = add_arm(s.stage, usd, f"/World/{name}", arm, s.friction, s.pad_friction, cfg[name]["park_pan"],
                               cfg[name].get("pusher"), cfg["grasp"].get("jaw_wedge"), trim=trim, thickness=thickness)
         # 계획기에 쓰는 손가락 치수와 실제 USD 충돌체가 같은지 장면 생성 시 확인한다.

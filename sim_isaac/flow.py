@@ -43,8 +43,9 @@ from box_model import ean13
 from cell_logic import WALL_MARGIN, Box, Gallery, Tray, _blocked, decide, face_frame, grasps, grip_depth, judge, project, rect, show_pose
 from cell_port import CAMERA_DOWN_STREAK, ArmPort, Ask, CameraDown, CellPort, Check, Unconfirmed, Verdict
 from config import HERE, KNOWN, OUT as OUT_ROOT, known_products, load_config
-from place_path import CLEAR_ABOVE, arc_points, high_place_candidates, release_offset
+from place_path import CLEAR_ABOVE, arc_points, high_place_candidates, release_offset, stand_place_candidates
 from scan_geometry import flatten_top
+from stand_motion import OPEN_ALLOWANCE, solve_line, solve_path
 from so101 import FIXED_GAP, GRIP_DEPTH, OPEN_GAP, collision_boxes, end_open_gap, finger_spec, grip_offset, jaw_angle, pusher_tcp, rot_z
 from surface_check import is_unusable_image
 
@@ -516,6 +517,33 @@ class Flow:
         """관측한 들림 높이, 높이 없는 확인 응답, 또는 이미 중단한 경우 None."""
         return self.lift_rise(name, z_before, arm=arm)
 
+    def pick_openings(self, arm, box, options):
+        """받침 여유가 되는 후보와 벌림. 원래 벌림으로 되는 방향을 먼저 내보낸다."""
+        model = self.stand_motions[arm.name]
+        start = arm.target.copy()
+        candidates = []
+        for g in options:
+            width = g.end_width or box.dims[1]
+            preferred = self.end_open_gap(width) if g.end_width is not None else self.open_gap(width)
+            across = np.array([math.cos(g.finger_yaw), math.sin(g.finger_yaw), 0.0])
+            span = np.abs(across @ box.rot) @ box.size
+            minimum = max(width, span) + FIXED_GAP + OPEN_ALLOWANCE
+            # 원래 벌림은 받침이 없을 때와 똑같이 쓴다. 최소 폭은 덜 벌릴 때만 따진다 (경사에서 기운 상자는 span이 커서 원래 벌림보다 넓게 나온다)
+            gaps = (preferred, *(gap for gap in dict.fromkeys((max(minimum, preferred - 4), minimum)) if gap < preferred - 1e-6))
+            candidates.append((g, width, gaps))
+        passed = set()
+        for retry in (False, True):
+            for i, (g, width, gaps) in enumerate(candidates):
+                if i in passed:
+                    continue
+                tcp_open, tcp_hold = self.grip_offset(width + 2 * FIXED_GAP), self.grip_offset(width)
+                for gap in (gaps[1:] if retry else gaps[:1]):
+                    if model.pick_free(start, g.point, g.finger_yaw, tcp_open, tcp_hold, self.jaw_angle(gap),
+                                       self.jaw_angle(width), CLOSED, box):
+                        passed.add(i)
+                        yield g, gap
+                        break
+
     def grasp_box(self, arm: ArmPort, name: str, options, record: bool, refresh=None, *, attempts: int = 4) -> np.ndarray | None:
         """박스를 집어 30mm 든다. 성공하면 잡는 점 좌표계에서 본 박스 자세 (4, 4). 네 번까지 해 본다.
 
@@ -528,17 +556,26 @@ class Flow:
         for attempt in range(attempts):
             options = [o for o in options if (o.shift, round(o.finger_yaw, 1)) not in tried]
             g = None
-            for option in options:
-                width = option.end_width or self.held_dims(name)[0]
-                tcp_open, tcp_hold = self.grip_offset(width + 2 * FIXED_GAP), self.grip_offset(width)
-                if all(arm.kin.solve_down(p, option.finger_yaw, tcp) is not None for p, tcp in (
-                        (option.point + [0, 0, 60], tcp_open), (option.point, tcp_open),
-                        (option.point + [0, 0, 30], tcp_hold))):
-                    g = option
+            if getattr(self, "stand_motions", {}):
+                box = self._plan_box[name] if name in self._plan_box else self.cell.box(name)
+                chosen = next(self.pick_openings(arm, box, options), None)
+                if chosen is None:
                     break
-            if g is None:
-                break
-            open_width = self.end_open_gap(width) if g.end_width is not None else self.open_gap(width)
+                g, open_width = chosen
+                width = g.end_width or box.dims[1]
+                tcp_open, tcp_hold = self.grip_offset(width + 2 * FIXED_GAP), self.grip_offset(width)
+            else:
+                for option in options:
+                    width = option.end_width or self.held_dims(name)[0]
+                    tcp_open, tcp_hold = self.grip_offset(width + 2 * FIXED_GAP), self.grip_offset(width)
+                    if all(arm.kin.solve_down(p, option.finger_yaw, tcp) is not None for p, tcp in (
+                            (option.point + [0, 0, 60], tcp_open), (option.point, tcp_open),
+                            (option.point + [0, 0, 30], tcp_hold))):
+                        g = option
+                        break
+                if g is None:
+                    break
+                open_width = self.end_open_gap(width) if g.end_width is not None else self.open_gap(width)
             tried.add((g.shift, round(g.finger_yaw, 1)))
             f = np.array([math.cos(g.finger_yaw), math.sin(g.finger_yaw), 0])
             above, at = g.point + [0, 0, 60], g.point.copy()
@@ -706,8 +743,16 @@ class Flow:
         # 벨트보다 낮은 곳에 놓을 때도 벨트 높이까지는 옆으로 움직이지 않는다: 바로 위에서 내려가고 곧게 올라온다
         side_z = over + self.held_dims(name)[1] + 5
         climb = 50 + math.ceil(max(0.0, self.z0 - surface)) if clear_z is None else math.ceil(clear_z + CLEAR_ABOVE - surface)
+        stands = getattr(self, "stands", ())
         candidates = []
-        if prefer_high:
+        if stands:
+            held_w, held_h = self.held_dims(name)
+            candidates = stand_place_candidates(
+                arm.kin, tcp, lambda p, fy: self.release_tcp(arm, p, fy, held_w),
+                start, arm.target[:-1], cur_yaw, goal, yaw, held, box.size, box_in_grip,
+                held_h, turns, want, side_z, stands, prefer_high=prefer_high,
+            )
+        elif prefer_high:
             candidates = high_place_candidates(
                 arm.kin, tcp, lambda p, fy: self.release_tcp(arm, p, fy, self.held_dims(name)[0]),
                 start, cur_yaw, goal, yaw, held, box_in_grip[:3, 3], turns, want,
@@ -729,10 +774,29 @@ class Flow:
                 if solve(lift) is None or solve(above) is None or solve(point) is None:
                     continue
                 candidates.append((finger_yaw, point, release_tcp, solve, lift, above, 0.0))
+        solve_cur = lambda p: arm.kin.solve_down(p, cur_yaw, tcp)  # noqa: E731
         for finger_yaw, point, release_tcp, solve, lift, above, _ in candidates:
             carry = float(above[2])
             release_in_grip = box_in_grip
+            turn_at = None
+            if stands and lift[2] > start[2] + 1 and abs(math.remainder(finger_yaw - cur_yaw, 2 * math.pi)) > 0.05:
+                # 낮은 높이에서 손목을 돌리면 상자가 옆 받침으로 스윙할 수 있어 먼저 수직으로 올린 뒤 돌린다.
+                up_z = float(lift[2])
+                while up_z > start[2] + 1 and solve_cur([*start[:2], up_z]) is None:
+                    up_z -= 5
+                if up_z > start[2] + 1:
+                    turn_at = np.array([*start[:2], up_z])
+            opened = release_gap
+            if stands:
+                carry_path = [[solve(lift)], solve_path(solve, arc_points(arm.kin, lift, above)), solve_line(solve, above, point)]
+                if turn_at is not None:
+                    carry_path.insert(0, solve_line(solve_cur, start, turn_at))
+                opened = self.stand_release_gap(arm, name, box_in_grip, carry_path, point, finger_yaw, release_tcp, climb, release_gap)
+                if opened is None:
+                    continue
             try:
+                if turn_at is not None:
+                    arm.line(solve_cur, start, turn_at, 80)
                 arm.move(solve(lift), 0.6)
                 arm.through(solve, arc_points(arm.kin, lift, above), 120)
                 slip = self.check_hold(arm, name, box_in_grip, "놓기 직전", required=True)
@@ -744,7 +808,14 @@ class Flow:
                              key=lambda v: abs(math.remainder(v - finger_yaw, 2 * math.pi)))
                     fixed = goal - rot_z(fy) @ now[:3, 3]
                     fix = lambda p, fy=fy: arm.kin.solve_down(p, fy, tcp)  # noqa: E731
-                    if fix([*fixed[:2], carry]) is not None and fix(fixed) is not None:
+                    fixable = fix([*fixed[:2], carry]) is not None and fix(fixed) is not None
+                    if fixable and stands:
+                        # 고친 자리로도 받침과 떨어져 있을 때만 옮긴다. 아니면 이미 확인한 자리에 놓는다
+                        fixed_above = np.array([*fixed[:2], carry])
+                        now_opened = self.stand_release_gap(arm, name, now, [[fix(fixed_above)], solve_line(fix, fixed_above, fixed)],
+                                                            fixed, fy, release_tcp, climb, release_gap)
+                        fixable, opened = now_opened is not None, now_opened or opened
+                    if fixable:
                         arm.move(fix([*fixed[:2], carry]), 0.4)
                         finger_yaw, point, solve, above = fy, fixed, fix, np.array([*fixed[:2], carry])
                         release_in_grip = now
@@ -753,18 +824,45 @@ class Flow:
                 log("경로", f"{arm.name} {error}. 다른 손가락 방향으로 다시 계산", box=name)
                 continue
             self.release_attach(name)
-            arm.gripper(self.jaw_angle(release_gap), 0.4)
+            arm.gripper(self.jaw_angle(opened), 0.4)
             self.cell.placed(arm, name, Box(name, box.product, goal, rot_z(finger_yaw) @ release_in_grip[:3, :3],
                                             box.size, box.barcode), zone)
             release = lambda p, tcp_r=release_tcp: arm.kin.solve_down(p, finger_yaw, tcp_r)  # noqa: E731
             # 손가락이 박스 윗면 위로 빠져나오면 된다. 먼 자리에 키 큰 박스를 놓으면 50mm가 닿지 않아 닿는 만큼만 뺀다
-            rise = next((up for up in range(climb, 24, -5) if release(point + [0, 0, up]) is not None), 25)
+            rise = self.release_rise(release, point, climb)
             self.let_go(name)
             arm.line(release, point, point + [0, 0, rise], 60)
             arm.park()
             arm.gripper(math.radians(-10), 0.3)
             return
         raise Unreachable(f"{arm.name}가 {name}을 {np.round(center_xy).tolist()}에 놓을 자세가 없다")
+
+    @staticmethod
+    def release_rise(release, point, climb: int) -> int:
+        """놓은 뒤 곧게 올라올 수 있는 높이 (mm). climb부터 닿는 만큼 줄인다."""
+        return next((up for up in range(climb, 24, -5) if release(point + [0, 0, up]) is not None), 25)
+
+    def stand_release_gap(self, arm, name, box_in_grip, carry_path, point, finger_yaw, release_tcp, climb, preferred):
+        """든 채로 가서 놓고 손을 벌려 쉬는 자세로 돌아올 때까지 받침과 떨어져 있는 벌림. 원래 벌림이 막히면 덜 벌린다. 없으면 None."""
+        if any(part is None for part in carry_path):
+            return None
+        q0, width, tcp = arm.target[:-1].copy(), self.held_dims(name)[0], self.tcp_of(name)
+        release = lambda p: arm.kin.solve_down(p, finger_yaw, release_tcp)  # noqa: E731
+        out = solve_line(release, point, point + [0, 0, self.release_rise(release, point, climb)])
+        if out is None:
+            return None
+        box = self._plan_box[name] if name in self._plan_box else self.cell.box(name)
+        in_hand = np.linalg.solve(arm.kin.links(q0)["gripper_link"], arm.kin.grip(q0, tcp) @ box_in_grip)
+        model, holding = self.stand_motions[arm.name], self.jaw_angle(width)
+        path = [q0, *(q for part in carry_path for q in part)]
+        if not model.path_free(path, holding, (in_hand, np.asarray(box.size, float) / 2)):
+            return None
+        least = width + FIXED_GAP + OPEN_ALLOWANCE
+        for gap in dict.fromkeys((preferred, max(least, preferred - 4), least)):
+            if gap <= preferred + 1e-6 and model.jaw_free(path[-1], holding, self.jaw_angle(gap)) \
+                    and model.path_free([path[-1], *out, arm.park_q], self.jaw_angle(gap)):
+                return gap
+        return None
 
     def lift_to_carry(self, arm: ArmPort, keep_above: float, exclude: str, box_in_grip: np.ndarray | None = None) -> None:
         tcp = self.tcp_of(exclude)
@@ -812,7 +910,32 @@ class Flow:
     def push_jaw(self, p) -> float:
         return CLOSED
 
+    def stand_push_path_free(self, arm, solve, start, end, jaw, *, back=None):
+        above = start + [0, 0, 70]
+        q_above = solve(above)
+        down = solve_line(solve, above, start)
+        push = [] if back is None else solve_line(solve, start, end)
+        retract = [] if back is None else solve_line(solve, end, back)
+        exit_at = end if back is None else back
+        up = solve_line(solve, exit_at, exit_at + [0, 0, 70])
+        if any(part is None for part in (q_above, down, push, retract, up)):
+            return False
+        model = self.stand_motions[arm.name]
+        return (model.jaw_free(arm.target[:-1], float(arm.target[-1]), jaw)
+                and model.path_free([arm.target[:-1], q_above, *down, *push, *retract, *up, arm.park_q], jaw))
+
+    def stand_push_free(self, p):
+        arm = self.cell.arms["arm1"]
+        yaw, tcp = self.push_pose(p)
+        low = p.height if p.height > 0 else self.z0 + 10.0
+        start, end = np.array([*p.start, low]), np.array([*p.end, low])
+        back = end - np.array([*p.direction, 0.0]) * 8.0
+        return self.stand_push_path_free(arm, lambda pt: arm.kin.solve_down(pt, yaw, tcp), start, end,
+                                         self.push_jaw(p), back=back)
+
     def push(self, p) -> None:
+        if getattr(self, "stand_motions", {}) and not self.stand_push_free(p):
+            raise Unreachable("밀기 경로가 팔 받침과 충분히 떨어지지 않는다")
         arm = self.cell.arms["arm1"]
         yaw, tcp = self.push_pose(p)
         low = p.height if p.height > 0 else self.z0 + 10.0
@@ -877,6 +1000,10 @@ class Flow:
     def on_inspect_flat(self, name: str, face: str, flat: np.ndarray) -> None:
         """검사 카메라로 면을 편 뒤 호출된다. 일렬 배치에서는 파손 검사용 기록에 넣는다."""
 
+    def inspect_stand_check(self, arm, hub_q, size, box_in_grip, tcp):
+        """배치에 받침 충돌 검사가 있으면 검사 자세를 고르는 데 쓴다."""
+        return None
+
     def show_faces(self, name: str, box_in_grip: np.ndarray, only_faces=None, stop_on_code: bool = True,
                    should_stop=None, preferred_faces=(), allow_capture_failure: bool = False
                    ) -> tuple[str | None, list, bool, np.ndarray]:
@@ -921,10 +1048,14 @@ class Flow:
         self.last_show_code_face = None
         for face in faces:
             key = (face, size, tuple(np.round(box_in_grip[:3, :3], 1).ravel()), tuple(np.round(box_in_grip[:3, 3] / 5)))
+            pose_clear = self.inspect_stand_check(arm, hub_q, size, box_in_grip, tcp)
+            if pose_clear is not None:
+                # 같은 면이라도 기울이기 전 시작 자세와 손 안의 상자 자리가 다르면 경로를 다시 확인한다.
+                key += (tuple(hub_q), tuple(box_in_grip.ravel()), tuple(np.asarray(tcp).ravel()))
             if key not in self.show_cache:
                 self.show_cache[key] = show_pose(
                     arm.kin, tcp, box_in_grip, size, face, cam, keep_above=self.show_keep_above,
-                    keep_out=self.show_keep_out(name), grid=self.show_grid, **self.show_pose_kw)
+                    keep_out=self.show_keep_out(name), grid=self.show_grid, pose_clear=pose_clear, **self.show_pose_kw)
             pose = self.show_cache[key]
             if pose is None:
                 shown.append({"face": face, "result": "보여 줄 자세 없음"})

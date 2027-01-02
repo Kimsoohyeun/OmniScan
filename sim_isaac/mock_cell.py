@@ -15,6 +15,7 @@ if _HERE not in sys.path:
     sys.path.append(_HERE)
 
 from arm_motion import ArmMotion
+from arm_stands import stand_blocks
 from box_model import barcode_scale
 from ground_truth_cell import GroundTruthConfirmation
 from cell_logic import Box, _sep_axis_overlap
@@ -173,10 +174,7 @@ class MockCell(GroundTruthConfirmation):
         self.hidden_names = []
         self._fixed = fixtures(cfg)
         for arm in self.arms.values():
-            base = arm.kin.base
-            x, y = (base[:3, :3] @ [21, 0, 0] + base[:3, 3])[:2]
-            h = self.z0 + cfg["arm_riser"]
-            self._fixed.append(Solid((x, y, h / 2), (112, 90, h)))
+            self._fixed.extend(Solid(block.center, block.size) for block in stand_blocks(cfg, arm.name, arm.kin.base))
         self._backgrounds = {}
         self._cameras, self._mounted = {}, {}
         self._setup_cameras()

@@ -144,7 +144,7 @@ python sim_isaac/trials.py selftest-density     # 더미 생성 자체 시험
 | 하는 일 | 파일 |
 | --- | --- |
 | 전체 흐름 | `flow_line.py` (지금 배치), `flow.py` (초기 트레이 배치, 공통 부품) |
-| Arm 1 판단 | `stage1_plan.py` (무엇을 집고 밀지), `belt_split.py` (벨트로 떼어 내기), `hand_clear.py` (손이 옆 박스에 닿는지), `place_path.py` (옮기는 길) |
+| Arm 1 판단 | `stage1_plan.py` (무엇을 집고 밀지), `belt_split.py` (벨트로 떼어 내기), `hand_clear.py` (손이 옆 박스에 닿는지), `place_path.py` (옮기는 길), `stand_motion.py` (두 팔이 받침을 피하는지) |
 | Arm 2 판단 | `stage2_logic.py` (볼 면의 순서, 든 채로 판정), `prescan.py` (고정 카메라로 먼저 읽기. 거울이 필요해 쓰지 않음), `handling.py` (취급 카드), `surface_check.py` (파손) |
 | 공통 규칙 | `cell_logic.py` (집기·판정 규칙), `config.py` (설정 읽기) |
 | 박스 찾기 | `perception.py`, `perception_data.py`, `seg_train.py`, `lift_rgbd.py` (측면 RGB-D로 이중 들림 확인) |
