@@ -151,7 +151,12 @@ class CellPort(Protocol):
         ...
 
     def put_away(self, name: str) -> None:
-        """박스를 셀 밖으로 치운다. Isaac은 보관 위치로 즉시 옮긴다."""
+        """벨트 끝으로 나간 박스를 마무리한다. Isaac은 보관 위치로 즉시 옮기고, 실물은 이미 나갔으므로 할 일이 없다."""
+        ...
+
+    def ask_person(self, name: str, why: str) -> None:
+        """사람에게 이 박스를 치워 달라고 하고, 치웠다고 할 때까지 기다린다. 벨트가 멈추고 팔이 비켜 있을 때 부른다.
+        why는 사람이 읽을 짧은 까닭이다. 시뮬레이션은 put_away와 같다."""
         ...
 
     def has_camera(self, name: str) -> bool:

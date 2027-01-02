@@ -32,5 +32,9 @@ class GroundTruthConfirmation:
     def touched(self, names: tuple[str, ...]) -> None:
         """시뮬레이션은 접촉을 자체적으로 처리한다."""
 
+    def ask_person(self, name: str, why: str) -> None:
+        """사람이 바로 치운 것으로 본다."""
+        self.put_away(name)
+
     def look(self) -> None:
         """항상 현재 자세를 읽을 수 있어 새로 볼 필요가 없다."""
