@@ -1222,12 +1222,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_pulse = sub.add_parser("belt-pulse", help="벨트를 짧은 시간 동안 시험 구동")
     p_pulse.add_argument("--dir", choices=("forward", "reverse"), default="forward", help="방향")
-    p_pulse.add_argument("--cmd", type=int, help="명령값 1~100% (생략 시 YAML default_command)")
+    p_pulse.add_argument("--cmd", type=int, help="명령값 1~100%% (생략 시 YAML default_command)")
     p_pulse.add_argument("--seconds", type=float, default=0.5, help="구동 시간(초, 최대 5.0)")
 
     p_move = sub.add_parser("belt-move", help="보정된 속도·보정 거리로 추정 거리만큼 벨트 이동")
     p_move.add_argument("--mm", type=float, required=True, help="이동 거리(mm, 음수면 역방향)")
-    p_move.add_argument("--cmd", type=int, help="명령값 1~100% (생략 시 YAML default_command)")
+    p_move.add_argument("--cmd", type=int, help="명령값 1~100%% (생략 시 YAML default_command)")
 
     p_turn = sub.add_parser("turn", help="턴테이블 회전 (기본은 상대 회전, --absolute는 홈 기준)")
     grp = p_turn.add_mutually_exclusive_group(required=True)
@@ -1240,7 +1240,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_cal = sub.add_parser("calibrate-belt", help="벨트를 정해진 시간 돌려 속도와 보정 거리를 실측·저장")
     p_cal.add_argument("--dir", choices=("forward", "reverse"), default="forward", help="보정할 방향")
-    p_cal.add_argument("--cmd", type=int, required=True, help="보정할 명령값(1~100%)")
+    p_cal.add_argument("--cmd", type=int, required=True, help="보정할 명령값(1~100%%)")
     p_cal.add_argument("--short-seconds", type=float, default=0.5, help="1차 짧은 구동 시간(초)")
     p_cal.add_argument("--seconds", type=float, default=1.5, help="2차(또는 단일) 구동 시간(초)")
     p_cal.add_argument("--single", action="store_true", help="1회 구동으로 속도·보정 거리 직접 입력")

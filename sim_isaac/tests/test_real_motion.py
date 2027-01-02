@@ -41,6 +41,7 @@ from real.motion import (
     compute_checksum,
     decode_frame,
     encode_frame,
+    build_parser,
     run_cli,
 )
 
@@ -1064,6 +1065,12 @@ class MotionControllerTest(unittest.TestCase):
         self.assertEqual(captured.get("baudrate"), 115200)
         self.assertEqual(captured.get("timeout"), 0.1)
         self.assertIs(captured.get("exclusive"), True)
+
+    def test_help_text_of_every_command_can_be_shown(self):
+        """argparse는 도움말의 %를 서식으로 읽는다. 하나라도 잘못 쓰면 --help가 오류로 끝난다."""
+        parser = build_parser()
+        for command in next(a for a in parser._actions if a.choices).choices.values():
+            self.assertIn("usage", command.format_help())
 
     def test_cli_status_motion_announcements_and_belt_calibration_yaml(self) -> None:
         # 1) frame 하위 명령 (시리얼 연결 불필요)
