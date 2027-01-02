@@ -106,6 +106,7 @@ class InspectViewFlowTests(unittest.TestCase):
             self.current = self.bg
 
         line.cell.wait, line.cell.put_away = Mock(side_effect=wait), Mock(side_effect=put_away)
+        line.cell.ask_person = lambda name, why: line.cell.put_away(name)
         line.cfg = {"cameras": {"inspect": {}}, "isolation": {"trays": [{"name": "item_damage", "xy": (262, 115)}]},
                     "turntable": {"center_xy": [0, 0]}}
         line._inspect_empty, line._inspect_dirty, line._inspect_blocked = self.bg, False, False

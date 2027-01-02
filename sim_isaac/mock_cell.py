@@ -142,8 +142,10 @@ class MockCell(GroundTruthConfirmation):
 
     parking_yaw = 90.0
 
-    def __init__(self, cfg, faults=()):
+    def __init__(self, cfg, faults=(), *, falls_off=False):
+        """falls_off: 가운데가 벨트 끝을 넘은 상자를 실물처럼 떨어뜨려 셀 밖으로 보내고 fallen에 적는다."""
         self.cfg = cfg
+        self.falls_off, self.fallen = falls_off, []
         self.z0 = cfg["plane_height"]
         self.trim, self.thickness = finger_spec(cfg)
         self.ticks = 0
@@ -493,6 +495,9 @@ class MockCell(GroundTruthConfirmation):
             if any(self._hits(b, shift, pad) for pad in self._gate):
                 continue
             self._boxes[n] = replace(b, center=b.center + shift)
+            if self.falls_off and self._boxes[n].center[0] > self._belt_bounds[1]:
+                self.teleport(n, (1000 + 100 * len(self.fallen), 0, self.z0 - 500))
+                self.fallen.append(n)
 
     @staticmethod
     def _hits(b, shift, pad):

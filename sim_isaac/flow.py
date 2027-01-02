@@ -79,6 +79,22 @@ SHOW_HUB_XY = (-80.0, 40.0)  # Stage 2를 시작하고 마치는 자리 (트레�
 LIFT_OK = 15.0  # 30mm 들었을 때 박스가 이만큼 따라 올라오면 집은 것으로 본다
 MATCH_THRESHOLD = 0.7  # 외관 유사도가 이 값 이상이면 같은 상품으로 본다. 임시값: 같은 상품 0.86, 다른 상품 0.52 이하의 가운데쯤
 RECORD_HZ = 5
+SEEN_FROM_TOP = frozenset({Ask.PLACED, Ask.ARRIVED, Ask.ROLLED, Ask.EXITED})  # 위 카메라로 답하는 질문. 팔이 가리면 모름이 된다
+PERSON_WHY = {  # 확인하지 못한 까닭 -> 사람이 읽고 바로 움직일 말. (질문, 답이 아니오인가)
+    (Ask.LIFTED, True): "상자를 집었지만 들리지 않았습니다. 상자를 치워 주세요.",
+    (Ask.LIFTED, False): "상자가 들렸는지 확인하지 못했습니다. 상자를 치워 주세요.",
+    (Ask.HELD, True): "옮기다가 상자를 놓쳤습니다. 셀 안을 둘러보고 상자를 치워 주세요.",
+    (Ask.HELD, False): "상자를 쥐고 있는지 확인하지 못했습니다. 그리퍼를 보고 상자를 치워 주세요.",
+    (Ask.PLACED, True): "내려놓은 자리에 상자가 없습니다. 셀 안을 둘러보고 상자를 치워 주세요.",
+    (Ask.PLACED, False): "상자를 제대로 내려놓았는지 확인하지 못했습니다. 상자를 치워 주세요.",
+    (Ask.ARRIVED, True): "벨트가 옮긴 자리에 상자가 없습니다. 벨트 둘레를 살펴보고 상자를 치워 주세요.",
+    (Ask.ARRIVED, False): "상자가 어디 있는지 확인하지 못했습니다. 벨트 둘레를 살펴보고 상자를 치워 주세요.",
+    (Ask.ROLLED, True): "상자를 굴렸지만 넘어가지 않았고 지금 자리도 보이지 않습니다. 뒤집기 받침 둘레의 상자를 치워 주세요.",
+    (Ask.ROLLED, False): "굴린 상자가 보이지 않습니다. 뒤집기 받침 둘레의 상자를 치워 주세요.",
+    (Ask.EXITED, True): "상자가 벨트 끝으로 나가지 않고 남아 있습니다. 상자를 치워 주세요.",
+    (Ask.EXITED, False): "상자가 벨트 끝으로 나갔는지 확인하지 못했습니다. 벨트 끝에 남아 있으면 치워 주세요.",
+}
+DROPPED_WHY = "상자를 떨어뜨렸거나 상자가 벨트 밖으로 벗어났습니다. 셀 안을 둘러보고 상자를 치워 주세요."
 TRAYS = {"new_product": "new_product", "barcode_damage": "barcode_damage", "item_damage": "item_damage", "hold": "new_product"}
 
 
@@ -258,6 +274,15 @@ class Recorder:
         )
 
 
+def person_why(error: Exception) -> str:
+    """처리를 멈춘 까닭을 사람이 읽을 말로 바꾼다."""
+    if isinstance(error, Unconfirmed):
+        return PERSON_WHY[error.ask, error.verdict.check is Check.NO]
+    if isinstance(error, Unreachable):
+        return "팔이 닿지 않아 상자를 옮기지 못했습니다. 상자를 치워 주세요."
+    return f"상자를 처리하다 멈췄습니다 ({error}). 상자를 치워 주세요."
+
+
 def box_answer(cell: CellPort, name: str) -> dict | None:
     """시뮬레이션 정답(상품·바코드·파손)을 돌려준다. 정답이 없는 셀이면 None."""
     meta = getattr(cell, "meta", None)
@@ -382,8 +407,87 @@ class Flow:
         """상자의 시뮬레이션 정답(상품·바코드·파손). 정답이 없으면 None."""
         return box_answer(self.cell, name)
 
-    def confirmed_pose(self, ask: Ask, name: str, *, arm: ArmPort | None = None) -> Box | None:
+    def give_to_person(self, arm_name: str, why: str) -> str | None:
+        """팔이 쥔 상자를 공중에서 놓지 않고 사람에게 건넨다. 사람이 받아 갔으면 그 이름, 빈손이거나 받을 사람이 없으면 None."""
+        name = getattr(self, "_arm_holding", {}).get(arm_name)
+        if name is None:
+            return None
+        arm = self.cell.arms[arm_name]
+        if self.confirm(Ask.HELD, name, arm=arm).check is Check.NO:
+            return None
+        self.need_top_camera()
+        if not self.cell.hand_over(arm, name, why, self.jaw_angle(OPEN_GAP)):
+            return None
+        self.let_go(name)
+        log("사람 개입", f"{arm_name}가 쥐고 있던 {name}을 사람이 받아 감: {why}", box=name, arm=arm_name, why=why)
+        return name
+
+    def need_top_camera(self) -> None:
+        """위 카메라가 꺼졌으면 CameraDown으로 멈춘다. 카메라가 죽어서 모르는 것을 상자 탓으로 보고 사람에게 치워 달라고 하지 않는다.
+        상자의 정답(meta)을 아는 시뮬레이션 셀은 카메라로 자리를 알아내지 않으므로 찍지 않는다."""
+        if getattr(self.cell, "meta", None) or not self.cell.has_camera("top"):
+            return
+        while not self._shoot_usable("top")[1]:  # 이어서 실패하면 _shoot_usable이 멈춘다
+            pass
+
+    def call_person(self, name: str, why: str) -> None:
+        """셀 안의 상자를 사람에게 치워 달라고 한다. 사람을 부르는 길은 모두 여기를 지난다."""
+        self.need_top_camera()
+        self.cell.ask_person(name, why)
+
+    def free_arms(self, why: str, names=("arm1", "arm2"), angle: float | None = None) -> list[str]:
+        """손을 벌리고 대기 자세로 돌린다. 사람이 손에서 받아 간 상자들을 돌려준다."""
+        taken = []
+        for name in names:
+            given = self.give_to_person(name, why)
+            if given is not None:
+                taken.append(given)
+            arm = self.cell.arms[name]
+            arm.gripper(self.jaw_angle(OPEN_GAP) if angle is None else angle, 0.3)
+            self._clear_holding(name)
+            arm.park()
+        if taken:
+            self.cell.look()
+        return taken
+
+    def view_poses(self) -> dict[str, np.ndarray] | None:
+        """빈 팔을 위 카메라에서 비켜 세울 자세(rad). 설정에 없거나 빈 팔이 일하던 중이면 None.
+        대기 자세에 있는 팔만 움직인다. 벨트에 손끝을 세워 둔 팔을 여기서 휘두르면 옆 상자를 친다."""
+        poses = {}
+        for name in ("arm1", "arm2"):
+            view = (getattr(self, "cfg", {}).get(name) or {}).get("view_pose")
+            if view is None or self.is_holding(name):
+                continue
+            arm = self.cell.arms[name]
+            if not np.allclose(arm.target[:-1], arm.park_q, atol=1e-6):
+                return None
+            poses[name] = arm.kin.expand(np.radians(view))
+        return poses or None
+
+    def confirm(self, ask: Ask, name: str, *, arm: ArmPort | None = None) -> Verdict:
+        """셀에 결과를 묻는다. 위 카메라로 보는 질문이 모름이면 빈 팔을 비키고 한 번만 더 묻는다.
+        본 자세가 붙은 모름은 가려진 것이 아니라 봐도 구별되지 않는 것이라 다시 묻지 않는다."""
         verdict = self.cell.confirm(ask, name, arm=arm)
+        if verdict.check is not Check.UNKNOWN or ask not in SEEN_FROM_TOP or verdict.pose is not None:
+            return verdict
+        self.need_top_camera()
+        poses = self.view_poses()
+        if poses is None:
+            return verdict
+        try:
+            for n, q in poses.items():
+                self.cell.arms[n].move(q)
+            self.cell.wait(0.2)  # 관절이 목표각에 안착할 시간을 준다.
+            again = self.cell.confirm(ask, name, arm=arm)
+        finally:
+            for n in poses:
+                self.cell.arms[n].park()
+        log("확인", f"{name} {ask.value} 모름({verdict.reason}) → 팔을 비키고 다시 보니 {again.check.value} ({again.reason})",
+            box=name, ask=ask.value, first=verdict.reason, check=again.check.value, moved=sorted(poses))
+        return again
+
+    def confirmed_pose(self, ask: Ask, name: str, *, arm: ArmPort | None = None) -> Box | None:
+        verdict = self.confirm(ask, name, arm=arm)
         if verdict.check is not Check.YES:
             raise Unconfirmed(ask, name, verdict)
         return verdict.pose
@@ -395,7 +499,7 @@ class Flow:
         return verdict.check
 
     def lift_rise(self, name: str, z_before: float, *, arm: ArmPort | None = None) -> float | Check:
-        verdict = self.cell.confirm(Ask.LIFTED, name, arm=arm)
+        verdict = self.confirm(Ask.LIFTED, name, arm=arm)
         if verdict.check is Check.UNKNOWN:
             raise Unconfirmed(Ask.LIFTED, name, verdict)
         self._rejected_lift = verdict if verdict.check is Check.NO else None
@@ -516,7 +620,7 @@ class Flow:
         return None
 
     def held_verdict(self, arm: ArmPort, name: str, phase: str) -> Verdict:
-        verdict = self.cell.confirm(Ask.HELD, name, arm=arm)
+        verdict = self.confirm(Ask.HELD, name, arm=arm)
         if verdict.check is Check.UNKNOWN:
             log("쥠", f"{name} {phase}에 쥠을 확인할 수 없음: {verdict.reason}", box=name,
                 phase=phase, check=verdict.check.value)
@@ -1134,11 +1238,11 @@ class Flow:
                 self.stats["failed"] += 1
                 log("실패", f"{name} 처리 중 멈춤: {error}. 두 팔을 대기 자세로 돌리고 박스는 사람이 치운 것으로 처리", box=name)
                 self.outcome(name, "실패", str(error))
-                for a in self.cell.arms.values():
-                    a.gripper(jaw_angle(OPEN_GAP), 0.3)
-                    a.park()
+                why = person_why(error)
+                taken = self.free_arms(why, angle=jaw_angle(OPEN_GAP))
                 self.release_attach(name)
-                self.cell.put_away(name)
+                if name not in taken:
+                    self.call_person(name, why)
         log("끝", f"집기 {self.stats['picks']}번 (재시도 {self.stats['pick_retries']}번, 임시 고정 {self.stats['attached']}번), "
                  f"밀기 {self.stats['pushes']}번, 떨어뜨림 {self.stats['dropped']}번, 처리 실패 {self.stats['failed']}번, "
                  f"남은 박스 {len(self.cell.pile())}개", **self.stats)
@@ -1150,7 +1254,7 @@ class Flow:
         sx, sy = self.cfg["scan_slot_xy"]
         self.lift_to_carry(arm, self.z0 + 40, name, box_in_grip)
         self.place(arm, name, box_in_grip, (sx, sy), self.scan_yaw, self.z0)
-        verdict = self.cell.confirm(Ask.PLACED, name, arm=arm)
+        verdict = self.confirm(Ask.PLACED, name, arm=arm)
         if verdict.check is Check.UNKNOWN:
             raise Unconfirmed(Ask.PLACED, name, verdict)
         b = verdict.pose
@@ -1179,18 +1283,17 @@ class Flow:
 
     def dropped(self, name: str, phase: str) -> None:
         """든 박스를 놓쳤을 때: 팔을 빼고, 트레이 안에 떨어졌으면 다음 판단에 맡기고, 밖이면 사람이 치운 것으로 처리한다."""
-        arm = self.cell.arms["arm2"]
         self.stats["dropped"] += 1
         self.release_attach(name)
-        arm.gripper(jaw_angle(OPEN_GAP), 0.3)
-        arm.park()
+        taken = self.free_arms(DROPPED_WHY, ("arm2",), jaw_angle(OPEN_GAP))
         self.cell.wait(1.0)
         inside = any(b.id == name for b in self.cell.pile())
         log("떨어뜨림", f"{name}을 {phase}에 놓침. " + ("트레이 안에 떨어져 다시 판단한다" if inside else "트레이 밖에 떨어져 사람이 치운 것으로 처리"),
             box=name, inside=inside, at=self.cell.box(name).center)
         if not inside:
             self.outcome(name, "떨어뜨림", phase)
-            self.cell.put_away(name)
+            if name not in taken:
+                self.call_person(name, DROPPED_WHY)
 
     def process(self, name: str, box_in_grip: np.ndarray) -> None:
         """집은 박스 하나를 Stage 2, 스캔, 판정, (예외면) Stage 3까지 처리한다.

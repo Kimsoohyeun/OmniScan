@@ -124,6 +124,7 @@ class UnusablePhotoFlowTests(unittest.TestCase):
             wait=Mock(),
             jobs=[],
         )
+        line.cell.ask_person = lambda name, why: line.cell.put_away(name)
         line.cfg = {"cameras": {"wrist": {"color_mode": "mono"}, "inspect": {"color_mode": "color"}, "top": {}}}
         line.wrist_color_mode = "mono"
         line.stats = dict.fromkeys(

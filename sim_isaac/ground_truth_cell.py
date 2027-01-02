@@ -36,5 +36,9 @@ class GroundTruthConfirmation:
         """사람이 바로 치운 것으로 본다."""
         self.put_away(name)
 
+    def hand_over(self, arm: ArmPort, name: str, why: str, open_angle: float) -> bool:
+        """받아 줄 사람이 없다. 흐름이 하던 대로 손을 벌린다."""
+        return False
+
     def look(self) -> None:
         """항상 현재 자세를 읽을 수 있어 새로 볼 필요가 없다."""

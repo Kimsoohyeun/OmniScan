@@ -33,6 +33,9 @@ class FakeLineCell(GroundTruthConfirmation):
     def put_away(self, name: str) -> None:
         self.removed.append(name)
 
+    def ask_person(self, name: str, why: str) -> None:
+        self.put_away(name)
+
     def wait(self, seconds: float) -> None:
         self.ticks += round(seconds * 60)
 
@@ -210,6 +213,24 @@ class DoubleLiftContinueTests(unittest.TestCase):
         self.assertFalse(line.stats["stage1_stopped"])
         self.assertEqual(line.human_removed_boxes, ["pile2", "pile1"])
         self.assertEqual(line.judged_ids, ["pile0"])
+
+    def test_pushes_that_never_make_room_end_with_a_person(self):
+        """자리를 내려는 밀기로 상자가 움직이지 않으면 같은 밀기를 끝없이 되풀이하지 않는다."""
+        m = self.module
+        line = make_line(m, [make_box(m, "pile0", 0.0, 45.0, 20.0)], basic=False, stage1_only=False, human_remove=True, perception="gt")
+        line.no_push = False
+        line.stage1_step = lambda boxes, todo: "no_room"
+        line.make_room = lambda boxes, todo: False
+        line.loose_front = line.arm2_direct = lambda boxes: None
+        line.clear_scan = line.hand_off = lambda boxes: False
+        line.set_aside = lambda boxes, todo: False
+        line.push_options = lambda *a, **kw: [SimpleNamespace(box_id="pile0", gain=1)]
+        line._log_planned = Mock()
+        line.push = Mock(side_effect=[None] * 50)  # 한도가 없으면 StopIteration으로 끝난다
+        with patch.object(m, "args", SimpleNamespace(boxes=10)), patch.object(m, "save", Mock()), patch.object(m, "log", Mock()):
+            line.run_line()
+        self.assertEqual(line.push.call_count, m.ROOM_PUSH_LIMIT)
+        self.assertEqual(line.human_removed_boxes, ["pile0"])
 
     def test_repeated_double_lifts_always_terminate_with_fallback_rule(self):
         m = self.module
