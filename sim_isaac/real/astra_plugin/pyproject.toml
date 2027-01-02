@@ -1,0 +1,13 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "lerobot_camera_astra"
+version = "0.1.0"
+description = "Orbbec Astra S camera plugin for LeRobot 0.7.1 backed by OmniScan real.cameras.AstraBackend"
+requires-python = ">=3.12"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["lerobot_camera_astra*"]
