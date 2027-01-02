@@ -26,6 +26,18 @@ class SO101IOTest(unittest.TestCase):
         np.testing.assert_allclose(list(values.values()), [-8, 15, 15, 15, 15, 50])
         np.testing.assert_allclose(self.mapping.decode(values), model)
 
+    def test_reading_may_pass_the_reference_poses_a_little(self):
+        values = self.mapping.encode(np.deg2rad([-10] * 6))
+        values["shoulder_lift.pos"] -= 2
+        actual = self.mapping.decode(values)
+        self.assertAlmostEqual(np.rad2deg(actual[1]), -12)
+        self.assertAlmostEqual(np.rad2deg(self.mapping.nearest(actual)[1]), -10)
+        with self.assertRaises(ValueError):
+            self.mapping.encode(actual)
+        values["shoulder_lift.pos"] -= 2
+        with self.assertRaises(ValueError):
+            self.mapping.decode(values)
+
     def test_send_rejects_large_steps_and_out_of_range(self):
         control = SO101Control(self.robot, self.mapping, [3] * 6)
         for target in ([4] * 6, [21] * 6, [float("nan")] * 6):
