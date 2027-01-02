@@ -103,6 +103,28 @@ class CubeInspectFacesTests(unittest.TestCase):
             line.show_at_inspect("pile0", keep_held=True)
         self.assertEqual(captured, [["bottom", "front", "back"]])
 
+    def test_unnamed_cube_prefers_grasp_clamping_seen_far_face_and_ignores_pre_roll_names(self) -> None:
+        module = load_flow_line()
+        cube = module.Box("pile1", 4, np.array([125.0, 0.0, 81.0]), np.eye(3), (40, 40, 40))
+        # 굴림 전에 'front'가 seen_flats에 있었더라도 현재 자세에서는 top과 side2(y축)만 보았다.
+        _, line, captured = self._make_line(cube, {"top", "front", "side2"}, _grip_clamping_y())
+        line.cell.observes_face_ids = False
+        line._pose_seen_faces = {"top", "side2"}
+        g_x = SimpleNamespace(finger_yaw=0.0)              # x축(front/back) 잡기
+        g_y = SimpleNamespace(finger_yaw=math.pi / 2)      # y축(side/side2) 잡기 -> 이미 본 side2를 쥠
+        line.reachable = Mock(return_value=[g_x, g_y])
+        seen_order = []
+
+        def pick_first(_arm, _name, opts, **_kw):
+            seen_order.extend(opts)
+            return _grip_clamping_y()
+
+        line.grasp_box = Mock(side_effect=pick_first)
+        with patch.object(module, "log"):
+            line.show_at_inspect("pile1", keep_held=True)
+        self.assertIs(seen_order[0], g_y)
+        self.assertEqual(captured, [["bottom", "front", "back"]])
+
 
 if __name__ == "__main__":
     unittest.main()

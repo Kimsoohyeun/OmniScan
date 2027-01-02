@@ -154,6 +154,8 @@ def top_plane(pts: np.ndarray, rng: np.random.Generator, iters: int = 80, *,
     c = q.mean(0)
     n = np.linalg.svd(q - c, full_matrices=False)[2][2]
     n = n if n[2] >= 0 else -n
+    if n[2] < min_up:
+        return None
     return n, c, np.abs((pts - c) @ n) < PLANE_TOL
 
 
@@ -210,7 +212,7 @@ def measure(cam: dict, depth: np.ndarray, mask: np.ndarray, z0: float, rng: np.r
         center = c + u * cx + v * cy
         t = math.radians(ang if a >= b else ang + 90)
         long_axis = u * math.cos(t) + v * math.sin(t)
-        if min(a, b) >= MIN_FACE:
+        if min(a, b) >= MIN_FACE and abs(float(center[2]) - float(np.median(top[:, 2]))) <= 5.0:
             return {"xy": center[:2], "top": (max(a, b), min(a, b)), "yaw": math.atan2(long_axis[1], long_axis[0]),
                     "top_h": float(center[2] - z0), "points": top, "normal": n, "tilt": math.degrees(math.acos(min(1.0, n[2])))}
     if top_median:

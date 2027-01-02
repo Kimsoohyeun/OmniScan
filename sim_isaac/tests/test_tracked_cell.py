@@ -97,6 +97,155 @@ class TrackedCellTests(unittest.TestCase):
         gt = raw.box("pile0")
         self.assertLess(float(np.linalg.norm(verdict.pose.center[:2] - gt.center[:2])), 6.0)
 
+    def _mark_checked(self, line, name):
+        line.done.add(name)
+        line.tracked[name] = "2000000000008"
+        line._pending_exits[name] = len(line.outcomes)
+        line.outcome(name, "배출 대기")
+
+    def _assert_requires_recheck(self, line, names):
+        self.assertTrue(set(names).isdisjoint(line.done))
+        self.assertTrue(set(names).isdisjoint(line.finished))
+        self.assertTrue(set(names).isdisjoint(line.tracked))
+        self.assertNotIn("normal", [o["result"] for o in line.outcomes])
+        self.assertEqual(set(line.input_boxes), set(names))
+
+    def test_revealed_support_invalidates_history_written_after_earlier_notice(self):
+        from tracked_check import _EpisodeRunner, _run_batch
+
+        original = _EpisodeRunner.run_belt_transfer
+
+        def transfer(runner, *args, **kwargs):
+            self.assertEqual(runner.gt_map["track3"], "pile4")
+            self.assertEqual(runner.gt_map["track2"], "pile1")
+            consumed = runner.line._clear_box_history()
+            self.assertTrue({"track2", "track3"} <= consumed)
+            self._mark_checked(runner.line, "track2")
+            result = original(runner, *args, **kwargs)
+            runner.line._clear_box_history()
+            self.assertNotIn("track2", runner.line.tracked)
+            self.assertNotIn("track2", runner.line.done)
+            return result
+
+        with patch.object(_EpisodeRunner, "run_belt_transfer", transfer):
+            _run_batch((552, 1, 20261223))
+
+    def test_scan_stops_before_using_local_barcode_after_identity_change(self):
+        cfg, _, tracked = _make_pair([dict(type="flat", product=0, xy=[0, 0], layer=0, yaw=0, barcode="top")])
+        line = flow_line.LineFlow(cfg, cell=tracked)
+        name = line.belt_boxes()[0].id
+
+        def read_then_change(*args, **kwargs):
+            line.seen_flats = (name, [])
+            line._pose_seen_faces = {"top"}
+            line._inspect_attempted = {"side1"}
+            with patch.object(tracked, "take_identity_changes", return_value={name}):
+                line._clear_box_history()
+            return "2000000000008", None, []
+
+        with (patch.object(line, "find_barcode", side_effect=read_then_change),
+              patch.object(line, "show_at_inspect", return_value=(None, None, [], False)) as inspect,
+              patch.object(line, "_evaluate_and_record", return_value=({"result": "normal"}, [])) as evaluate,
+              patch.object(line, "_finish_normal_on_belt")):
+            line.judge_at_scan(name)
+        inspect.assert_not_called()
+        evaluate.assert_not_called()
+        self.assertFalse(line._pose_seen_faces | line._inspect_attempted)
+
+    def test_invalidated_scan_restarts_before_replanning_the_belt(self):
+        cfg, raw, tracked = _make_pair([dict(type="flat", product=0, xy=[0, 0], layer=0, yaw=0, barcode="top")])
+        line = flow_line.LineFlow(cfg, cell=tracked)
+        box = raw.box("pile0")
+        raw.teleport_pose(box.id, [*line.scan_xy, box.center[2]], box.rot)
+        tracked.look_from_view()
+        name = min(line.belt_boxes(), key=lambda b: np.linalg.norm(b.center[:2] - line.scan_xy)).id
+        with patch.object(line, "_judge_at_scan", side_effect=(flow_line.InspectionInvalidated("시험"), None)) as judge:
+            line.judge_at_scan(name)
+        self.assertEqual(judge.call_count, 2)
+
+    def test_recheck_keeps_already_delivered_boxes_out_of_the_processing_queue(self):
+        pile = [dict(type=kind, product=i, xy=xy, layer=0, yaw=0, barcode="top")
+                for i, (kind, xy) in enumerate((("flat", (110, 0)), ("flat", (-80, 0)), ("small", (10, 50))))]
+        cfg, _, tracked = _make_pair(pile, seed=13)
+        line = flow_line.LineFlow(cfg, cell=tracked)
+        tracked.look_from_view()
+        spot, tray, belt = sorted(line.belt_boxes(), key=lambda b: b.center[0])
+        # 정상 자리와 트레이에 이미 내보낸 이름이 이후의 관측에서 다시 들어온다.
+        line.spot_boxes[spot.id] = spot
+        line.tray_box["item_damage"] = tray.id
+        line.finished.update({spot.id, tray.id, belt.id})
+        line.outcome(spot.id, "normal")
+        line.outcome(tray.id, "item_damage")
+        self._mark_checked(line, belt.id)
+
+        with patch.object(tracked, "take_identity_changes", return_value={spot.id, tray.id, belt.id}):
+            waiting = line.belt_boxes()
+        self.assertEqual([b.id for b in waiting], [belt.id])
+        self.assertEqual([o["result"] for o in line.outcomes], ["normal", "item_damage", "판정 취소"])
+
+    def test_belt_with_bad_travel_does_not_keep_old_inspection(self):
+        for faster in (False, True):
+            with self.subTest(faster=faster):
+                pile = [dict(type="flat", product=0, xy=[125, 6], layer=0, yaw=-12, barcode="top"),
+                        dict(type="flat", product=1, xy=[250, 0], layer=0, yaw=0, barcode="top")]
+                faults = [] if faster else [Fault("벨트가 덜 감", "*", occurrence=1)]
+                cfg, raw, tracked = _make_pair(pile, faults, seed=13)
+                cfg["belt"]["exit_by"] = "whole"
+                raw.falls_off = True
+                if faster:
+                    belt_run = raw.belt_run
+
+                    def fast_belt(direction):
+                        belt_run(direction)
+                        raw._belt *= 2
+
+                    raw.belt_run = fast_belt
+                line = flow_line.LineFlow(cfg, cell=tracked)
+                names = [b.id for b in sorted(line.belt_boxes(), key=lambda b: b.center[0])]
+                self._mark_checked(line, names[0] if faster else names[1])
+                tracked._person = lambda name, pose, why: None
+                line.run_belt(lambda: False, "벨트 이동 오차 시험", distance_mm=105 if faster else 161)
+                survivors = line.belt_boxes()
+                self.assertEqual(raw.fallen, ["pile1"] if faster else [])
+                self.assertTrue(survivors)
+                self._assert_requires_recheck(line, names)
+
+    def test_wrong_or_double_pick_does_not_keep_old_inspection(self):
+        pile = [dict(type="standard", product=0, xy=[-35, -22], layer=0, yaw=0, barcode="top"),
+                dict(type="standard", product=1, xy=[45, 22], layer=0, yaw=0, barcode="side")]
+        for kind in ("함께 들림", "다른 상자를 집음"):
+            with self.subTest(kind=kind):
+                cfg, raw, tracked = _make_pair(pile, [Fault(kind, "*", occurrence=1)], seed=14)
+                line = flow_line.LineFlow(cfg, cell=tracked)
+                boxes = sorted(line.belt_boxes(), key=lambda b: b.center[0])
+                target, done = boxes
+                self._mark_checked(line, done.id)
+                arm = tracked.arms["arm1"]
+                opts = line.arm1_grasps(target, boxes)
+                bg = flow_line.flow.Flow.grasp_box(line, arm, target.id, opts, record=False, attempts=1)
+                self.assertIsNotNone(bg)
+                line.lift_to_carry(arm, line.z0 + 40, target.id, bg)
+                slot = line.free_slot(boxes, target.id)
+                line.place(arm, target.id, bg, (slot, 0.0), 0.0, line.z0, zone="belt")
+                self.assertIs(line.confirm(Ask.PLACED, target.id, arm=arm).check, Check.NO)
+                self.assertEqual(raw._fired, {0})
+                self._assert_requires_recheck(line, [b.id for b in boxes])
+
+    def test_partial_detection_after_push_clears_history_without_counting_twice(self):
+        from tracked_check import CheckStats, _EpisodeRunner, _make_pile
+
+        # 이 시드의 밀기에서 small 두 개가 붙어 하나의 윗면 일부만 cube로 보인다.
+        rng = np.random.default_rng(20261223 + 645)
+        self.assertLess(rng.random(), 0.75)
+        rig = _EpisodeRunner(_test_cfg(_make_pile(rng, "push")), [], rng, CheckStats())
+        line = rig.line
+        names = line.input_boxes.copy()
+        neighbor = max(line.belt_boxes(), key=lambda b: b.center[1])
+        self._mark_checked(line, neighbor.id)
+        rig.run_push()
+        line.belt_boxes()
+        self._assert_requires_recheck(line, names)
+
     def test_pick_and_place_faults_never_return_false_yes(self):
         base_pile = [
             dict(type="standard", product=0, xy=[-35, -22], layer=0, yaw=0, barcode="top"),
@@ -595,6 +744,20 @@ class TrackedCellTests(unittest.TestCase):
         raw = MockCell(_test_cfg(pile))
         self.assertEqual(raw._supporters("pile1"), {"pile0"})
         self.assertEqual(raw._supporters("pile0"), set())
+
+    def test_look_from_view_clears_unparked_idle_arm(self):
+        """손목 촬영 직후 대기 자세가 아닌 빈 팔도 비켜 관측한 뒤 대기 자세로 돌아온다."""
+        pile = [dict(type="standard", product=0, xy=[125, 0], layer=0, yaw=0, barcode="top")]
+        cfg, _, tracked = _make_pair(pile, seed=55)
+        arm2 = tracked.arms["arm2"]
+        q_work = arm2.park_q.copy()
+        q_work[0] -= math.radians(30.0)
+        q_work[1] += math.radians(20.0)
+        arm2.move(q_work)
+        tracked.look_from_view()
+        self.assertTrue(np.allclose(arm2.joints()[:-1], arm2.park_q, atol=0.05))
+        # 관측 직후 집기 비교 시 팔이 작업 영역에 남아 있지 않았어야 한다.
+        self.assertEqual(len(tracked.pile()), 1)
 
 
 if __name__ == "__main__":

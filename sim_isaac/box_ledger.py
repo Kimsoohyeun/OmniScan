@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 from math import hypot
 from typing import Literal
@@ -219,6 +219,7 @@ class _Grip:
     bare: np.ndarray | None = None  # 집기 전까지 받침면이 드러난 것을 본 화소
     turned: np.ndarray | None = None  # 집은 뒤 턴테이블이 돌았으면 그 중심축의 한 점
     lifted: tuple[int, Verdict] | None = None  # 목표만 떠난 것을 확인한 때의 사건 번호와 답
+    rejected: set[str] = field(default_factory=set)  # 1차 가림 등에서 임시로 표시한 이름 변경 후보
 
 
 @dataclass(frozen=True)
@@ -355,6 +356,9 @@ class BoxLedger:
         self._tracks: dict[str, Track] = {}
         self._seen: dict[str, Detection] = {}
         self._uncertainty: dict[str, float] = {}
+        self._identity_changes: set[str] = set()
+        self._partial: set[str] = set()  # 한 번도 확실한 종류로 관측되지 않은 부분 검출 이름
+        self._partial_mask: dict[str, np.ndarray] = {}
         self._last_motion = self._last_frame = self._last_turn = -1
         self._events = 0  # 상자가 움직였을 수 있는 사건의 수
         self._bare: np.ndarray | None = None  # 벨트 밖에서 받침면이 드러난 것을 보았고 그 뒤 덮이지 않은 화소
@@ -388,6 +392,10 @@ class BoxLedger:
         if self._grip is not None and self._grip.goal is not None:
             self._grip = None
 
+    def end_grip(self):
+        """확인이 끝나고 다음 계획을 위해 새로 볼 때 직전 놓기 비교를 마무리한다."""
+        self._end_grip()
+
     def box(self, name: str) -> Track:
         """계획에 사용할 자세와 근거, 마지막 관측 틱과 이름 번호를 읽는다."""
         track = self._tracks[name]
@@ -418,15 +426,24 @@ class BoxLedger:
         self._remember_bare(frame)
         names = list(self._tracks)
         assigned, ambiguous, uncertain_detections = self._match(names, frame, *reference)
-        self._unsure = {names[i] for i in ambiguous}
-        if any(j >= 0 and self._tracks[name].zone == "belt" for name, j in zip(names, assigned)):
+        self._identity_changes.update(names[i] for i in ambiguous)
+        self._check_belt_identity(names, assigned, frame)
+        self._retain_partial_tracks(names, assigned, frame, *reference)
+        self._check_revealed_support_identity(names, assigned, frame, reference[1])
+        absorbed = self._absorb_partial_tracks(names, assigned, frame)
+        self._unsure = {names[i] for i in ambiguous if names[i] not in absorbed}
+        if any(j >= 0 and name not in absorbed and self._tracks[name].zone == "belt" for name, j in zip(names, assigned)):
             self._shift = None
         grip, detected_names = self._grip, {}
         for i, (name, j) in enumerate(zip(names, assigned)):
+            if name in absorbed:
+                continue
             track = self._tracks[name]
             # 놓을 자리가 비어 있었다는 증거가 없으면 거기서 본 상자가 옮긴 상자인지 알 수 없다.
             unproven = (j >= 0 and grip is not None and grip.before is not None and name == grip.name
                         and track.source == "predicted" and not grip.goal_empty and self._at_goal(frame.detections[j]))
+            if unproven:
+                self._identity_changes.add(name)
             if (i in ambiguous or unproven) and track.certain:
                 track = replace(track, certain=False, epoch=track.epoch + 1)
                 self._travel.pop(name, None)
@@ -439,7 +456,14 @@ class BoxLedger:
                 self._next_name += 1
                 self._tracks[detected_names[j]] = Track(found.pose, found.kind, found.zone, "observed",
                                                         frame.tick, certain=j not in uncertain_detections)
+                if not found.sure:
+                    self._partial.add(detected_names[j])
             name = detected_names[j]
+            if found.sure:
+                self._partial.discard(name)
+                self._partial_mask.pop(name, None)
+            elif name in self._partial and found.mask is not None:
+                self._partial_mask[name] = found.mask.copy()
             pose = _copy(found.pose, id=name)
             self._seen[name] = replace(found, pose=pose, mask=None if found.mask is None else found.mask.copy())
             visible = frame.surface.clear_top(pose, FOOTPRINT_MARGIN_MM)
@@ -449,6 +473,190 @@ class BoxLedger:
                 self._uncertainty.pop(name, None)
             self._tracks[name] = track
         return tuple(detected_names[j] for j in range(len(frame.detections)))
+
+    def _check_belt_identity(self, names, assigned, frame: Observation) -> None:
+        """벨트가 예상대로 움직였다는 가정만으로 같은 종류의 이름을 이어 쓰지 않는다."""
+        shift = self._shift
+        if shift is None:
+            return
+        for name, j in zip(names, assigned):
+            if j < 0 or name not in shift.origins:
+                continue
+            found, start = frame.detections[j], shift.origins[name]
+            dx = found.pose.center[0] - start.center[0]
+            for peer, k in zip(names, assigned):
+                if peer == name or peer not in shift.origins or self._tracks[peer].kind != found.kind:
+                    continue
+                other = shift.origins[peer]
+                alt_dx, dy, dz = found.pose.center - other.center
+                compatible = hypot(dy, dz) <= MATCH_MM and alt_dx * shift.distance >= 0
+                outside_error = abs(dx - shift.distance) > shift.uncertainty + POSITION_MM
+                if not compatible:
+                    continue
+                if k >= 0:
+                    peer_dx = frame.detections[k].pose.center[0] - other.center[0]
+                    risk = outside_error or abs(dx - peer_dx) > 2 * POSITION_MM
+                else:
+                    past_exit = shift.exit_x is None or other.footprint()[:, 0].min() + dx >= shift.exit_x
+                    spare = any(d.kind == found.kind and d.zone == "belt" and m not in assigned
+                                for m, d in enumerate(frame.detections))
+                    risk = spare or not past_exit or outside_error
+                if risk:
+                    self._identity_changes.update((name, peer))
+
+    def _check_revealed_support_identity(self, names, assigned, frame, seen) -> None:
+        """위 상자의 이름이 높이가 맞는 미검출 받침 상자에 붙을 때 두 이름의 기록을 해제한다."""
+        for name, j in zip(names, assigned):
+            old = seen.get(name)
+            if j < 0 or old is None:
+                continue
+            found = frame.detections[j]
+            if (found.zone != old.zone or old.pose.top - found.pose.top <= DEPTH_MM
+                    or np.linalg.norm(old.pose.center[:2] - found.pose.center[:2]) > POSITION_MM):
+                continue
+            for peer, k in zip(names, assigned):
+                track = self._tracks[peer]
+                if (k < 0 and track.zone == found.zone
+                        and abs(track.pose.top - found.pose.top) <= DEPTH_MM
+                        and np.linalg.norm(track.pose.center[:2] - found.pose.center[:2]) <= DEPTH_MM):
+                    self._identity_changes.update((name, peer))
+
+    def _retain_partial_tracks(self, names, assigned, frame: Observation, before, seen) -> None:
+        """부분만 보여 종류가 바뀐 검출은 가까운 미검출 상자와 비교하고 검사 기록을 해제한다."""
+        if self._shift is not None or self._grip is not None:
+            return
+        if self._uncertainty:
+            for j, found in enumerate(frame.detections):
+                if found.sure:
+                    continue
+                nearby = [i for i, name in enumerate(names) if (track := self._tracks[name]).zone == found.zone
+                          and abs(track.pose.top - found.pose.top) <= DEPTH_MM
+                          and cv2.intersectConvexConvex(track.pose.footprint().astype(np.float32),
+                                                       found.pose.footprint().astype(np.float32))[0]
+                          > found.pose.dims[0] * found.pose.dims[1] / 2]
+                kinds = {self._tracks[names[i]].kind for i in nearby}
+                self._identity_changes.update(n for n, t in self._tracks.items()
+                                              if t.kind in kinds and t.zone == found.zone)
+                if j in assigned:
+                    continue
+                missing = [i for i in nearby if assigned[i] < 0]
+                if not missing:
+                    # 밀려 붙은 상자는 서로 가린다. 같은 종류 중 하나만 사라진 경우에는
+                    # 새 이름을 더하지 않고 그 이름을 계획에만 쓴다.
+                    missing = [i for i, n in enumerate(names) if assigned[i] < 0
+                               and self._tracks[n].kind in kinds and self._tracks[n].zone == found.zone]
+                if len(missing) == 1:
+                    assigned[missing[0]] = j
+            # 밀기 뒤 같은 구역에서 사라진 상자가 다른 같은 종류 자리로 들어갔을 수 있으면 그 구역의 같은 종류 기록을 모두 해제한다.
+            for zone, kind in {(self._tracks[names[i]].zone, self._tracks[names[i]].kind)
+                               for i, j in enumerate(assigned) if j < 0 and names[i] not in self._still}:
+                moved_same = any(j >= 0 and self._tracks[names[i]].zone == zone and self._tracks[names[i]].kind == kind
+                                 and names[i] not in self._still for i, j in enumerate(assigned))
+                spare_det = any(j not in assigned and d.zone == zone for j, d in enumerate(frame.detections))
+                if moved_same or spare_det:
+                    self._identity_changes.update(
+                        n for n, t in self._tracks.items() if t.zone == zone and t.kind == kind)
+            return
+        # 움직임이 없는데 깊이 잡음으로 불확실한 상자의 종류 추정만 흔들릴 때는 같은 화소의 기존 이름을 유지한다.
+        if before is None or not before.surface.same_camera(frame.surface):
+            return
+        for j, found in enumerate(frame.detections):
+            if j in assigned or found.mask is None:
+                continue
+            new_px = int(np.count_nonzero(found.mask))
+            if new_px < MIN_PIXELS:
+                continue
+            best = None
+            for i, name in enumerate(names):
+                if assigned[i] >= 0 or self._still.get(name) != -1:
+                    continue
+                old = seen.get(name)
+                if old is None or old.mask is None or old.zone != found.zone or (old.sure and found.sure):
+                    continue
+                old_px = int(np.count_nonzero(old.mask))
+                if old_px < MIN_PIXELS:
+                    continue
+                overlap = int(np.count_nonzero(old.mask & found.mask)) / min(old_px, new_px)
+                if overlap >= 0.5 and (best is None or overlap > best[0]):
+                    best = (overlap, i)
+            if best is not None:
+                i = best[1]
+                assigned[i] = j
+                self._identity_changes.add(names[i])
+
+    def _absorb_partial_tracks(self, names, assigned, frame: Observation) -> set[str]:
+        """가려져서 불확실한 조각으로 등록된 이름이 위 상자가 치워진 뒤 온전한 상자에 흡수되면 유령 이름을 지운다."""
+        if self._shift is not None or self._grip is not None or not self._partial:
+            return set()
+        absorbed: set[str] = set()
+        sure_dets = [d for d in frame.detections if d.sure and d.mask is not None]
+        if not sure_dets:
+            return absorbed
+        for i, name in enumerate(names):
+            if assigned[i] >= 0 or name not in self._partial:
+                continue
+            old_mask = self._partial_mask.get(name)
+            if old_mask is None or old_mask.shape != frame.surface.height.shape:
+                continue
+            old_px = int(np.count_nonzero(old_mask))
+            if old_px < MIN_PIXELS:
+                continue
+            track = self._tracks[name]
+            for d in sure_dets:
+                if d.zone != track.zone or abs(d.pose.top - track.pose.top) > DEPTH_MM:
+                    continue
+                if np.count_nonzero(old_mask & d.mask) / old_px < 0.5:
+                    continue
+                rem = old_mask & ~d.mask
+                rem_h = frame.surface.height[rem]
+                rem_h = rem_h[np.isfinite(rem_h)]
+                if np.count_nonzero(rem_h > track.pose.bottom + DEPTH_MM) < MIN_PIXELS:
+                    self._identity_changes.add(name)
+                    self._drop(name)
+                    absorbed.add(name)
+                    break
+        return absorbed
+
+    def reject_grip_identity(self, name: str, verdict: Verdict) -> None:
+        """잘못 집은 후보와 같은 종류의 이름에는 이전 검사 기록을 이어 쓰지 않는다."""
+        grip = self._grip
+        if grip is None or grip.name != name or verdict.check is Check.YES:
+            return
+        kinds = {d.kind for n, d in grip.detections.items() if n != name
+                 and n in self._tracks and n not in self._still and not self._turned(n)
+                 and (n not in self._seen or _shifted(d.pose, self._seen[n].pose))}
+        if verdict.check is Check.UNKNOWN and not kinds:
+            return
+        kinds.add(grip.origin.kind)
+        kinds.update(grip.detections[n].kind for n in verdict.neighbors if n in grip.detections)
+        table_involved = grip.origin.zone == "table" or self._tracks[name].zone == "table"
+
+        def _table_untouched(n: str, track: Track) -> bool:
+            if table_involved or track.zone != "table" or n not in grip.detections:
+                return False
+            if n in self._still or (self._turned(n) and self._only_turned(n)):
+                return True
+            return n in self._seen and not _shifted(grip.detections[n].pose, self._seen[n].pose)
+
+        added = {n for n, track in self._tracks.items()
+                 if track.kind in kinds and n not in self._identity_changes and not _table_untouched(n, track)}
+        self._identity_changes.update(added)
+        if verdict.check is Check.UNKNOWN:
+            grip.rejected.update(added)
+        else:
+            grip.rejected.clear()
+
+    def person_identity_changes(self, removed: tuple[str, ...]) -> None:
+        """사람이 닿을 수 있던 같은 종류의 이름은 다시 검사한다. 제거된 이름은 잇지 않는다."""
+        by_kind: dict[str, list[str]] = {}
+        for name, track in self._tracks.items():
+            by_kind.setdefault(track.kind, []).append(name)
+        self._identity_changes.update(name for group in by_kind.values() if len(group) > 1
+                                      for name in group if name not in removed)
+
+    def take_identity_changes(self) -> set[str]:
+        changed, self._identity_changes = self._identity_changes, set()
+        return changed
 
     def _remember_bare(self, frame: Observation):
         """팔에 가려지는 트레이·턴테이블이 비어 있던 것을 기억한다. 벨트는 늘 보이고 상자가 움직이므로 기억하지 않는다."""
@@ -460,6 +668,19 @@ class BoxLedger:
         for hidden in (belt, *(d.mask for d in frame.detections)):
             if hidden is not None:
                 self._bare &= ~hidden
+
+    def area_known_empty(self, region: Region) -> bool:
+        """직전 관측이나 누적 빈 바닥 기억으로 region이 비어 있음을 이미 확인했는가."""
+        frame = self._frame
+        if frame is None or not frame.valid:
+            return False
+        pixels = frame.surface.region(region)
+        if pixels is None:
+            return False
+        empty = frame.surface.height <= region.z + DEPTH_MM
+        if self._bare is not None and self._bare.shape == empty.shape:
+            empty |= self._bare
+        return bool(empty[pixels].mean() >= KEEP_FRACTION)
 
     def _at_goal(self, found: Detection) -> bool:
         grip = self._grip
@@ -525,12 +746,13 @@ class BoxLedger:
         if shift is not None:
             low, high = shift.distance - shift.uncertainty, shift.distance + shift.uncertainty
             offsets = {low, high, shift.distance, 0.0}
-        taken = {j for j in self._still.values() if j >= 0}
+        still_taken = {j for j in self._still.values() if j >= 0}
+        grip_taken = set()
         if grip is not None and grip.before is not None and before.surface.same_camera(frame.surface):
-            # 집기 전부터 있던 물체와 목표를 받치던 상자는 옮겨 온 상자가 아니다.
-            taken |= {j for j, d in enumerate(frame.detections)
-                      if not (grip.turned is not None and d.zone == "table")
-                      and (_supports(d.pose, grip.origin.pose) or _keeps_depth(before, frame, d.mask))}
+            # 집기 전부터 있던 물체와 목표를 받치던 상자는 집기 전 상자가 옮겨 온 것이 아니다.
+            grip_taken = {j for j, d in enumerate(frame.detections)
+                          if not (grip.turned is not None and d.zone == "table")
+                          and (_supports(d.pose, grip.origin.pose) or _keeps_depth(before, frame, d.mask))}
         candidates = []
         for name in names:
             track = self._tracks[name]
@@ -539,8 +761,9 @@ class BoxLedger:
                        else [(start.center, track.zone, 0.0, MATCH_MM, 0.0)])
             bound = self._still.get(name, -1)
             row = [(bound, np.zeros(3), 0.0, 0.0, 0.0)] if bound >= 0 else []
+            skip = still_taken | (grip_taken if grip is not None and name in grip.detections else set())
             for j, found in enumerate(frame.detections):
-                if found.kind != track.kind or j in taken:
+                if found.kind != track.kind or j in skip:
                     continue
                 for center, zone, slack, reach, extra in anchors:
                     if found.zone != zone:
@@ -548,6 +771,8 @@ class BoxLedger:
                     delta = found.pose.center - center
                     if start is not None and hypot(delta[1], delta[2]) <= MATCH_MM:
                         offsets.add(float(np.clip(delta[0], low, high)))
+                        if delta[0] * shift.distance >= 0:
+                            offsets.add(float(delta[0]))
                     row.append((j, delta, slack, reach, extra))
             miss = max((reach - slack) / MATCH_MM for _, _, slack, reach, _ in anchors) + MISS_COST
             if bound < 0 and name in self._still and (grip is None or name != grip.name):
@@ -562,7 +787,9 @@ class BoxLedger:
                 for j, (x, y, z), slack, reach, extra in row:
                     distance = hypot(x - dx, y, z)
                     if distance <= reach:
-                        costs[j] = min(costs.get(j, np.inf), max(0, distance - slack) / MATCH_MM + extra)
+                        # 명령에 가까운 이동이라도 관측한 상자를 설명하지 못하면 관측과 맞는 쪽을 우선한다.
+                        explained = STALL_COST + AMBIGUITY_COST if start is not None else 0.0
+                        costs[j] = min(costs.get(j, np.inf), max(0, distance - slack) / MATCH_MM + extra - explained)
                 rows.append(list(costs.items()))
                 if start is not None:
                     corners = start.footprint() + [offset, 0]
@@ -745,6 +972,9 @@ class BoxLedger:
                 return Verdict(check, " ".join(v.reason for v in failed), lift.neighbors if lift.check is Check.NO else ())
         if grip.bare is not None:  # 목표만 옮겨졌으므로 놓은 자리 밖은 집기 전에 본 대로다.
             self._bare |= grip.bare & ~self._frame.surface.silhouette(grip.goal)
+        if grip.rejected:
+            self._identity_changes.difference_update(grip.rejected)
+            grip.rejected.clear()
         return Verdict(Check.YES, f"{lift.reason} {place.reason}", lift.neighbors, _copy(self._seen[name].pose))
 
     def confirm_lift(self, name: str) -> Verdict:
@@ -764,7 +994,9 @@ class BoxLedger:
             return Verdict(Check.NO, "목표가 집기 전 자리에 있습니다.")
         others = [n for n in grip.detections if n != name and not self._turned(n)]
         moved = tuple(n for n in others if n in self._seen and _shifted(grip.detections[n].pose, self._seen[n].pose))
-        suspects = tuple(n for n in moved if _carried_with(
+        revealed_support = {n for n in others if n in self._still and not grip.detections[n].sure
+                            and n in self._seen and _supports(self._seen[n].pose, target.pose)}
+        suspects = tuple(n for n in moved if n not in revealed_support and _carried_with(
             target.pose, None if found is None else found.pose, grip.detections[n].pose, self._seen[n].pose))
         # 일부만 보인 상자는 윤곽이 달라 보이는 것만으로 옮겨졌다고 하지 않는다. 자기 화소의 깊이가 그대로면 모른다고 한다.
         carried = tuple(n for n in suspects
@@ -851,6 +1083,8 @@ class BoxLedger:
     def confirm_exit(self, name: str, exit_region: Region) -> Verdict:
         """전진 배출 뒤 대상이 사라졌는지 출구와 이전 위치 사이에서 확인한다."""
         frame, travel = self._fresh(), self._travel.get(name)
+        if name in self._identity_changes:
+            return Verdict(Check.UNKNOWN, "배출할 상자의 이전 이름을 이어 쓸 수 없습니다.")
         if frame is None or travel is None or not self._tracks[name].certain:
             return Verdict(Check.UNKNOWN, "배출 전 자세와 정지 후 새 관측이 필요합니다.")
         if self._observed(name) is not None:
@@ -880,8 +1114,9 @@ class BoxLedger:
         return result
 
     def _drop(self, name: str):
-        for records in (self._tracks, self._uncertainty, self._travel, self._before_turn):
+        for records in (self._tracks, self._uncertainty, self._travel, self._before_turn, self._partial_mask):
             records.pop(name, None)
+        self._partial.discard(name)
         if self._shift is not None:
             self._shift.origins.pop(name, None)
 
@@ -889,8 +1124,11 @@ class BoxLedger:
         """사람이 치운 상자를 지운다. 손이 다른 상자를 건드렸을 수 있으므로 집기 전 영상과도 더 비교하지 않는다."""
         self._move(tick)
         self._drop(name)
-        if self._grip is not None and (self._grip.name == name or self._grip.goal is not None):
-            self._grip = None
+        if self._grip is not None:
+            if self._grip.name == name or self._grip.goal is not None:
+                self._grip = None
+            else:
+                self._grip.detections.pop(name, None)
 
     def confirm_empty(self, belt: Region) -> Verdict:
         """연속한 서로 다른 두 관측에서 전체 벨트가 빈 상태인지 확인한다."""

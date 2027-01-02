@@ -89,6 +89,8 @@ class _TrackedArm:
 class TrackedCell:
     """LineCellPort 구현. 장치의 정답 상태를 읽지 않고 관측·그리퍼·명령만으로 상자를 추적한다."""
 
+    observes_face_ids = False
+
     def __init__(
         self,
         device,
@@ -323,12 +325,21 @@ class TrackedCell:
 
     def look(self) -> None:
         self._belt_goals.clear()
+        if self._held is None:
+            self._ledger.end_grip()
         self._count_blind(self._observe_now() or self._observe_now())
 
     def look_from_view(self) -> None:
-        """빈 팔을 보는 자세로 비켜 처음 관측한 다음 대기 자세로 돌아간다."""
-        arms = [(arm, self._clear_q[name][1]) for name, arm in self.arms.items()
-                if len(self._clear_q[name]) > 1 and np.allclose(arm.target[:-1], arm.park_q)]
+        """빈 팔을 보는 자세로 비켜 관측한 다음 대기 자세로 돌아간다."""
+        held_arm = self._held[0] if self._held is not None else None
+        arms = []
+        for name, arm in self.arms.items():
+            if name == held_arm:
+                continue
+            if len(self._clear_q[name]) > 1:
+                arms.append((arm, self._clear_q[name][1]))
+            elif not np.allclose(arm.target[:-1], arm.park_q):
+                arms.append((arm, arm.park_q))
         try:
             for arm, q in arms:
                 arm.move(q)
@@ -339,11 +350,25 @@ class TrackedCell:
             for arm, _ in arms:
                 arm.park()
 
+    def prepare_place_view(self, xy, size_xy, z: float) -> None:
+        """팔에 가려지는 놓을 자리가 비어 있음을 아직 모르면 집기 전에 한 번 비켜 본다."""
+        if self._held is not None:
+            return
+        hx, hy = float(size_xy[0]) / 2, float(size_xy[1]) / 2
+        cx, cy = float(xy[0]), float(xy[1])
+        region = Region(np.array([[cx - hx, cy - hy], [cx + hx, cy - hy],
+                                  [cx + hx, cy + hy], [cx - hx, cy + hy]], float), float(z))
+        if not self._ledger.area_known_empty(region):
+            self.look_from_view()
+
     def loaded_boxes(self) -> list[str]:
         """처음 본 벨트 위 상자 이름. 아직 본 적이 없으면 지금 본다."""
         if self._loaded is None:
             self.look()
         return list(self._loaded or ())
+
+    def take_identity_changes(self) -> set[str]:
+        return self._ledger.take_identity_changes()
 
     # -- 동작 알림 --
     def _read_jaw(self, arm: ArmPort) -> float | None:
@@ -494,7 +519,9 @@ class TrackedCell:
             return Verdict(Check.UNKNOWN, "장부에 없는 상자입니다.")
         pose = self._ledger.box(name).pose
         if ask is Ask.PLACED:
-            return self._ledger.confirm_placed(name)
+            verdict = self._ledger.confirm_placed(name)
+            self._ledger.reject_grip_identity(name, verdict)
+            return verdict
         if ask is Ask.EXITED:
             return self._ledger.remove(self._last_ledger_tick, name, self._exit_region)
         if ask is Ask.ARRIVED:
@@ -585,6 +612,7 @@ class TrackedCell:
         self._make_safe_for_person(name, why)
         pose, *others = (self.box(n) if self._has_track(n) else None for n in (name, *also))
         self._person(name, pose, why, **({"also": others} if others else {}))
+        self._ledger.person_identity_changes((name, *also))
         for n in (name, *also):
             self._forget_removed(n)
         self.look()
@@ -596,6 +624,7 @@ class TrackedCell:
                      f"{why} {arm.name}이 상자를 쥐고 있습니다. 손으로 받친 다음 확인을 누르면 그리퍼를 벌립니다.", holding=arm.name)
         arm.gripper(open_angle, 0.5)
         self._person(name, None, "그리퍼를 벌렸습니다. 상자를 빼고 손을 뺀 다음 확인을 누르세요.", holding=arm.name, opened=True)
+        self._ledger.person_identity_changes((name,))
         self._forget_removed(name)
         return True
 

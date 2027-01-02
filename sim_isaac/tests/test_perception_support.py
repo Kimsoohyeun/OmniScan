@@ -45,3 +45,14 @@ class SupportTest(unittest.TestCase):
         self.assertEqual(perception.gt_layer(flat), 1)
         self.assertEqual(perception.gt_layer(flat | {"height": 12.5}), 0)
         self.assertEqual(perception.gt_layer(flat | {"rot": np.eye(3)[::-1], "height": 30}), 0)
+
+    def test_top_plane_rejects_near_vertical_svd_refit(self):
+        # 수직 벽면과 소수의 수평 점이 섞여도 50도를 넘는 수직 면은 윗면으로 채택하지 않는다.
+        ys, zs = np.meshgrid(np.linspace(-20, 20, 15), np.linspace(0, 40, 15))
+        wall = np.column_stack([np.zeros(ys.size), ys.ravel(), zs.ravel()])
+        xs, ys2 = np.meshgrid(np.linspace(0, 6, 4), np.linspace(-20, 20, 10))
+        lip = np.column_stack([xs.ravel(), ys2.ravel(), np.full(xs.size, 40.0)])
+        pts = np.vstack([wall, lip])
+        plane = perception.top_plane(pts, np.random.default_rng(0), max_tilt_deg=50.0)
+        if plane is not None:
+            self.assertGreaterEqual(plane[0][2], np.cos(np.deg2rad(50.0)))

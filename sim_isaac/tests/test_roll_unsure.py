@@ -99,6 +99,44 @@ class RollUpTests(unittest.TestCase):
             self.line.roll_up("pile0", "side2")
         self.line.recenter.assert_not_called()
 
+    def test_ambiguous_half_turn_does_not_interrupt_barcode_search(self):
+        self.line.cell.observes_face_ids = False
+        self.assertFalse(self.line.turn_around("pile0"))
+        self.line.recenter.assert_not_called()
+
+    def test_no_path_to_the_plate_leaves_the_box_for_other_cameras(self):
+        self.line.cell.observes_face_ids = False
+        self.line.reachable.return_value = []
+        self.assertFalse(self.line.roll_up("pile0", "side2"))
+        self.line.grasp_box.assert_not_called()
+        self.assertIs(self.line._last_scan_placement, self.lying)
+
+    def test_unnamed_faces_do_not_force_barcode_refs_on_earlier_top_shots(self):
+        line = self.line
+        line.cell.observes_face_ids = False
+        line.cfg = {"cameras": {"wrist": {"color_mode": "mono"}}}
+        plain = np.full((60, 60, 3), 180, np.uint8)
+        barcode = plain.copy()
+        barcode[15:45, 10:50] = 20
+        line.ref_flats = {
+            (0, "up", (60, 60), False): [plain],
+            (0, "up", (60, 60), True): [barcode],
+        }
+        flats = [("top", "up", plain, False), ("top", "up", barcode, True)]
+        _, _, _, damaged = line.check_flats_damage("pile0", 0, flats, save_imgs=False)
+        self.assertFalse(damaged)
+
+    def test_unnamed_faces_recheck_far_face_after_roll(self):
+        line = self.line
+        line.cell.observes_face_ids = False
+        line.db = {"2000000000015": 1}
+        line.ref_flats = {(1, "side", (40, 40), False): [np.zeros((40, 40, 3), np.uint8)]}
+        line.seen_flats = ("pile0", [("side", "side", np.zeros((40, 40, 3), np.uint8), False)])
+        line._pose_seen_faces = {"top"}  # 굴림 뒤 현재 자세에서는 아직 먼 쪽 면을 찍지 않았다.
+        line.wrist_read = Mock(return_value=(None, None, "side"))
+        line.inspect_far("pile0", "2000000000015")
+        line.wrist_read.assert_called_once_with("pile0", "far")
+
 
 if __name__ == "__main__":
     unittest.main()

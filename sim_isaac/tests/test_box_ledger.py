@@ -478,6 +478,144 @@ class LedgerTest(unittest.TestCase):
                 wrong = [n for n, true in zip(after, names) if n != true and ledger.box(n).certain and n in names]
                 self.assertEqual(wrong, [])
 
+    def test_revealed_support_box_is_not_duplicated_on_reobserve(self):
+        world = World(target=detection(0, z=60), below=detection(0))
+        ledger, (target,) = self.carry(world, detection(150))
+        self.assertIs(ledger.confirm_placed(target).check, Check.YES)
+        before_count = len(ledger.pile())
+        ledger.observe(world.observe(3))
+        self.assertEqual(len(ledger.pile()), before_count)
+
+    def test_uncertain_static_box_kind_flicker_keeps_single_track(self):
+        world = World(box=replace(detection(0), sure=False))
+        ledger = BoxLedger()
+        (name,) = ledger.observe(world.observe(0))
+        world["box"] = replace(detection(0, kind="other"), sure=False)
+        after = ledger.observe(world.observe(1))
+        self.assertEqual(after, (name,))
+        self.assertEqual(len(ledger.pile()), 1)
+        self.assertIn(name, ledger.take_identity_changes())
+
+    def test_partial_ghost_absorbed_by_revealed_sure_box(self):
+        mini = lambda x, y, z: detection(x, y, z, kind="mini", size=(45, 30, 30))
+        world = World(top=mini(0, 0, 45), below=mini(0, 12, 15))
+        ledger = BoxLedger()
+        obs0 = world.observe(0)
+        # 아래 상자의 삐져나온 조각이 다른 종류(sure=False)로 처음 관측된 상황을 만든다.
+        dets = [d if d.pose.top > 40 else replace(d, kind="tiny", sure=False) for d in obs0.detections]
+        names = ledger.observe(replace(obs0, detections=tuple(dets)))
+        top_name = next(n for n in names if ledger.box(n).pose.top > 40)
+        ghost_name = next(n for n in names if n != top_name)
+        ledger.grip(1, top_name, hand(100), np.eye(4))
+        goal = mini(180, 0, 15)
+        ledger.place(1, top_name, goal.pose, "belt")
+        world.pop("top")
+        world["arrived"] = goal
+        ledger.observe(world.observe(2))
+        self.assertIs(ledger.confirm_placed(top_name).check, Check.YES)
+        ledger.end_grip()
+        ledger.observe(world.observe(3))
+        self.assertEqual(len(ledger.pile()), 2)
+        self.assertNotIn(ghost_name, {b.id for b in ledger.pile()})
+        self.assertIn(ghost_name, ledger.take_identity_changes())
+
+    def test_revealed_partial_support_neighbor_is_not_flagged_as_carried(self):
+        tiny = lambda x, y, z: detection(x, y, z, kind="tiny", size=(30, 25, 25))
+        world = World(top=tiny(0, 0, 37.5), below=tiny(0, 10, 12.5))
+        ledger = BoxLedger()
+        obs0 = world.observe(0)
+        # 아래 상자가 일부만 보여 중심이 한쪽으로 치우친 sure=False로 관측된 상황을 만든다.
+        dets = [d if d.pose.top > 30 else replace(
+            d, pose=replace(d.pose, center=d.pose.center + [0, 16, 0]), sure=False) for d in obs0.detections]
+        names = ledger.observe(replace(obs0, detections=tuple(dets)))
+        top_name = next(n for n in names if ledger.box(n).pose.top > 30)
+        ledger.grip(1, top_name, hand(100), np.eye(4))
+        goal = tiny(150, 0, 12.5)
+        ledger.place(1, top_name, goal.pose, "belt")
+        world.pop("top")
+        world["arrived"] = goal
+        ledger.observe(world.observe(2))
+        self.assertIs(ledger.confirm_placed(top_name).check, Check.YES)
+
+    def test_confirm_placed_yes_clears_transient_unknown_identity_rejection(self):
+        world = World(target=detection(0), neighbor=detection(150, kind="other"))
+        ledger = BoxLedger()
+        target, neighbor = ledger.observe(world.observe(0))
+        ledger.grip(1, target, hand(100), np.eye(4))
+        goal = detection(0, y=90)
+        ledger.place(1, target, goal.pose, "belt")
+        world.pop("target")
+        world["arrived"] = goal
+        # 1차 관측: 이웃이 팔에 가려 UNKNOWN → 임시로 reject_grip_identity 호출
+        ledger.observe(world.observe(2, arm=(120, -30, 180, 30)))
+        v1 = ledger.confirm_placed(target)
+        self.assertIs(v1.check, Check.UNKNOWN)
+        ledger.reject_grip_identity(target, v1)
+        # 2차 관측: 팔이 비켜 모든 상자가 확인되면 YES가 나오고 1차 임시 거부는 취소된다.
+        ledger.observe(world.observe(3))
+        v2 = ledger.confirm_placed(target)
+        self.assertIs(v2.check, Check.YES)
+        ledger.reject_grip_identity(target, v2)
+        self.assertNotIn(target, ledger.take_identity_changes())
+
+    def test_push_missing_same_kind_clears_belt_only_not_turntable(self):
+        world = World(pushed=detection(0), mover=detection(120), done=detection(200),
+                      table=detection(400, zone="table"))
+        ledger = BoxLedger()
+        pushed, mover, done, table = ledger.observe(world.observe(0))
+        ledger.arm_touch(1, (pushed,))
+        # 밀기 중 mover가 MATCH_MM 넘게 밀려 done 자리 근처에 sure=True로 들어가고, done은 멀리 밀려 새 검출이 된다.
+        world["pushed"] = detection(35)
+        world["mover"] = detection(190)
+        world["done"] = detection(280)
+        ledger.observe(world.observe(2))
+        changed = ledger.take_identity_changes()
+        self.assertTrue({pushed, mover, done}.issubset(changed))
+        self.assertNotIn(table, changed)
+
+    def test_belt_grip_failure_keeps_untouched_turntable_box_identity(self):
+        world = World(target=detection(0), neighbor=detection(120), table=detection(400, zone="table"))
+        ledger = BoxLedger()
+        target, neighbor, table = ledger.observe(world.observe(0))
+        ledger.grip(1, target, hand(100), np.eye(4))
+        ledger.place(1, target, detection(220).pose, "belt")
+        # 벨트 위 집기가 실패해 목표가 제자리에 남은 상황
+        ledger.observe(world.observe(2))
+        verdict = ledger.confirm_placed(target)
+        self.assertIs(verdict.check, Check.NO)
+        ledger.reject_grip_identity(target, verdict)
+        changed = ledger.take_identity_changes()
+        self.assertIn(target, changed)
+        self.assertIn(neighbor, changed)
+        self.assertNotIn(table, changed)
+
+        # 반면 턴테이블 위 상자도 실제로 사라졌다면 이름 변경 대상에 포함된다.
+        world2 = World(target=detection(0), table=detection(400, zone="table"))
+        ledger2 = BoxLedger()
+        target2, table2 = ledger2.observe(world2.observe(0))
+        ledger2.grip(1, target2, hand(100), np.eye(4))
+        ledger2.place(1, target2, detection(220).pose, "belt")
+        world2.pop("table")
+        ledger2.observe(world2.observe(2))
+        v2 = ledger2.confirm_placed(target2)
+        self.assertIs(v2.check, Check.NO)
+        ledger2.reject_grip_identity(target2, v2)
+        self.assertIn(table2, ledger2.take_identity_changes())
+
+    def test_failed_transfer_between_belt_and_table_clears_both_zones(self):
+        for origin, goal in (("belt", "table"), ("table", "belt")):
+            with self.subTest(origin=origin, goal=goal):
+                world = World(target=detection(0, zone=origin), peer=detection(400, zone=goal))
+                ledger = BoxLedger()
+                target, peer = ledger.observe(world.observe(0))
+                ledger.grip(1, target, hand(100), np.eye(4))
+                ledger.place(1, target, detection(220).pose, goal)
+                ledger.observe(world.observe(2))
+                verdict = ledger.confirm_placed(target)
+                self.assertIs(verdict.check, Check.NO)
+                ledger.reject_grip_identity(target, verdict)
+                self.assertEqual(ledger.take_identity_changes(), {target, peer})
+
     def carry(self, world, goal, changes=None, *, arrives=None, arm=None):
         """도중 관측 없이 목표를 옮긴다. changes는 그동안 달라진 상자이고 None은 사라짐이다.
 
